@@ -1,0 +1,6 @@
+fastapi
+uvicorn
+httpx
+cryptography
+sqlalchemy>=2,<3
+psycopg[binary]>=3.2,<4

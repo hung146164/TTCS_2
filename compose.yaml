@@ -1,0 +1,123 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: ai_orchestrator
+      POSTGRES_USER: orchestrator
+      POSTGRES_PASSWORD: orchestrator
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U orchestrator -d ai_orchestrator"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+  web:
+    build: .
+    ports:
+      - "127.0.0.1:${WEB_PORT:-8040}:8040"
+    environment:
+      DATABASE_URL: postgresql+psycopg://orchestrator:orchestrator@postgres:5432/ai_orchestrator
+      WORKER_MANAGER_URL: http://manager:8060
+      WORKER_MANAGER_PUBLIC_URL: http://127.0.0.1:8060
+      DOCKER_HOST: tcp://docker-proxy:2375
+      WORKSPACES_ROOT: /app/data/workspaces
+      SANDBOX_WORKSPACE_VOLUME: ai-orchestrator-workspaces
+      SANDBOX_IMAGE: ai-orchestrator-sandbox:latest
+      CLI_WORKER_REQUIRED: "1"
+    volumes:
+      - app-data:/app/data
+      - workspaces-data:/app/data/workspaces
+    networks: [default, docker-control]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      manager:
+        condition: service_started
+      docker-proxy:
+        condition: service_started
+    restart: unless-stopped
+  manager:
+    build:
+      context: .
+      dockerfile: manager/Dockerfile
+    ports:
+      - "127.0.0.1:8060:8060"
+    environment:
+      WORKER_NETWORK: ai-orchestrator-workers
+      DOCKER_HOST: tcp://docker-proxy:2375
+    volumes:
+      - manager-data:/data
+    networks: [default, docker-control]
+    depends_on: [docker-proxy]
+    restart: unless-stopped
+  docker-proxy:
+    build:
+      context: .
+      dockerfile: docker-proxy/Dockerfile
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    networks: [docker-control]
+    restart: unless-stopped
+  codex:
+    profiles: [images]
+    build:
+      context: .
+      dockerfile: docker/worker.Dockerfile
+      args:
+        CLI_PACKAGE: "@openai/codex@0.172.0"
+    environment:
+      CLI_PROVIDER: codex
+    volumes:
+      - codex-auth:/home/node/.codex
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    init: true
+    healthcheck:
+      test: [CMD, /opt/worker/bin/python, -c, "import urllib.request; urllib.request.urlopen('http://localhost:8090/health')"]
+      interval: 10s
+      timeout: 3s
+      retries: 12
+    restart: unless-stopped
+  antigravity:
+    profiles: [images]
+    build:
+      context: .
+      dockerfile: docker/antigravity.Dockerfile
+    environment:
+      CLI_PROVIDER: antigravity
+    volumes:
+      - antigravity-auth:/home/node
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    init: true
+    healthcheck:
+      test: [CMD, /opt/worker/bin/python, -c, "import urllib.request; urllib.request.urlopen('http://localhost:8090/health')"]
+      interval: 10s
+      timeout: 3s
+      retries: 12
+    restart: unless-stopped
+
+  sandbox:
+    profiles: [images]
+    build:
+      context: .
+      dockerfile: docker/sandbox.Dockerfile
+    image: ai-orchestrator-sandbox:latest
+
+volumes:
+  pg-data:
+  manager-data:
+  app-data:
+  workspaces-data:
+    name: ai-orchestrator-workspaces
+  codex-auth:
+  antigravity-auth:
+networks:
+  default:
+    name: ai-orchestrator-workers
+  docker-control:
+    internal: true

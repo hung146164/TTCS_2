@@ -1,0 +1,375 @@
+import asyncio
+import json
+import math
+from datetime import datetime
+import os
+import re
+import sqlite3
+import socket
+import threading
+import time
+import uuid
+from pathlib import Path
+import docker
+import requests
+import httpx
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse
+from pydantic import BaseModel, Field
+
+DATA = Path(os.environ.get('MANAGER_DATA', '/data'))
+DATA.mkdir(exist_ok=True)
+LABEL = 'ai-orchestrator.managed'
+NETWORK = os.environ.get('WORKER_NETWORK', 'ai-orchestrator-workers')
+TEMPLATES = {
+    'codex': ('ai-orchestrator-codex:latest', '/home/node/.codex', ['codex', 'login', '--device-auth']),
+    'antigravity': ('ai-orchestrator-antigravity:latest', '/home/node', ['agy']),
+}
+client = docker.from_env()
+app = FastAPI(title='AI Worker Manager')
+lock = threading.RLock()
+sessions = {}
+def db():
+    c = sqlite3.connect(DATA / 'manager.db')
+    c.row_factory = sqlite3.Row
+    return c
+with db() as c:
+    c.execute('CREATE TABLE IF NOT EXISTS workers (id TEXT PRIMARY KEY, name TEXT, provider TEXT, container_id TEXT, volume TEXT, status TEXT, detail TEXT, checked REAL)')
+    c.execute('CREATE TABLE IF NOT EXISTS worker_accounts (worker_id TEXT PRIMARY KEY, payload TEXT NOT NULL, checked REAL NOT NULL)')
+    c.execute("CREATE TABLE IF NOT EXISTS worker_models (worker_id TEXT PRIMARY KEY, catalog TEXT NOT NULL DEFAULT '[]', fetched REAL, selected_model TEXT NOT NULL DEFAULT '')")
+
+@app.middleware('http')
+async def origin_check(request: Request, call_next):
+    from urllib.parse import urlsplit
+    origin = request.headers.get('origin')
+    if request.method not in ('GET', 'HEAD') and origin and urlsplit(origin).netloc != request.headers.get('host'):
+        return JSONResponse({'detail': 'Origin không hợp lệ'}, status_code=403)
+    return await call_next(request)
+
+@app.exception_handler(requests.exceptions.RequestException)
+@app.exception_handler(docker.errors.DockerException)
+async def docker_error(request, exc):
+    return JSONResponse({'detail': 'Lỗi Docker: ' + str(exc)[:500]}, status_code=503)
+
+def worker(wid):
+    with db() as c:
+        row = c.execute('SELECT * FROM workers WHERE id=?', (wid,)).fetchone()
+    if not row:
+        raise HTTPException(404, 'Không tìm thấy worker')
+    return dict(row)
+def container(row):
+    try:
+        obj = client.containers.get(row['container_id'])
+    except docker.errors.NotFound:
+        raise HTTPException(409, 'Container đã mất; xóa worker và tạo lại')
+    if obj.labels.get(LABEL) != row['id']:
+        raise HTTPException(409, 'Container không thuộc worker này')
+    return obj
+def close(wid):
+    s = sessions.pop(wid, None)
+    if s:
+        try:
+            s['socket']._sock.shutdown(socket.SHUT_RDWR)
+            s['socket'].close()
+        except OSError:
+            pass
+
+def normalize_account(account):
+    """Convert only recognized native Antigravity /usage rows, never estimate quota."""
+    if not account or account.get('provider') != 'antigravity':
+        return account
+    result = dict(account)
+    quota = dict(account.get('quota') or {})
+    if quota.get('limits'):
+        return account
+    pattern = r'([A-Za-z][A-Za-z0-9 &/+()._-]*?)\s+(Weekly|Five Hour)\s+Limit Remaining\s+([0-9]+(?:\.[0-9]+)?)%\s+(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2}))'
+    limits = {}
+    for group, window, percentage, reset in re.findall(pattern, quota.get('detail',''), flags=re.I):
+        remaining = float(percentage)
+        if not math.isfinite(remaining) or not 0 <= remaining <= 100:
+            continue
+        try:
+            timestamp = datetime.fromisoformat(reset.replace('Z','+00:00')).timestamp()
+        except ValueError:
+            continue
+        weekly = window.lower() == 'weekly'
+        group = group.strip()
+        limits[(group, weekly)] = {'name': group, 'group': group, 'window_label':'7 ngày' if weekly else '5 giờ',
+            'remaining_percent': remaining, 'used_percent': 100-remaining,
+            'window_minutes': 10080 if weekly else 300, 'resets_at': timestamp}
+    if limits:
+        quota.update(status='ok', limits=list(limits.values()), detail='Hạn mức còn lại do Antigravity CLI cung cấp.')
+        result['quota'] = quota
+    return result
+
+@app.get('/')
+def index():
+    return FileResponse(Path(__file__).with_name('index.html'), headers={'Cache-Control':'no-store'})
+@app.get('/api/workers')
+def workers():
+    with db() as c:
+        rows = [dict(r) for r in c.execute('SELECT * FROM workers')]
+        accounts = {r['worker_id']: normalize_account(json.loads(r['payload'])) for r in c.execute('SELECT * FROM worker_accounts')}
+        selected = {r['worker_id']: r['selected_model'] for r in c.execute('SELECT worker_id,selected_model FROM worker_models')}
+    for r in rows:
+        try:
+            r['container_status'] = container(r).status
+        except HTTPException:
+            r['container_status'] = 'missing'
+        except (docker.errors.DockerException, requests.exceptions.RequestException):
+            r['container_status'] = 'unavailable'
+        r['login_active'] = bool(sessions.get(r['id'], {}).get('active'))
+        r['account'] = accounts.get(r['id'])
+        r['selected_model'] = selected.get(r['id'], '')
+    return rows
+class Create(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    provider: str
+@app.post('/api/workers', status_code=201)
+def create(body: Create):
+    if body.provider not in TEMPLATES:
+        raise HTTPException(422, 'Chỉ hỗ trợ Codex/Antigravity')
+    with lock:
+        wid = uuid.uuid4().hex
+        image, directory, _ = TEMPLATES[body.provider]
+        client.images.get(image)
+        volume_name = 'ai-worker-' + wid + '-auth'
+        volume = client.volumes.create(volume_name, labels={LABEL: wid})
+        obj = None
+        try:
+            obj = client.containers.create(image, name='ai-worker-'+wid, labels={LABEL: wid},
+                environment={'CLI_PROVIDER':body.provider, 'NO_BROWSER':'true', **({'SSH_CONNECTION':'127.0.0.1 1 127.0.0.1 22'} if body.provider == 'antigravity' else {})},
+                volumes={volume_name:{'bind':directory,'mode':'rw'}}, network=NETWORK,
+                init=True, cap_drop=['ALL'], security_opt=['no-new-privileges:true'],
+                mem_limit='2g', pids_limit=128, restart_policy={'Name':'unless-stopped'},
+                log_config=docker.types.LogConfig(type='json-file',config={'max-size':'5m','max-file':'2'}))
+            obj.start()
+            with db() as c:
+                c.execute('INSERT INTO workers VALUES (?,?,?,?,?,?,?,?)',(wid,body.name.strip(),body.provider,obj.id,volume_name,'untested','Chưa kiểm tra',None))
+        except Exception:
+            if obj:
+                obj.remove(force=True)
+            volume.remove()
+            raise
+    return worker(wid)
+
+class WorkerRunRequest(BaseModel):
+    prompt: str = Field(min_length=1, max_length=120000)
+    timeout_seconds: int = Field(default=150, ge=15, le=600)
+
+
+@app.post('/api/workers/{wid}/run')
+async def run_on_worker(wid: str, body: WorkerRunRequest):
+    row = worker(wid)
+    obj = container(row)
+    if obj.status != 'running':
+        raise HTTPException(409, 'Khởi động worker trước')
+    if sessions.get(wid, {}).get('active'):
+        raise HTTPException(409, 'Hoàn tất phiên đăng nhập trước khi giao việc cho worker')
+    with db() as c:
+        preference = c.execute('SELECT selected_model FROM worker_models WHERE worker_id=?', (wid,)).fetchone()
+    selected_model = preference['selected_model'] if preference else ''
+    try:
+        async with httpx.AsyncClient(timeout=body.timeout_seconds + 20) as http:
+            response = await http.post(
+                'http://' + obj.name + ':8090/run',
+                json={'prompt': body.prompt, 'model': selected_model, 'timeout_seconds': body.timeout_seconds},
+            )
+            if response.status_code != 200:
+                try:
+                    detail = response.json().get('detail', response.text[:500])
+                except ValueError:
+                    detail = response.text[:500]
+                raise HTTPException(response.status_code, detail)
+            result = response.json()
+    except httpx.HTTPError as exc:
+        raise HTTPException(503, f'Worker không phản hồi hoặc quá thời gian: {type(exc).__name__}')
+    return {**result, 'worker_id': wid, 'worker_name': row['name'], 'model': selected_model or result.get('model') or 'CLI default'}
+
+
+@app.post('/api/workers/{wid}/{action}')
+async def action(wid: str, action: str):
+    row = worker(wid)
+    obj = container(row)
+    if action in ('start','stop'):
+        with lock:
+            close(wid)
+            obj.start() if action == 'start' else obj.stop(timeout=5)
+        return {'ok':True}
+    if obj.status != 'running':
+        raise HTTPException(409,'Khởi động worker trước')
+    if action == 'quota':
+        if sessions.get(wid,{}).get('active'):
+            raise HTTPException(409,'Hoàn tất phiên đăng nhập trước khi đọc hạn mức để không mở hai phiên xác thực cùng lúc.')
+        try:
+            async with httpx.AsyncClient(timeout=30) as http:
+                response = await http.get('http://'+obj.name+':8090/account')
+                response.raise_for_status()
+                result = normalize_account(response.json())
+        except (httpx.HTTPError, ValueError):
+            raise HTTPException(503, 'Chưa đọc được tài khoản/hạn mức. Worker cần cập nhật image hoặc đang khởi động; thử lại sau.')
+        # Cache only the worker's public account/quota view; never terminal output or credentials.
+        with db() as c:
+            c.execute('INSERT OR REPLACE INTO worker_accounts VALUES (?,?,?)', (wid,json.dumps(result,ensure_ascii=False),time.time()))
+        return result
+    if action == 'probe':
+        if sessions.get(wid,{}).get('active'):
+            raise HTTPException(409,'Đóng phiên đăng nhập trước khi kiểm tra')
+        try:
+            async with httpx.AsyncClient(timeout=75) as http:
+                with db() as c:
+                    preference = c.execute('SELECT selected_model FROM worker_models WHERE worker_id=?',(wid,)).fetchone()
+                response = await http.post('http://'+obj.name+':8090/probe',json={'model': preference['selected_model'] if preference else ''})
+                response.raise_for_status()
+                result = response.json()
+        except httpx.HTTPError:
+            result = {'status':'error','detail':'Worker chưa sẵn sàng hoặc mất kết nối; chờ vài giây rồi thử lại'}
+        with db() as c:
+            c.execute('UPDATE workers SET status=?,detail=?,checked=? WHERE id=?',(result['status'],result['detail'],time.time(),wid))
+        return result
+    if action != 'login':
+        raise HTTPException(404,'Thao tác không tồn tại')
+    with lock:
+        if sessions.get(wid,{}).get('active'):
+            return {'ok':True}
+        close(wid)
+        execution = client.api.exec_create(obj.id,TEMPLATES[row['provider']][2],stdin=True,tty=True,environment={'NO_BROWSER':'true','TERM':'xterm-256color',**({'SSH_CONNECTION':'127.0.0.1 1 127.0.0.1 22'} if row['provider']=='antigravity' else {})})
+        stream = client.api.exec_start(execution['Id'],socket=True,tty=True)
+        # Docker SDK inherits a short HTTP timeout; browser OAuth can take minutes.
+        stream._sock.settimeout(900)
+        client.api.exec_resize(execution['Id'],height=60,width=120)
+        s = {'socket':stream,'output':'','active':True}
+        sessions[wid] = s
+        def read():
+            try:
+                while True:
+                    chunk = stream.read(4096)
+                    if not chunk:
+                        break
+                    s['output'] = (s['output']+chunk.decode(errors='replace'))[-60000:]
+            except (OSError,ValueError):
+                pass
+            finally:
+                s['active'] = False
+        threading.Thread(target=read,daemon=True).start()
+    return {'ok':True}
+
+@app.get('/api/workers/{wid}/terminal')
+def terminal(wid: str):
+    worker(wid)
+    s = sessions.get(wid)
+    if not s:
+        return {'active':False,'output':'Bấm Đăng nhập để mở CLI.'}
+    output = re.sub(r'\x1b\][^\x07]*(?:\x07|\x1b\\)','',s['output'])
+    output = re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]','',output)
+    # Preserve the actual OSC8 hyperlink target: the visible TUI URL can be wrapped or paged.
+    from urllib.parse import urlsplit
+    links = re.findall(r'\x1b\]8;[^;]*;(https://[^\x07\x1b]+)(?:\x07|\x1b\\)', s['output'])
+    auth_url = None
+    for link in reversed(links):
+        parsed = urlsplit(link)
+        if parsed.hostname in ('accounts.google.com','auth.openai.com','antigravity.google','antigravity.google.com') and parsed.scheme == 'https' and not parsed.username and not parsed.password:
+            auth_url = link
+            break
+    return {'active':s['active'],'output':output,'auth_url':auth_url}
+class Input(BaseModel):
+    text: str = Field(max_length=4000)
+@app.post('/api/workers/{wid}/terminal/input')
+def input_text(wid: str, body: Input):
+    worker(wid)
+    s = sessions.get(wid)
+    if not s or not s['active']:
+        raise HTTPException(409,'Phiên đăng nhập đã đóng')
+    s['socket']._sock.sendall(body.text.encode())
+    return {'ok':True}
+@app.delete('/api/workers/{wid}/terminal')
+async def end_login(wid: str):
+    with lock:
+        row = worker(wid)
+        close(wid)
+        obj = container(row)
+    await asyncio.to_thread(obj.restart, timeout=3)
+    deadline = time.monotonic() + 15
+    async with httpx.AsyncClient(timeout=2) as http:
+        while time.monotonic() < deadline:
+            try:
+                response = await http.get('http://'+obj.name+':8090/health')
+                response.raise_for_status()
+                if response.json().get('ready'):
+                    return {'ok':True,'ready':True}
+            except (httpx.HTTPError, ValueError):
+                pass
+            await asyncio.sleep(0.5)
+    return {'ok':True,'ready':False,'detail':'Worker đã khởi động lại nhưng chưa sẵn sàng. Chờ rồi bấm Kiểm tra.'}
+class Delete(BaseModel):
+    confirmation: str
+@app.delete('/api/workers/{wid}')
+def delete_worker(wid: str, body: Delete):
+    with lock:
+        row = worker(wid)
+        if body.confirmation != row['name']:
+            raise HTTPException(422,'Tên xác nhận không đúng')
+        close(wid)
+        try:
+            container(row).remove(force=True)
+        except HTTPException as exc:
+            if 'đã mất' not in str(exc.detail):
+                raise
+        try:
+            volume = client.volumes.get(row['volume'])
+            if (volume.attrs.get('Labels') or {}).get(LABEL) != wid:
+                raise HTTPException(409,'Volume không thuộc worker; từ chối xóa')
+            volume.remove()
+        except docker.errors.NotFound:
+            pass
+        with db() as c:
+            c.execute('DELETE FROM worker_models WHERE worker_id=?',(wid,))
+            c.execute('DELETE FROM worker_accounts WHERE worker_id=?',(wid,))
+            c.execute('DELETE FROM workers WHERE id=?',(wid,))
+    return {'ok':True}
+@app.get('/api/workers/{wid}/logs')
+def logs(wid: str):
+    return {'output':container(worker(wid)).logs(tail=100).decode(errors='replace')[-20000:]}
+
+
+@app.get('/api/workers/{wid}/models')
+async def list_models(wid: str):
+    row = worker(wid)
+    obj = container(row)
+    if obj.status != 'running':
+        raise HTTPException(409,'Khởi động worker trước')
+    if sessions.get(wid,{}).get('active'):
+        raise HTTPException(409,'Hoàn tất phiên đăng nhập trước khi tải danh sách model')
+    try:
+        async with httpx.AsyncClient(timeout=30) as http:
+            response = await http.get('http://'+obj.name+':8090/models')
+            response.raise_for_status()
+            result = response.json()
+        models = result['models']
+        if not isinstance(models,list) or not models or any(not isinstance(m,dict) or not isinstance(m.get('id'),str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}',m['id']) for m in models):
+            raise ValueError('invalid model catalog')
+    except (httpx.HTTPError, ValueError, KeyError):
+        raise HTTPException(503,'Chưa tải được model từ CLI. Kiểm tra đăng nhập và cập nhật image worker rồi thử lại.')
+    with db() as c:
+        c.execute("INSERT INTO worker_models (worker_id,catalog,fetched) VALUES (?,?,?) ON CONFLICT(worker_id) DO UPDATE SET catalog=excluded.catalog,fetched=excluded.fetched",(wid,json.dumps(models,ensure_ascii=False),time.time()))
+        selected = c.execute('SELECT selected_model FROM worker_models WHERE worker_id=?',(wid,)).fetchone()['selected_model']
+    return {**result,'models':models,'selected_model':selected}
+
+class ModelSelection(BaseModel):
+    model: str = Field(default='',max_length=200)
+
+@app.put('/api/workers/{wid}/model')
+def select_model(wid: str, body: ModelSelection):
+    worker(wid)
+    value = body.model.strip()
+    with db() as c:
+        previous = c.execute('SELECT * FROM worker_models WHERE worker_id=?',(wid,)).fetchone()
+        if value:
+            if not previous or not previous['fetched'] or time.time()-previous['fetched']>3600:
+                raise HTTPException(409,'Tải lại danh sách model trước khi chọn')
+            if value not in {m['id'] for m in json.loads(previous['catalog'])}:
+                raise HTTPException(422,'Model không có trong danh sách CLI của worker này')
+        c.execute("INSERT INTO worker_models (worker_id,selected_model) VALUES (?,?) ON CONFLICT(worker_id) DO UPDATE SET selected_model=excluded.selected_model",(wid,value))
+        if value != (previous['selected_model'] if previous else ''):
+            c.execute("UPDATE workers SET status='untested',detail='Đã đổi model; nhấn Kiểm tra để xác minh quyền sử dụng.',checked=NULL WHERE id=?",(wid,))
+    return {'selected_model':value,'detail':'Đã lưu model cho lần gọi tiếp theo; chưa gửi prompt kiểm tra.'}

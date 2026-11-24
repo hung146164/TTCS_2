@@ -1,0 +1,318 @@
+"""Unified structured JSON execution across Managed Docker CLI Workers and API providers."""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+from typing import Any, Callable, TypeVar
+
+import httpx
+from pydantic import BaseModel
+
+from .contracts import compact_schema, parse_model_json
+
+T = TypeVar("T", bound=BaseModel)
+
+
+class RoleNotAssignedError(RuntimeError):
+    """Raised when a role has no AI connection assigned yet."""
+
+
+class StructuredRunResult(BaseModel):
+    parsed: Any
+    connection_name: str
+    provider: str
+    model: str
+
+
+def _build_structured_prompt(system_prompt: str, user_prompt: str, output_type: type[BaseModel], repair_note: str = "") -> str:
+    schema_text = compact_schema(output_type)
+    parts = [
+        system_prompt.strip(),
+        "",
+        "--- INPUT ---",
+        user_prompt.strip(),
+        "",
+        "--- OUTPUT CONTRACT ---",
+        "QUAN TRỌNG: KHÔNG gọi bất kỳ công cụ (tool) nào, KHÔNG tự tạo/ghi file hay artifact ngoài. Hãy trả lời TRỰC TIẾP bằng DUY NHẤT một đối tượng JSON hợp lệ khớp chính xác JSON Schema bên dưới. Không viết markdown fence, không thêm giải thích ngoài JSON.",
+        schema_text,
+    ]
+    if repair_note:
+        parts.extend(["", "--- REPAIR INSTRUCTION ---", repair_note])
+    return "\n".join(parts)
+
+
+async def _call_api_provider(
+    *,
+    provider: str,
+    endpoint: str,
+    model: str,
+    secret: str,
+    system_prompt: str,
+    user_prompt: str,
+    timeout_seconds: int,
+    json_mode: bool = True,
+) -> str:
+    headers: dict[str, str] = {}
+    url = endpoint.rstrip("/") + "/chat/completions"
+    payload: dict[str, Any] = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+        "temperature": 0.2,
+    }
+    if secret:
+        headers["Authorization"] = f"Bearer {secret}"
+
+    if provider == "openai":
+        url = endpoint.rstrip("/") + "/responses"
+        payload = {
+            "model": model,
+            "instructions": system_prompt,
+            "input": user_prompt,
+            "store": False,
+        }
+    elif provider == "anthropic":
+        url = endpoint.rstrip("/") + "/messages"
+        headers = {"x-api-key": secret, "anthropic-version": "2023-06-01"}
+        payload = {
+            "model": model,
+            "system": system_prompt,
+            "messages": [{"role": "user", "content": user_prompt}],
+            "max_tokens": 4096,
+        }
+    elif provider == "gemini":
+        clean_model = model.strip().removeprefix("gemini/").removeprefix("models/")
+        url = f"{endpoint.rstrip('/')}/models/{clean_model}:generateContent"
+        headers = {"x-goog-api-key": secret}
+        gen_cfg: dict[str, Any] = {"temperature": 0.2}
+        if json_mode:
+            gen_cfg["responseMimeType"] = "application/json"
+        payload = {
+            "system_instruction": {"parts": [{"text": system_prompt}]},
+            "contents": [{"parts": [{"text": user_prompt}]}],
+            "generationConfig": gen_cfg,
+        }
+
+    async with httpx.AsyncClient(timeout=timeout_seconds, follow_redirects=False) as client:
+        response = await client.post(url, headers=headers, json=payload)
+        if response.status_code >= 300:
+            detail = response.text[:700]
+            if secret:
+                detail = detail.replace(secret, "[REDACTED]")
+            raise RuntimeError(f"{provider} HTTP {response.status_code}: {detail}")
+        data = response.json()
+
+    if provider == "openai":
+        if isinstance(data.get("output_text"), str) and data["output_text"].strip():
+            return data["output_text"]
+        chunks: list[str] = []
+        for item in data.get("output") or []:
+            for part in item.get("content") or []:
+                if isinstance(part.get("text"), str):
+                    chunks.append(part["text"])
+        return "\n".join(chunks)
+    if provider == "anthropic":
+        return "\n".join(
+            part.get("text", "") for part in (data.get("content") or []) if part.get("type") == "text"
+        )
+    if provider == "gemini":
+        candidates = data.get("candidates") or []
+        if not candidates:
+            raise RuntimeError("Gemini không trả về candidate nào")
+        parts = (candidates[0].get("content") or {}).get("parts") or []
+        return "\n".join(p.get("text", "") for p in parts if isinstance(p.get("text"), str))
+    choices = data.get("choices") or []
+    if not choices:
+        raise RuntimeError("Provider không trả về choices nào")
+    return str((choices[0].get("message") or {}).get("content") or "")
+
+
+class RoleLLMRunner:
+    """Resolves a role's assigned AI connection and executes a schema-validated JSON call."""
+
+    def __init__(self, resolve_role_connection: Callable[[str], dict[str, Any] | None]):
+        self.resolve_role_connection = resolve_role_connection
+        self._conn_locks: dict[str, asyncio.Lock] = {}
+
+    def _lock_for(self, conn_key: str) -> asyncio.Lock:
+        lock = self._conn_locks.get(conn_key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._conn_locks[conn_key] = lock
+        return lock
+
+    async def invoke_json(
+        self,
+        *,
+        role: str,
+        system_prompt: str,
+        user_prompt: str,
+        output_type: type[T],
+        timeout_seconds: int = 180,
+    ) -> tuple[T, dict[str, str]]:
+        conn = self.resolve_role_connection(role)
+        if not conn:
+            raise RoleNotAssignedError(
+                f"Vai trò {role} chưa được gắn kết nối AI. Hãy vào tab Đội ngũ AI để gán kết nối (API hoặc Worker) cho {role}."
+            )
+
+        provider = conn["provider"]
+        model = conn.get("model") or ""
+        endpoint = conn.get("endpoint") or ""
+        secret = conn.get("secret") or ""
+        conn_name = conn.get("name") or role
+        lock_key = str(conn.get("worker_id") or conn.get("id") or conn_name)
+
+        async with self._lock_for(lock_key):
+            return await self._invoke_json_locked(
+                role=role,
+                provider=provider,
+                model=model,
+                endpoint=endpoint,
+                secret=secret,
+                conn_name=conn_name,
+                conn=conn,
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                output_type=output_type,
+                timeout_seconds=timeout_seconds,
+            )
+
+    async def _invoke_json_locked(
+        self,
+        *,
+        role: str,
+        provider: str,
+        model: str,
+        endpoint: str,
+        secret: str,
+        conn_name: str,
+        conn: dict[str, Any],
+        system_prompt: str,
+        user_prompt: str,
+        output_type: type[T],
+        timeout_seconds: int,
+    ) -> tuple[T, dict[str, str]]:
+
+        repair_note = ""
+        last_error: Exception | None = None
+        for attempt in range(2):
+            full_prompt = _build_structured_prompt(system_prompt, user_prompt, output_type, repair_note)
+            try:
+                if provider == "managed":
+                    manager_url = os.environ.get("WORKER_MANAGER_URL", "http://127.0.0.1:8060").rstrip("/")
+                    async with httpx.AsyncClient(timeout=timeout_seconds + 25) as http:
+                        res = await http.post(
+                            f"{manager_url}/api/workers/{endpoint}/run",
+                            json={"prompt": full_prompt, "timeout_seconds": timeout_seconds},
+                        )
+                        if res.status_code != 200:
+                            try:
+                                detail = res.json().get("detail", res.text[:500])
+                            except ValueError:
+                                detail = res.text[:500]
+                            raise RuntimeError(f"Worker {conn_name}: {detail}")
+                        body = res.json()
+                    raw_text = str(body.get("text") or "")
+                    used_model = str(body.get("model") or model or "CLI default")
+                elif provider in ("openai", "gemini", "anthropic", "groq", "compatible"):
+                    schema_user = (
+                        f"{user_prompt}\n\nTrả về DUY NHẤT 1 đối tượng JSON hợp lệ khớp JSON Schema:\n"
+                        f"{compact_schema(output_type)}"
+                        + (f"\n\nLần trước lỗi schema, hãy sửa lại toàn bộ JSON:\n{repair_note}" if repair_note else "")
+                    )
+                    raw_text = await _call_api_provider(
+                        provider=provider,
+                        endpoint=endpoint,
+                        model=model,
+                        secret=secret,
+                        system_prompt=system_prompt,
+                        user_prompt=schema_user,
+                        timeout_seconds=timeout_seconds,
+                    )
+                    used_model = model
+                else:
+                    raise RuntimeError(
+                        f"Kết nối {conn_name} dùng loại {provider} không hỗ trợ chạy trong Docker. Hãy dùng Worker được quản lý hoặc API."
+                    )
+
+                parsed = parse_model_json(output_type, raw_text)
+                return parsed, {"connection_name": conn_name, "provider": provider, "model": used_model}
+            except Exception as exc:
+                last_error = exc
+                err_str = str(exc)
+                if secret:
+                    err_str = err_str.replace(secret, "[REDACTED]")
+                # Only retry automatically on JSON/schema parsing failures, not auth/quota errors
+                if attempt == 0 and isinstance(exc, (ValueError, json.JSONDecodeError)):
+                    repair_note = (
+                        f"Output trước không hợp lệ ({err_str[:400]}). "
+                        "TUYỆT ĐỐI KHÔNG gọi tool hay tạo file ngoài — hãy in TRỰC TIẾP DUY NHẤT 1 đối tượng JSON hợp lệ đúng schema."
+                    )
+                    continue
+                raise RuntimeError(err_str) from exc
+
+        raise RuntimeError(f"Gọi AI cho role {role} thất bại: {last_error}")
+
+    async def invoke_text(
+        self,
+        *,
+        role: str,
+        system_prompt: str,
+        user_prompt: str,
+        timeout_seconds: int = 240,
+    ) -> tuple[str, dict[str, str]]:
+        """Execute a raw text completion (used for delimiter-based multi-file coding outputs)."""
+        conn = self.resolve_role_connection(role)
+        if not conn:
+            raise RoleNotAssignedError(
+                f"Vai trò {role} chưa được gắn kết nối AI. Hãy vào tab Đội ngũ AI để gán kết nối (API hoặc Worker) cho {role}."
+            )
+
+        provider = conn["provider"]
+        model = conn.get("model") or ""
+        endpoint = conn.get("endpoint") or ""
+        secret = conn.get("secret") or ""
+        conn_name = conn.get("name") or role
+        lock_key = str(conn.get("worker_id") or conn.get("id") or conn_name)
+
+        async with self._lock_for(lock_key):
+            full_prompt = f"{system_prompt.strip()}\n\n--- INPUT ---\n{user_prompt.strip()}"
+            if provider == "managed":
+                manager_url = os.environ.get("WORKER_MANAGER_URL", "http://127.0.0.1:8060").rstrip("/")
+                async with httpx.AsyncClient(timeout=timeout_seconds + 25) as http:
+                    res = await http.post(
+                        f"{manager_url}/api/workers/{endpoint}/run",
+                        json={"prompt": full_prompt, "timeout_seconds": timeout_seconds},
+                    )
+                    if res.status_code != 200:
+                        try:
+                            detail = res.json().get("detail", res.text[:500])
+                        except ValueError:
+                            detail = res.text[:500]
+                        raise RuntimeError(f"Worker {conn_name}: {detail}")
+                    body = res.json()
+                raw_text = str(body.get("text") or "")
+                used_model = str(body.get("model") or model or "CLI default")
+            elif provider in ("openai", "gemini", "anthropic", "groq", "compatible"):
+                raw_text = await _call_api_provider(
+                    provider=provider,
+                    endpoint=endpoint,
+                    model=model,
+                    secret=secret,
+                    system_prompt=system_prompt,
+                    user_prompt=user_prompt,
+                    timeout_seconds=timeout_seconds,
+                    json_mode=False,
+                )
+                used_model = model
+            else:
+                raise RuntimeError(
+                    f"Kết nối {conn_name} dùng loại {provider} không hỗ trợ chạy trong Docker."
+                )
+            if not raw_text.strip():
+                raise ValueError("Model trả về nội dung rỗng")
+            return raw_text, {"connection_name": conn_name, "provider": provider, "model": used_model}

@@ -1,0 +1,868 @@
+"""Shared database layer (PostgreSQL with SKIP LOCKED in Docker; SQLite fallback for local/tests)."""
+from __future__ import annotations
+
+import os
+import time
+import uuid
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+from sqlalchemy import (
+    JSON,
+    Boolean,
+    Column,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    MetaData,
+    String,
+    Table,
+    Text,
+    UniqueConstraint,
+    create_engine,
+    delete,
+    desc,
+    insert,
+    select,
+    update,
+)
+from sqlalchemy.engine import Engine
+
+
+def utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def new_id() -> str:
+    return uuid.uuid4().hex
+
+
+metadata = MetaData()
+
+projects = Table(
+    "projects",
+    metadata,
+    Column("id", String(32), primary_key=True),
+    Column("name", String(200), nullable=False),
+    Column("product_type", String(80), nullable=False, default="Web / Local App"),
+    Column("workspace_path", Text, nullable=False, default=""),
+    Column("verify_command", Text, nullable=False, default=""),
+    Column("description", Text, nullable=False, default=""),
+    Column("stage", Integer, nullable=False, default=0),
+    Column("status", String(40), nullable=False, default="active"),
+    Column("paused", Boolean, nullable=False, default=False),
+    Column("tech_constraints", Text, nullable=False, default=""),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("updated_at", DateTime(timezone=True), nullable=False),
+)
+
+evidence_items = Table(
+    "evidence_items",
+    metadata,
+    Column("id", String(32), primary_key=True),
+    Column("project_id", String(32), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True),
+    Column("code", String(24), nullable=False),
+    Column("kind", String(80), nullable=False),
+    Column("title", String(240), nullable=False),
+    Column("content", Text, nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    UniqueConstraint("project_id", "code", name="uq_project_evidence_code"),
+)
+
+messages = Table(
+    "messages",
+    metadata,
+    Column("id", String(32), primary_key=True),
+    Column("project_id", String(32), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True),
+    Column("sender", String(20), nullable=False),  # 'user' | 'pm' | 'system'
+    Column("role", String(32), nullable=False, default="PM"),
+    Column("content", Text, nullable=False),
+    Column("actions_json", JSON, nullable=False, default=list),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+)
+
+artifacts = Table(
+    "artifacts",
+    metadata,
+    Column("id", String(32), primary_key=True),
+    Column("project_id", String(32), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True),
+    Column("kind", String(48), nullable=False, index=True),  # requirement, adr, api_contract, ...
+    Column("version", Integer, nullable=False),
+    Column("status", String(24), nullable=False, default="draft"),  # draft | in_review | approved | superseded
+    Column("title", String(240), nullable=False),
+    Column("stage_label", String(60), nullable=False, default="Giai đoạn 1"),
+    Column("owner_role", String(32), nullable=False, default="BA"),
+    Column("data_json", JSON, nullable=False),
+    Column("diagrams_json", JSON, nullable=False, default=list),
+    Column("validation_json", JSON, nullable=False, default=dict),
+    Column("created_by", String(200), nullable=False, default="BA"),
+    Column("approved_at", DateTime(timezone=True), nullable=True),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    UniqueConstraint("project_id", "kind", "version", name="uq_project_artifact_version"),
+)
+
+objections = Table(
+    "objections",
+    metadata,
+    Column("id", String(32), primary_key=True),
+    Column("project_id", String(32), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True),
+    Column("code", String(32), nullable=False),
+    Column("raised_by", String(32), nullable=False),
+    Column("target_artifact", String(48), nullable=False),
+    Column("target_ref", String(80), nullable=False),
+    Column("severity", String(20), nullable=False, default="blocking"),
+    Column("reason", Text, nullable=False),
+    Column("options_json", JSON, nullable=False, default=list),
+    Column("debate_round", Integer, nullable=False, default=0),
+    Column("pm_response", Text, nullable=False, default=""),
+    Column("status", String(32), nullable=False, default="escalated"),  # open | pm_replied | escalated | resolved
+    Column("resolution_json", JSON, nullable=True),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("resolved_at", DateTime(timezone=True), nullable=True),
+)
+
+execution_jobs = Table(
+    "execution_jobs",
+    metadata,
+    Column("id", String(32), primary_key=True),
+    Column("project_id", String(32), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True),
+    Column("task_id", String(64), nullable=False),
+    Column("wave", Integer, nullable=False, default=0),
+    Column("role", String(32), nullable=False, index=True),
+    Column("title", String(240), nullable=False),
+    Column("status", String(24), nullable=False, default="pending", index=True),  # pending|running|blocked|completed|failed
+    Column("payload_json", JSON, nullable=False, default=dict),
+    Column("result_json", JSON, nullable=True),
+    Column("worker_name", String(120), nullable=False, default=""),
+    Column("model_used", String(160), nullable=False, default=""),
+    Column("attempt", Integer, nullable=False, default=0),
+    Column("max_attempts", Integer, nullable=False, default=2),
+    Column("lease_token", String(64), nullable=True),
+    Column("lease_expires_at", DateTime(timezone=True), nullable=True),
+    Column("last_error", Text, nullable=False, default=""),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("started_at", DateTime(timezone=True), nullable=True),
+    Column("finished_at", DateTime(timezone=True), nullable=True),
+)
+Index("ix_exec_jobs_claim", execution_jobs.c.status, execution_jobs.c.created_at)
+
+domain_events = Table(
+    "domain_events",
+    metadata,
+    Column("seq", Integer, primary_key=True, autoincrement=True),
+    Column("id", String(32), nullable=False, unique=True),
+    Column("project_id", String(32), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True),
+    Column("role", String(64), nullable=False),
+    Column("event_type", String(80), nullable=False, index=True),
+    Column("summary", Text, nullable=False),
+    Column("payload_json", JSON, nullable=False, default=dict),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+)
+
+
+def build_engine(default_sqlite_path: Path) -> Engine:
+    url = os.environ.get("DATABASE_URL", "").strip()
+    if not url:
+        default_sqlite_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        url = f"sqlite:///{default_sqlite_path}"
+    connect_args = {"check_same_thread": False} if url.startswith("sqlite") else {}
+    engine = create_engine(url, pool_pre_ping=True, future=True, connect_args=connect_args)
+    if url.startswith("postgresql"):
+        # Wait briefly for Postgres container startup if booting concurrently.
+        deadline = time.monotonic() + 20
+        while True:
+            try:
+                metadata.create_all(engine)
+                break
+            except Exception:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.6)
+    else:
+        metadata.create_all(engine)
+    return engine
+
+
+def iso(dt: datetime | None) -> str | None:
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.isoformat()
+
+
+class CoreStore:
+    """Repository & durable SKIP LOCKED job queue backed by PostgreSQL (or SQLite in tests)."""
+
+    def __init__(self, engine: Engine):
+        self.engine = engine
+        self.is_postgres = engine.dialect.name == "postgresql"
+
+    # ---------- Projects ----------
+    def list_projects(self) -> list[dict[str, Any]]:
+        with self.engine.begin() as conn:
+            rows = conn.execute(select(projects).order_by(desc(projects.c.updated_at))).mappings().all()
+            return [self._ser_project(r) for r in rows]
+
+    def get_project(self, project_id: str) -> dict[str, Any] | None:
+        with self.engine.begin() as conn:
+            row = conn.execute(select(projects).where(projects.c.id == project_id)).mappings().first()
+            return self._ser_project(row) if row else None
+
+    def create_project(
+        self,
+        *,
+        name: str,
+        product_type: str,
+        workspace_path: str,
+        verify_command: str,
+        description: str,
+    ) -> dict[str, Any]:
+        now = utc_now()
+        pid = new_id()
+        with self.engine.begin() as conn:
+            conn.execute(
+                insert(projects).values(
+                    id=pid,
+                    name=name.strip(),
+                    product_type=product_type.strip() or "Web / Local App",
+                    workspace_path=workspace_path.strip(),
+                    verify_command=verify_command.strip(),
+                    description=description.strip(),
+                    stage=0,
+                    status="active",
+                    paused=False,
+                    tech_constraints="",
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+            self._append_event(
+                conn,
+                pid,
+                "User",
+                "project.created",
+                f"Khởi tạo dự án: {name.strip()}",
+                {"product_type": product_type, "workspace_path": workspace_path},
+            )
+        return self.get_project(pid)  # type: ignore[return-value]
+
+    def update_project(self, project_id: str, **fields: Any) -> dict[str, Any] | None:
+        fields["updated_at"] = utc_now()
+        with self.engine.begin() as conn:
+            conn.execute(update(projects).where(projects.c.id == project_id).values(**fields))
+        return self.get_project(project_id)
+
+    def delete_project(self, project_id: str) -> None:
+        with self.engine.begin() as conn:
+            for tbl in (domain_events, execution_jobs, objections, artifacts, messages, evidence_items):
+                conn.execute(delete(tbl).where(tbl.c.project_id == project_id))
+            conn.execute(delete(projects).where(projects.c.id == project_id))
+
+    # ---------- Evidence ----------
+    def list_evidence(self, project_id: str) -> list[dict[str, Any]]:
+        with self.engine.begin() as conn:
+            rows = conn.execute(
+                select(evidence_items).where(evidence_items.c.project_id == project_id).order_by(evidence_items.c.created_at)
+            ).mappings().all()
+            return [self._ser_row(r) for r in rows]
+
+    def add_evidence(self, project_id: str, *, kind: str, title: str, content: str) -> dict[str, Any]:
+        now = utc_now()
+        eid = new_id()
+        with self.engine.begin() as conn:
+            existing = conn.execute(
+                select(evidence_items.c.code).where(evidence_items.c.project_id == project_id)
+            ).scalars().all()
+            next_num = len(existing) + 1
+            code = f"EV-{next_num:02d}"
+            while code in existing:
+                next_num += 1
+                code = f"EV-{next_num:02d}"
+            conn.execute(
+                insert(evidence_items).values(
+                    id=eid,
+                    project_id=project_id,
+                    code=code,
+                    kind=kind.strip(),
+                    title=title.strip(),
+                    content=content.strip(),
+                    created_at=now,
+                )
+            )
+            self._append_event(
+                conn,
+                project_id,
+                "User",
+                "evidence.added",
+                f"Nạp bằng chứng {code}: {title.strip()}",
+                {"code": code, "kind": kind, "title": title},
+            )
+            row = conn.execute(select(evidence_items).where(evidence_items.c.id == eid)).mappings().first()
+            return self._ser_row(row)
+
+    # ---------- Messages ----------
+    def list_messages(self, project_id: str) -> list[dict[str, Any]]:
+        with self.engine.begin() as conn:
+            rows = conn.execute(
+                select(messages).where(messages.c.project_id == project_id).order_by(messages.c.created_at)
+            ).mappings().all()
+            return [self._ser_row(r) for r in rows]
+
+    def add_message(
+        self,
+        project_id: str,
+        *,
+        sender: str,
+        role: str,
+        content: str,
+        actions: list[str] | None = None,
+    ) -> dict[str, Any]:
+        now = utc_now()
+        mid = new_id()
+        with self.engine.begin() as conn:
+            conn.execute(
+                insert(messages).values(
+                    id=mid,
+                    project_id=project_id,
+                    sender=sender,
+                    role=role,
+                    content=content,
+                    actions_json=actions or [],
+                    created_at=now,
+                )
+            )
+            conn.execute(update(projects).where(projects.c.id == project_id).values(updated_at=now))
+            row = conn.execute(select(messages).where(messages.c.id == mid)).mappings().first()
+            return self._ser_row(row)
+
+    # ---------- Artifacts ----------
+    def list_latest_artifacts(self, project_id: str) -> list[dict[str, Any]]:
+        with self.engine.begin() as conn:
+            rows = conn.execute(
+                select(artifacts)
+                .where(artifacts.c.project_id == project_id)
+                .order_by(artifacts.c.kind, desc(artifacts.c.version))
+            ).mappings().all()
+            latest: dict[str, dict[str, Any]] = {}
+            for r in rows:
+                if r["kind"] not in latest:
+                    latest[r["kind"]] = self._ser_row(r)
+            return list(latest.values())
+
+    def get_latest_artifact(self, project_id: str, kind: str) -> dict[str, Any] | None:
+        with self.engine.begin() as conn:
+            row = conn.execute(
+                select(artifacts)
+                .where(artifacts.c.project_id == project_id, artifacts.c.kind == kind)
+                .order_by(desc(artifacts.c.version))
+                .limit(1)
+            ).mappings().first()
+            return self._ser_row(row) if row else None
+
+    def list_artifact_versions(self, project_id: str, kind: str) -> list[dict[str, Any]]:
+        with self.engine.begin() as conn:
+            rows = conn.execute(
+                select(artifacts)
+                .where(artifacts.c.project_id == project_id, artifacts.c.kind == kind)
+                .order_by(desc(artifacts.c.version))
+            ).mappings().all()
+            return [self._ser_row(r) for r in rows]
+
+    def has_active_job(self, project_id: str, role: str) -> dict[str, Any] | None:
+        with self.engine.begin() as conn:
+            row = conn.execute(
+                select(execution_jobs)
+                .where(
+                    execution_jobs.c.project_id == project_id,
+                    execution_jobs.c.role == role,
+                    execution_jobs.c.status.in_(["pending", "running"]),
+                )
+                .limit(1)
+            ).mappings().first()
+            return self._ser_row(row) if row else None
+
+    def cancel_job(self, project_id: str, job_id: str) -> dict[str, Any] | None:
+        now = utc_now()
+        with self.engine.begin() as conn:
+            row = conn.execute(
+                select(execution_jobs).where(execution_jobs.c.id == job_id, execution_jobs.c.project_id == project_id)
+            ).mappings().first()
+            if not row or row["status"] not in ("pending", "running"):
+                return None
+            conn.execute(
+                update(execution_jobs)
+                .where(execution_jobs.c.id == job_id)
+                .values(status="blocked", last_error="Đã hủy bởi người dùng", lease_token=None, lease_expires_at=None, finished_at=now)
+            )
+            self._append_event(
+                conn,
+                project_id,
+                "User",
+                "job.cancelled",
+                f"Người dùng hủy ticket {row['task_id']}",
+                {"job_id": job_id, "task_id": row["task_id"]},
+            )
+            updated = conn.execute(select(execution_jobs).where(execution_jobs.c.id == job_id)).mappings().first()
+            return self._ser_row(updated)
+
+    def save_artifact(
+        self,
+        project_id: str,
+        *,
+        kind: str,
+        title: str,
+        stage_label: str,
+        owner_role: str,
+        status: str,
+        data: dict[str, Any],
+        diagrams: list[dict[str, Any]] | None = None,
+        validation: dict[str, Any] | None = None,
+        created_by: str = "BA",
+    ) -> dict[str, Any]:
+        now = utc_now()
+        aid = new_id()
+        with self.engine.begin() as conn:
+            prev = conn.execute(
+                select(artifacts.c.id, artifacts.c.version)
+                .where(artifacts.c.project_id == project_id, artifacts.c.kind == kind)
+                .order_by(desc(artifacts.c.version))
+                .limit(1)
+            ).first()
+            version = (prev.version + 1) if prev else 1
+            if prev:
+                conn.execute(
+                    update(artifacts)
+                    .where(artifacts.c.project_id == project_id, artifacts.c.kind == kind, artifacts.c.status != "approved")
+                    .values(status="superseded")
+                )
+            conn.execute(
+                insert(artifacts).values(
+                    id=aid,
+                    project_id=project_id,
+                    kind=kind,
+                    version=version,
+                    status=status,
+                    title=title,
+                    stage_label=stage_label,
+                    owner_role=owner_role,
+                    data_json=data,
+                    diagrams_json=diagrams or [],
+                    validation_json=validation or {},
+                    created_by=created_by[:200],
+                    approved_at=now if status == "approved" else None,
+                    created_at=now,
+                )
+            )
+            event_role = "User" if created_by.startswith("User") else owner_role
+            self._append_event(
+                conn,
+                project_id,
+                event_role,
+                "artifact.created",
+                f"Lưu hồ sơ {title} (v{version})",
+                {"kind": kind, "version": version, "status": status, "created_by": created_by, "validation": validation or {}},
+            )
+            row = conn.execute(select(artifacts).where(artifacts.c.id == aid)).mappings().first()
+            return self._ser_row(row)
+
+    def approve_artifact(self, project_id: str, kind: str) -> dict[str, Any] | None:
+        now = utc_now()
+        with self.engine.begin() as conn:
+            row = conn.execute(
+                select(artifacts)
+                .where(artifacts.c.project_id == project_id, artifacts.c.kind == kind)
+                .order_by(desc(artifacts.c.version))
+                .limit(1)
+            ).mappings().first()
+            if not row:
+                return None
+            conn.execute(
+                update(artifacts).where(artifacts.c.id == row["id"]).values(status="approved", approved_at=now)
+            )
+            self._append_event(
+                conn,
+                project_id,
+                "User",
+                "artifact.approved",
+                f"Người dùng duyệt hồ sơ {row['title']} (v{row['version']})",
+                {"kind": kind, "version": row["version"]},
+            )
+            updated = conn.execute(select(artifacts).where(artifacts.c.id == row["id"])).mappings().first()
+            return self._ser_row(updated)
+
+    # ---------- Objections ----------
+    def list_objections(self, project_id: str) -> list[dict[str, Any]]:
+        with self.engine.begin() as conn:
+            rows = conn.execute(
+                select(objections).where(objections.c.project_id == project_id).order_by(desc(objections.c.created_at))
+            ).mappings().all()
+            return [self._ser_row(r) for r in rows]
+
+    def create_objection(
+        self,
+        project_id: str,
+        *,
+        raised_by: str,
+        target_artifact: str,
+        target_ref: str,
+        severity: str,
+        reason: str,
+        options: list[dict[str, Any]],
+        debate_round: int = 1,
+    ) -> dict[str, Any]:
+        now = utc_now()
+        oid = new_id()
+        with self.engine.begin() as conn:
+            count = len(
+                conn.execute(select(objections.c.id).where(objections.c.project_id == project_id)).all()
+            )
+            code = f"OBJ-{count + 1:02d}"
+            # Max 1 internal debate round; escalate directly to user once debate_round >= 1
+            status = "escalated" if debate_round >= 1 else "open"
+            conn.execute(
+                insert(objections).values(
+                    id=oid,
+                    project_id=project_id,
+                    code=code,
+                    raised_by=raised_by,
+                    target_artifact=target_artifact,
+                    target_ref=target_ref,
+                    severity=severity,
+                    reason=reason,
+                    options_json=options,
+                    debate_round=debate_round,
+                    pm_response="",
+                    status=status,
+                    resolution_json=None,
+                    created_at=now,
+                    resolved_at=None,
+                )
+            )
+            self._append_event(
+                conn,
+                project_id,
+                raised_by,
+                "objection.raised",
+                f"Phiếu phản biện {code} ({target_ref}): {reason[:120]}",
+                {"code": code, "target_ref": target_ref, "severity": severity, "debate_round": debate_round},
+            )
+            row = conn.execute(select(objections).where(objections.c.id == oid)).mappings().first()
+            return self._ser_row(row)
+
+    def resolve_objection(self, project_id: str, objection_id: str, *, option_id: str, note: str = "") -> dict[str, Any] | None:
+        now = utc_now()
+        with self.engine.begin() as conn:
+            row = conn.execute(
+                select(objections).where(objections.c.id == objection_id, objections.c.project_id == project_id)
+            ).mappings().first()
+            if not row:
+                return None
+            resolution = {"option_id": option_id, "note": note.strip(), "decided_by": "User"}
+            conn.execute(
+                update(objections)
+                .where(objections.c.id == objection_id)
+                .values(status="resolved", resolution_json=resolution, resolved_at=now)
+            )
+            self._append_event(
+                conn,
+                project_id,
+                "User",
+                "objection.resolved",
+                f"Người dùng chốt {row['code']} → Option {option_id}",
+                {"code": row["code"], **resolution},
+            )
+            updated = conn.execute(select(objections).where(objections.c.id == objection_id)).mappings().first()
+            return self._ser_row(updated)
+
+    # ---------- Execution Jobs (SKIP LOCKED Queue) ----------
+    def enqueue_job(
+        self,
+        project_id: str,
+        *,
+        task_id: str,
+        role: str,
+        title: str,
+        payload: dict[str, Any],
+        wave: int = 0,
+        max_attempts: int = 2,
+    ) -> dict[str, Any]:
+        now = utc_now()
+        jid = new_id()
+        with self.engine.begin() as conn:
+            conn.execute(
+                insert(execution_jobs).values(
+                    id=jid,
+                    project_id=project_id,
+                    task_id=task_id,
+                    wave=wave,
+                    role=role,
+                    title=title,
+                    status="pending",
+                    payload_json=payload,
+                    result_json=None,
+                    worker_name="",
+                    model_used="",
+                    attempt=0,
+                    max_attempts=max_attempts,
+                    lease_token=None,
+                    lease_expires_at=None,
+                    last_error="",
+                    created_at=now,
+                    started_at=None,
+                    finished_at=None,
+                )
+            )
+            self._append_event(
+                conn,
+                project_id,
+                "System",
+                "job.enqueued",
+                f"Tạo ticket {task_id} giao phòng {role}: {title}",
+                {"job_id": jid, "task_id": task_id, "role": role, "wave": wave},
+            )
+            row = conn.execute(select(execution_jobs).where(execution_jobs.c.id == jid)).mappings().first()
+            return self._ser_row(row)
+
+    def list_jobs(self, project_id: str) -> list[dict[str, Any]]:
+        with self.engine.begin() as conn:
+            rows = conn.execute(
+                select(execution_jobs)
+                .where(execution_jobs.c.project_id == project_id)
+                .order_by(desc(execution_jobs.c.created_at))
+            ).mappings().all()
+            return [self._ser_row(r) for r in rows]
+
+    def recover_stale_jobs(self) -> int:
+        """Immediately recover any jobs stranded in `running` when the web process restarts."""
+        now = utc_now()
+        recovered = 0
+        with self.engine.begin() as conn:
+            rows = conn.execute(
+                select(execution_jobs).where(execution_jobs.c.status == "running")
+            ).mappings().all()
+            for row in rows:
+                next_status = "pending" if row["attempt"] < row["max_attempts"] else "failed"
+                conn.execute(
+                    update(execution_jobs)
+                    .where(execution_jobs.c.id == row["id"])
+                    .values(
+                        status=next_status,
+                        lease_token=None,
+                        lease_expires_at=None,
+                        started_at=None if next_status == "pending" else row["started_at"],
+                        finished_at=now if next_status == "failed" else None,
+                        last_error="Hệ thống vừa khởi động lại khi ticket đang chạy — tự động thu hồi.",
+                    )
+                )
+                self._append_event(
+                    conn,
+                    row["project_id"],
+                    "System",
+                    "job.recovered",
+                    f"Tự động thu hồi ticket {row['task_id']} sau khi khởi động lại ({next_status})",
+                    {"job_id": row["id"], "task_id": row["task_id"], "next_status": next_status},
+                )
+                recovered += 1
+        return recovered
+
+    def claim_next_job(self, *, dispatcher_id: str = "dispatcher-1", lease_seconds: int = 360) -> dict[str, Any] | None:
+        """Atomically claim one pending job whose project is not paused (PostgreSQL SKIP LOCKED)."""
+        now = utc_now()
+        with self.engine.begin() as conn:
+            # Recover expired leases first
+            conn.execute(
+                update(execution_jobs)
+                .where(
+                    execution_jobs.c.status == "running",
+                    execution_jobs.c.lease_expires_at.is_not(None),
+                    execution_jobs.c.lease_expires_at < now,
+                )
+                .values(status="pending", lease_token=None, lease_expires_at=None, last_error="Lease expired; re-queued")
+            )
+            stmt = (
+                select(execution_jobs)
+                .join(projects, projects.c.id == execution_jobs.c.project_id)
+                .where(execution_jobs.c.status == "pending", projects.c.paused.is_(False))
+                .order_by(execution_jobs.c.created_at)
+                .limit(1)
+            )
+            if self.is_postgres:
+                stmt = stmt.with_for_update(skip_locked=True)
+            row = conn.execute(stmt).mappings().first()
+            if not row:
+                return None
+            lease_token = new_id()
+            expires = now + timedelta(seconds=lease_seconds)
+            res = conn.execute(
+                update(execution_jobs)
+                .where(execution_jobs.c.id == row["id"], execution_jobs.c.status == "pending")
+                .values(
+                    status="running",
+                    attempt=row["attempt"] + 1,
+                    lease_token=lease_token,
+                    lease_expires_at=expires,
+                    started_at=now,
+                    last_error="",
+                )
+            )
+            if res.rowcount != 1:
+                return None
+            self._append_event(
+                conn,
+                row["project_id"],
+                row["role"],
+                "job.claimed",
+                f"Phòng {row['role']} nhận ticket {row['task_id']} (lần {row['attempt'] + 1}/{row['max_attempts']})",
+                {"job_id": row["id"], "task_id": row["task_id"], "dispatcher": dispatcher_id},
+            )
+            claimed = conn.execute(select(execution_jobs).where(execution_jobs.c.id == row["id"])).mappings().first()
+            return self._ser_row(claimed)
+
+    def complete_job(
+        self,
+        job_id: str,
+        *,
+        worker_name: str,
+        model_used: str,
+        result: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        now = utc_now()
+        with self.engine.begin() as conn:
+            row = conn.execute(select(execution_jobs).where(execution_jobs.c.id == job_id)).mappings().first()
+            if not row:
+                return None
+            conn.execute(
+                update(execution_jobs)
+                .where(execution_jobs.c.id == job_id)
+                .values(
+                    status="completed",
+                    worker_name=worker_name,
+                    model_used=model_used,
+                    result_json=result,
+                    lease_token=None,
+                    lease_expires_at=None,
+                    finished_at=now,
+                    last_error="",
+                )
+            )
+            self._append_event(
+                conn,
+                row["project_id"],
+                row["role"],
+                "job.completed",
+                f"Hoàn tất {row['task_id']} ({worker_name or row['role']})",
+                {"job_id": job_id, "task_id": row["task_id"], "worker": worker_name, "model": model_used},
+            )
+            updated = conn.execute(select(execution_jobs).where(execution_jobs.c.id == job_id)).mappings().first()
+            return self._ser_row(updated)
+
+    def fail_job(self, job_id: str, *, error: str, worker_name: str = "", block: bool = False) -> dict[str, Any] | None:
+        now = utc_now()
+        with self.engine.begin() as conn:
+            row = conn.execute(select(execution_jobs).where(execution_jobs.c.id == job_id)).mappings().first()
+            if not row:
+                return None
+            if block:
+                next_status = "blocked"
+            elif row["attempt"] < row["max_attempts"]:
+                next_status = "pending"
+            else:
+                next_status = "failed"
+            conn.execute(
+                update(execution_jobs)
+                .where(execution_jobs.c.id == job_id)
+                .values(
+                    status=next_status,
+                    worker_name=worker_name or row["worker_name"],
+                    last_error=error[:2000],
+                    lease_token=None,
+                    lease_expires_at=None,
+                    finished_at=now if next_status in ("failed", "blocked") else None,
+                )
+            )
+            self._append_event(
+                conn,
+                row["project_id"],
+                row["role"],
+                f"job.{next_status}",
+                f"Ticket {row['task_id']} {next_status}: {error[:160]}",
+                {"job_id": job_id, "task_id": row["task_id"], "error": error[:1000], "attempt": row["attempt"]},
+            )
+            updated = conn.execute(select(execution_jobs).where(execution_jobs.c.id == job_id)).mappings().first()
+            return self._ser_row(updated)
+
+    def retry_job(self, project_id: str, job_id: str) -> dict[str, Any] | None:
+        with self.engine.begin() as conn:
+            row = conn.execute(
+                select(execution_jobs).where(execution_jobs.c.id == job_id, execution_jobs.c.project_id == project_id)
+            ).mappings().first()
+            if not row or row["status"] not in ("failed", "blocked"):
+                return None
+            conn.execute(
+                update(execution_jobs)
+                .where(execution_jobs.c.id == job_id)
+                .values(status="pending", attempt=0, last_error="", finished_at=None, lease_token=None, lease_expires_at=None)
+            )
+            self._append_event(
+                conn,
+                project_id,
+                "User",
+                "job.retried",
+                f"Người dùng cho chạy lại ticket {row['task_id']}",
+                {"job_id": job_id, "task_id": row["task_id"]},
+            )
+            updated = conn.execute(select(execution_jobs).where(execution_jobs.c.id == job_id)).mappings().first()
+            return self._ser_row(updated)
+
+    # ---------- Domain Events ----------
+    def add_event(self, project_id: str, role: str, event_type: str, summary: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        with self.engine.begin() as conn:
+            seq = self._append_event(conn, project_id, role, event_type, summary, payload or {})
+            row = conn.execute(select(domain_events).where(domain_events.c.seq == seq)).mappings().first()
+            return self._ser_row(row)
+
+    def list_events(self, project_id: str, *, after_seq: int = 0, limit: int = 200) -> list[dict[str, Any]]:
+        with self.engine.begin() as conn:
+            stmt = select(domain_events).where(domain_events.c.project_id == project_id)
+            if after_seq > 0:
+                stmt = stmt.where(domain_events.c.seq > after_seq).order_by(domain_events.c.seq).limit(limit)
+            else:
+                stmt = stmt.order_by(desc(domain_events.c.seq)).limit(limit)
+            rows = conn.execute(stmt).mappings().all()
+            return [self._ser_row(r) for r in rows]
+
+    def _append_event(
+        self,
+        conn: Any,
+        project_id: str,
+        role: str,
+        event_type: str,
+        summary: str,
+        payload: dict[str, Any],
+    ) -> int:
+        res = conn.execute(
+            insert(domain_events).values(
+                id=new_id(),
+                project_id=project_id,
+                role=(role or "System")[:64],
+                event_type=event_type[:80],
+                summary=summary,
+                payload_json=payload,
+                created_at=utc_now(),
+            )
+        )
+        return int(res.inserted_primary_key[0])
+
+    @staticmethod
+    def _ser_project(row: Any) -> dict[str, Any]:
+        return CoreStore._ser_row(row)
+
+    @staticmethod
+    def _ser_row(row: Any) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for k, v in dict(row).items():
+            out[k] = iso(v) if isinstance(v, datetime) else v
+        return out

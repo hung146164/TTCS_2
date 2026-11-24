@@ -1,0 +1,482 @@
+"""Private worker control plane. Never expose this port to the host/public network."""
+import asyncio
+import os
+import json
+import math
+import re
+import time
+from pathlib import Path
+from contextlib import asynccontextmanager
+import signal
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel, Field
+
+def configure_antigravity():
+    """Persist only container-owned workspace trust and terminal display defaults."""
+    if os.environ.get('CLI_PROVIDER') != 'antigravity':
+        return
+    directory = Path.home() / '.gemini' / 'antigravity-cli'
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    target = directory / 'settings.json'
+    settings = json.loads(target.read_text()) if target.exists() else {}
+    if not isinstance(settings, dict):
+        raise ValueError('Antigravity settings.json must contain an object')
+    trusted = settings.setdefault('trustedWorkspaces', [])
+    if not isinstance(trusted, list):
+        raise ValueError('trustedWorkspaces must be a list')
+    for folder in ('/workspace', '/opt'):
+        if folder not in trusted:
+            trusted.append(folder)
+    settings.setdefault('altScreenMode', 'never')
+    settings.setdefault('colorScheme', 'terminal')
+    settings.setdefault('useG1Credits', False)
+    temporary = directory / 'settings.json.worker.tmp'
+    temporary.write_text(json.dumps(settings))
+    temporary.chmod(0o600)
+    temporary.replace(target)
+
+@asynccontextmanager
+async def lifespan(app):
+    configure_antigravity()
+    yield
+
+app = FastAPI(lifespan=lifespan)
+gate = asyncio.Lock()
+
+class Probe(BaseModel):
+    model: str = Field(default='', max_length=200)
+
+
+class RunTask(BaseModel):
+    prompt: str = Field(min_length=1, max_length=120000)
+    model: str = Field(default='', max_length=200)
+    timeout_seconds: int = Field(default=150, ge=15, le=600)
+
+@app.get('/health')
+def health():
+    return {'ready': True, 'provider': os.environ['CLI_PROVIDER']}
+
+@app.post('/probe')
+async def probe(body: Probe):
+    if gate.locked():
+        raise HTTPException(409, 'Worker đang kiểm tra; thử lại sau')
+    async with gate:
+        provider = os.environ['CLI_PROVIDER']
+        if provider == 'codex':
+            login = await asyncio.create_subprocess_exec('codex', 'login', 'status', stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+            try:
+                await asyncio.wait_for(login.communicate(), 10)
+            except asyncio.TimeoutError:
+                login.kill()
+                await login.communicate()
+                return {'status': 'error', 'detail': 'Không đọc được phiên Codex; hãy kiểm tra worker.'}
+            if login.returncode:
+                return {'status': 'error', 'detail': 'Chưa đăng nhập Codex. Mở Worker Manager → Đăng nhập trên worker này, hoàn tất xác thực rồi Kiểm tra lại.'}
+        if body.model and not MODEL_ID.fullmatch(body.model):
+            raise HTTPException(422, 'Model ID không hợp lệ')
+        prompt = 'Reply with only OK. Do not use tools.'
+        if provider == 'codex':
+            args = ['codex', 'exec', '--ignore-user-config', '--ephemeral', '--skip-git-repo-check', '--sandbox', 'read-only']
+            if body.model:
+                args.extend(['--model', body.model])
+            args.append(prompt)
+        else:
+            # Probe only from the image-owned runtime folder, never an uploaded project.
+            args = ['agy', '--output-format', 'json', '--mode', 'plan', '--print-timeout', '45s']
+            if body.model:
+                args.extend(['--model', body.model])
+            args.extend(['-p', prompt])
+        process = await asyncio.create_subprocess_exec(*args, cwd='/opt' if provider == 'antigravity' else '/workspace', stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, start_new_session=True)
+        try:
+            stdout, stderr = await asyncio.wait_for(process.communicate(), 60)
+        except asyncio.TimeoutError:
+            os.killpg(process.pid, signal.SIGKILL)
+            await process.communicate()
+            return {'status': 'error', 'detail': 'CLI quá 60 giây. Hãy đăng nhập trong worker và kiểm tra quota.'}
+        if provider == 'antigravity':
+            return antigravity_probe_result(process.returncode, stdout, stderr)
+        success = process.returncode == 0 and 'OK' in stdout.decode(errors='replace')
+        return {'status': 'ok' if success else 'error', 'detail': 'Worker đã gọi model thành công' if success else (stderr or stdout).decode(errors='replace')[-700:] or 'CLI không trả lời OK'}
+
+
+def safe_cli_text(value):
+    value = re.sub(r'\x1b\][^\x07]*(?:\x07|\x1b\\)', '', value)
+    value = re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', value)
+    value = re.sub(r'https?://\S+', '[URL đăng nhập: mở bằng nút Đăng nhập]', value)
+    # Do not send credential-shaped strings from upstream diagnostics to the dashboard.
+    value = re.sub(r'[A-Za-z0-9_.%/+=:-]{40,}', '[đã ẩn]', value)
+    return value[-1800:]
+
+
+def antigravity_probe_result(returncode, stdout, stderr):
+    raw = stdout.decode(errors='replace')
+    try:
+        result = json.loads(raw)
+    except ValueError:
+        text = (stderr+stdout).decode(errors='replace')
+        detail = 'Chưa đăng nhập Antigravity. Nhấn Đăng nhập và hoàn tất xác thực Google.' if 'authentication' in text.lower() or 'sign in' in text.lower() else 'Antigravity không trả kết quả JSON hợp lệ. ' + safe_cli_text(text)
+        return {'status':'error','detail':detail}
+    if not isinstance(result, dict):
+        return {'status':'error','detail':'Antigravity trả sai định dạng kết quả.'}
+    success = returncode == 0 and result.get('status') == 'SUCCESS' and str(result.get('response','')).strip() == 'OK'
+    return {'status':'ok' if success else 'error', 'detail':'Worker đã gọi model thành công' if success else safe_cli_text(str(result.get('error') or result.get('response') or 'Antigravity chưa hoàn tất phản hồi.'))}
+
+
+
+def normalize_limits(result):
+    buckets = result.get('rateLimitsByLimitId') or {'codex': result.get('rateLimits') or {}}
+    limits = []
+    plan = None
+    for key, bucket in buckets.items():
+        if not isinstance(bucket, dict):
+            continue
+        plan = plan or bucket.get('planType')
+        for window in ('primary', 'secondary'):
+            value = bucket.get(window)
+            if not isinstance(value, dict):
+                continue
+            used = value.get('usedPercent')
+            if isinstance(used, bool) or not isinstance(used, (int, float)) or not math.isfinite(used):
+                continue
+            limits.append({'name': (bucket.get('limitName') or str(key)) + ' · ' + window,
+                'used_percent': max(0, min(100, used)),
+                'window_minutes': value.get('windowDurationMins'), 'resets_at': value.get('resetsAt')})
+    quota = {'status': 'ok' if limits else 'unavailable', 'source': 'Codex app-server',
+        'detail': 'Hạn mức tài khoản do OpenAI trả về; dùng chung giữa các worker dùng cùng tài khoản.' if limits else 'Nhà cung cấp chưa trả dữ liệu hạn mức.',
+        'limits': limits, 'plan_type': plan}
+    # These are authoritative service flags, never derive eligibility from a percentage.
+    if 'ordinaryUsageAllowed' in result:
+        quota['ordinary_usage_allowed'] = result['ordinaryUsageAllowed']
+    return quota
+
+async def codex_account():
+    process = await asyncio.create_subprocess_exec('codex', 'app-server', '--listen', 'stdio://',
+        cwd='/opt', stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL, start_new_session=True, limit=1024*1024)
+    async def request(identifier, method, params=None):
+        message = {'id': identifier, 'method': method}
+        if params is not None:
+            message['params'] = params
+        process.stdin.write((json.dumps(message)+'\n').encode())
+        await process.stdin.drain()
+        while True:
+            line = await process.stdout.readline()
+            if not line:
+                raise RuntimeError('app-server exited')
+            payload = json.loads(line)
+            if payload.get('id') == identifier and ('result' in payload or 'error' in payload):
+                return payload
+            # Reject unsolicited RPC requests; no tools or login are authorized here.
+            if 'id' in payload and 'method' in payload:
+                process.stdin.write((json.dumps({'id':payload['id'],'error':{'code':-32601,'message':'Read-only quota client'}})+'\n').encode())
+                await process.stdin.drain()
+    authenticated = False
+    method = None
+    try:
+        async def read():
+            nonlocal authenticated, method
+            hello = await request(1, 'initialize', {'clientInfo':{'name':'ai_worker_manager','title':'AI Worker Manager','version':'0.1.0'}})
+            if 'error' in hello:
+                raise RuntimeError('initialize rejected')
+            process.stdin.write(b'{"method":"initialized"}\n')
+            await process.stdin.drain()
+            payload = await request(2, 'account/read', {'refreshToken':False})
+            if 'error' in payload:
+                raise RuntimeError('account read rejected')
+            account = (payload.get('result') or {}).get('account') or {}
+            authenticated = bool(account)
+            method = account.get('type')
+            if not authenticated:
+                return {'status':'unavailable','source':'Codex app-server','detail':'Chưa đăng nhập Codex.','limits':[]}
+            if method not in ('chatgpt', 'chatgptAuthTokens'):
+                return {'status':'unavailable','source':'Codex app-server','detail':'Phương thức xác thực này không cung cấp quota ChatGPT.','limits':[]}
+            payload = await request(3, 'account/rateLimits/read')
+            if 'error' in payload:
+                return {'status':'error','source':'Codex app-server','detail':'Không đọc được hạn mức từ OpenAI; thử lại sau.','limits':[]}
+            return normalize_limits(payload.get('result') or {})
+        quota = await asyncio.wait_for(read(), 22)
+    except (asyncio.TimeoutError, RuntimeError, ValueError, OSError):
+        quota = {'status':'error','source':'Codex app-server','detail':'Không đọc được hạn mức (timeout hoặc lỗi giao thức); thử lại sau.','limits':[]}
+    finally:
+        if process.returncode is None:
+            try:
+                os.killpg(process.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                await asyncio.wait_for(process.communicate(), 3)
+            except asyncio.TimeoutError:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                await process.communicate()
+    return {'provider':'codex','authenticated':authenticated,'auth_method':method,'checked_at':time.time(),'quota':quota}
+
+@app.get('/account')
+async def account():
+    if gate.locked():
+        raise HTTPException(409, 'Worker đang kiểm tra; thử lại sau')
+    async with gate:
+        provider = os.environ['CLI_PROVIDER']
+        if provider == 'codex':
+            return await codex_account()
+        return await antigravity_account()
+
+async def antigravity_account():
+    # /usage is a native CLI quota command, not a model-generation prompt.
+    process = await asyncio.create_subprocess_exec('agy', '-p', '/usage', '--output-format', 'json', '--print-timeout', '15s',
+        cwd='/opt', stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE, start_new_session=True)
+    authenticated = None
+    communication = asyncio.create_task(process.communicate())
+    try:
+        stdout, stderr = await asyncio.wait_for(asyncio.shield(communication), 22)
+        raw = stdout.decode(errors='replace')
+        try:
+            result = json.loads(raw)
+        except ValueError:
+            result = {}
+        auth_needed = any(word in (stderr+stdout).decode(errors='replace').lower() for word in ('authentication required', 'not signed in', 'please sign in'))
+        if auth_needed:
+            authenticated = False
+            detail = 'Chưa đăng nhập Antigravity. Nhấn Đăng nhập để xác thực Google.'
+        elif process.returncode == 0 and (isinstance(result, dict) and result.get('status') == 'SUCCESS' or not result and bool(raw.strip()) and any(word in raw.lower() for word in ('quota', 'usage', 'remaining'))):
+            authenticated = True
+            detail = safe_cli_text(str(result.get('response') or raw)) if isinstance(result,dict) else 'CLI chưa cung cấp quota có cấu trúc.'
+        else:
+            detail = 'Chưa đọc được hạn mức Antigravity. Mở Đăng nhập, hoàn tất rồi dùng /usage trong CLI.'
+    except asyncio.TimeoutError:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        stdout, stderr = await communication
+        if b'Authentication required' in stderr+stdout:
+            authenticated = False
+            detail = 'Chưa đăng nhập Antigravity. Nhấn Đăng nhập để xác thực Google.'
+        else:
+            detail = 'Đọc hạn mức Antigravity quá thời gian. Có thể xem /usage trong phiên CLI.'
+    return {'provider':'antigravity','authenticated':authenticated,'auth_method':'google-oauth' if authenticated else None,'checked_at':time.time(),
+        'quota':{'status':'unavailable','source':'Antigravity CLI /usage','detail':detail or 'Chưa có quota dạng số. Có thể xem /usage trong CLI.','limits':[]}}
+
+
+MODEL_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}\Z')
+
+
+def parse_antigravity_models(text):
+    # `agy models` prints one slug and display name per line. Never parse login
+    # prompts or diagnostics as a catalog, and do not infer models from examples.
+    text = re.sub(r'\x1b\][^\x07]*(?:\x07|\x1b\\)', '', text)
+    text = re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', text)
+    models = []
+    seen = set()
+    for line in text.splitlines():
+        match = re.fullmatch(r'\s*([A-Za-z0-9][A-Za-z0-9._:/-]{0,199})(?:\t+| {2,})(\S[^\r\n]*)\s*', line)
+        if not match:
+            continue
+        identifier, name = match.groups()
+        # Slugs in this CLI are hyphenated; this also excludes table headers.
+        if '-' not in identifier or '://' in identifier or identifier in seen:
+            continue
+        if any(ord(char) < 32 for char in name) or len(name) > 300:
+            continue
+        seen.add(identifier)
+        models.append({'id':identifier, 'name':name.strip()})
+    return models
+
+
+async def stop_model_process(process):
+    if process.returncode is None:
+        try:
+            os.killpg(process.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        try:
+            await asyncio.wait_for(process.communicate(), 3)
+        except asyncio.TimeoutError:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            await process.communicate()
+
+
+async def codex_models():
+    process = await asyncio.create_subprocess_exec('codex', 'app-server', '--listen', 'stdio://',
+        cwd='/opt', stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL, start_new_session=True, limit=1024*1024)
+    sequence = 0
+    async def request(method, params=None):
+        nonlocal sequence
+        sequence += 1
+        identifier = sequence
+        payload = {'id':identifier, 'method':method}
+        if params is not None:
+            payload['params'] = params
+        process.stdin.write((json.dumps(payload)+'\n').encode())
+        await process.stdin.drain()
+        while True:
+            line = await process.stdout.readline()
+            if not line:
+                raise RuntimeError('app-server exited')
+            message = json.loads(line)
+            if not isinstance(message, dict):
+                raise ValueError('Invalid app-server message')
+            if message.get('id') == identifier and ('result' in message or 'error' in message):
+                if 'error' in message:
+                    raise RuntimeError('Model catalog request rejected')
+                return message['result']
+            if 'id' in message and 'method' in message:
+                # This connection is read-only: no tools, login, or approval requests.
+                process.stdin.write((json.dumps({'id':message['id'], 'error':{'code':-32601,'message':'Read-only model catalog client'}})+'\n').encode())
+                await process.stdin.drain()
+    async def read():
+        await request('initialize', {'clientInfo':{'name':'ai_worker_manager','title':'AI Worker Manager','version':'0.1.0'}})
+        process.stdin.write(b'{"method":"initialized"}\n')
+        await process.stdin.drain()
+        models = []
+        seen = set()
+        cursors = set()
+        cursor = None
+        while True:
+            params = {'limit':100, 'includeHidden':False}
+            if cursor is not None:
+                params['cursor'] = cursor
+            page = await request('model/list', params)
+            if not isinstance(page, dict) or not isinstance(page.get('data'), list):
+                raise ValueError('Invalid model catalog')
+            for item in page['data']:
+                if not isinstance(item, dict) or item.get('hidden'):
+                    continue
+                identifier = item.get('model') or item.get('id')
+                if not isinstance(identifier, str) or not MODEL_ID.fullmatch(identifier) or identifier in seen:
+                    continue
+                seen.add(identifier)
+                name = item.get('displayName') or identifier
+                models.append({'id':identifier, 'name':str(name)[:300], 'is_default':item.get('isDefault') is True})
+            cursor = page.get('nextCursor')
+            if not cursor:
+                return {'models':models, 'source':'Codex app-server model/list'}
+            if not isinstance(cursor, str) or cursor in cursors or len(cursors) >= 100:
+                raise ValueError('Invalid model pagination')
+            cursors.add(cursor)
+    try:
+        return await asyncio.wait_for(read(), 22)
+    finally:
+        await stop_model_process(process)
+
+
+async def antigravity_models():
+    process = await asyncio.create_subprocess_exec('agy', 'models', cwd='/opt',
+        stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE, start_new_session=True)
+    try:
+        stdout, stderr = await asyncio.wait_for(process.communicate(), 22)
+        output = (stderr + stdout).decode(errors='replace').lower()
+        if process.returncode != 0 or any(marker in output for marker in ('authentication required', 'not signed in', 'please sign in')):
+            raise RuntimeError('Antigravity model catalog unavailable')
+        catalog = parse_antigravity_models(stdout.decode(errors='replace'))
+        if not catalog:
+            raise ValueError('Unknown Antigravity model catalog format')
+        return {'models':catalog, 'source':'Antigravity CLI agy models'}
+    finally:
+        await stop_model_process(process)
+
+
+@app.get('/models')
+async def models():
+    if gate.locked():
+        raise HTTPException(409, 'Worker đang xử lý; thử lại sau')
+    async with gate:
+        try:
+            if os.environ['CLI_PROVIDER'] == 'codex':
+                return await codex_models()
+            if os.environ['CLI_PROVIDER'] == 'antigravity':
+                return await antigravity_models()
+            raise HTTPException(422, 'CLI này chưa hỗ trợ danh sách model')
+        except (asyncio.TimeoutError, RuntimeError, ValueError, OSError):
+            raise HTTPException(503, 'Chưa đọc được danh sách model từ CLI. Kiểm tra đăng nhập và thử tải lại.')
+
+
+@app.post('/run')
+async def run_prompt(body: RunTask):
+    """Execute one bounded read-only structured prompt on the authenticated CLI."""
+    if gate.locked():
+        raise HTTPException(409, 'Worker đang bận xử lý tác vụ khác; thử lại sau')
+    if body.model and not MODEL_ID.fullmatch(body.model):
+        raise HTTPException(422, 'Model ID không hợp lệ')
+    async with gate:
+        provider = os.environ['CLI_PROVIDER']
+        started = time.monotonic()
+        output_file = None
+        if provider == 'codex':
+            import tempfile
+            fd, output_file = tempfile.mkstemp(prefix='codex-out-', suffix='.txt', dir='/tmp')
+            os.close(fd)
+            args = [
+                'codex', 'exec', '--ignore-user-config', '--ephemeral',
+                '--skip-git-repo-check', '--sandbox', 'read-only',
+                '-o', output_file,
+            ]
+            if body.model:
+                args.extend(['--model', body.model])
+            args.append(body.prompt)
+        elif provider == 'antigravity':
+            args = [
+                'agy', '--output-format', 'json', '--mode', 'plan',
+                '--print-timeout', f'{max(15, body.timeout_seconds - 10)}s',
+            ]
+            if body.model:
+                args.extend(['--model', body.model])
+            args.extend(['-p', body.prompt])
+        else:
+            raise HTTPException(422, f'CLI provider không hỗ trợ: {provider}')
+
+        process = await asyncio.create_subprocess_exec(
+            *args,
+            cwd='/opt' if provider == 'antigravity' else '/workspace',
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            start_new_session=True,
+        )
+        try:
+            stdout, stderr = await asyncio.wait_for(process.communicate(), body.timeout_seconds)
+        except asyncio.TimeoutError:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            await process.communicate()
+            raise HTTPException(504, f'CLI quá thời gian {body.timeout_seconds}s')
+        finally:
+            if output_file and os.path.exists(output_file):
+                try:
+                    captured_last = Path(output_file).read_text(encoding='utf-8', errors='replace')
+                except OSError:
+                    captured_last = ''
+                try:
+                    os.unlink(output_file)
+                except OSError:
+                    pass
+            else:
+                captured_last = ''
+
+        elapsed = round(time.monotonic() - started, 2)
+        if provider == 'antigravity':
+            raw = stdout.decode(errors='replace')
+            try:
+                parsed = json.loads(raw)
+            except ValueError:
+                raise HTTPException(502, 'Antigravity không trả JSON hợp lệ: ' + safe_cli_text((stderr + stdout).decode(errors='replace')))
+            if process.returncode != 0 or not isinstance(parsed, dict) or parsed.get('status') != 'SUCCESS':
+                err_msg = str(parsed.get('error') or parsed.get('response') or stderr.decode(errors='replace')) if isinstance(parsed, dict) else raw
+                raise HTTPException(502, 'Antigravity lỗi thực thi: ' + safe_cli_text(err_msg))
+            return {'status': 'ok', 'text': str(parsed.get('response') or ''), 'model': body.model, 'provider': provider, 'duration_s': elapsed}
+
+        text = captured_last.strip() or stdout.decode(errors='replace').strip()
+        if process.returncode != 0 or not text:
+            err_msg = (stderr or stdout).decode(errors='replace')
+            raise HTTPException(502, 'Codex lỗi thực thi: ' + safe_cli_text(err_msg))
+        return {'status': 'ok', 'text': text, 'model': body.model, 'provider': provider, 'duration_s': elapsed}
