@@ -148,6 +148,12 @@ def sanitize_mermaid(kind: str, source: str) -> str:
         for line in lines[1:]:
             fixed = line
             if not fixed.strip().startswith(("classDef ", "style ", "linkStyle ", "%%")):
+                # Fix missing pipes on quoted link labels: `K2 -->"Có" K3` -> `K2 -->|"Có"| K3`
+                fixed = re.sub(
+                    r'(<-->|-->|-\.->|==>|---|-\.-|===)\s*"([^"\n]+)"\s*(?=[A-Za-z0-9_])',
+                    r'\1|"\2"| ',
+                    fixed,
+                )
                 # Replace semicolons inside quoted strings so Mermaid doesn't split statements
                 fixed = re.sub(r'"[^"]*"', lambda m: _replace_semicolons(m.group(0), " · "), fixed)
                 fixed = _auto_quote_flowchart_brackets(fixed)

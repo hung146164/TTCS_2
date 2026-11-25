@@ -410,22 +410,26 @@ def test_diagram_standards_sanitizer_and_quality_gate():
     assert '"mở phiên chơi"' in q_bare["sanitized"]
     assert q_bare["quality_issues"]  # flagged for lacking >= 3 entity column blocks
 
-    # 3. Flowchart auto-quotes unquoted parentheses while preserving cylinder [(DB)] and HTML entities
+    # 3. Flowchart auto-quotes unquoted parentheses, fixes missing link pipes, and preserves [(DB)] & HTML entities
     raw_flow = (
         "flowchart TD\n"
         "  subgraph UI[\"1. Giao diện\"]\n"
         "    A[Web UI (Admin &amp; Staff)]\n"
+        "    K2{\"Hợp lệ?\"}\n"
         "  end\n"
         "  subgraph Data[\"2. Dữ liệu\"]\n"
         "    DB[(PostgreSQL)]\n"
         "  end\n"
-        "  A --> DB\n"
+        "  A -->\"Gửi\" K2\n"
+        "  K2 -->\"Có\" DB\n"
     )
     q_flow = evaluate_diagram_quality("system-architecture", "flowchart", raw_flow, strict_architect=True)
     assert q_flow["valid"] is True
     assert q_flow["score"] == 100
     assert 'A["Web UI (Admin &amp; Staff)"]' in q_flow["sanitized"]
     assert "DB[(PostgreSQL)]" in q_flow["sanitized"]
+    assert 'K2 -->|"Có"| DB' in q_flow["sanitized"]
+    assert 'A -->|"Gửi"| K2' in q_flow["sanitized"]
 
     # 4. Grouped Wave DAG contains subgraph W1 / W2
     dag = build_grouped_wave_dag_mermaid(

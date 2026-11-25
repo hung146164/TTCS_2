@@ -896,7 +896,8 @@ function sanitizeMermaidClient(kind, source) {
     return [lines[0], ...lines.slice(1).map((l) => {
       const s = l.trim();
       if (s.startsWith('classDef ') || s.startsWith('style ') || s.startsWith('linkStyle ') || s.startsWith('%%')) return l;
-      let fixed = l.replace(/"[^"]*"/g, (m) => replaceNonEntitySemicolons(m, ' · '));
+      let fixed = l.replace(/(<-->|-->|-\.->|==>|---|-\.-|===)\s*"([^"\n]+)"\s*(?=[A-Za-z0-9_])/g, '$1|"$2"| ');
+      fixed = fixed.replace(/"[^"]*"/g, (m) => replaceNonEntitySemicolons(m, ' · '));
       fixed = fixed.replace(/([A-Za-z0-9_])\[([^\[\]\n]+)\]/g, (full, prefix, inner) => {
         const t = inner.trim();
         if (!t) return full;
