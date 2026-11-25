@@ -62,6 +62,7 @@ services:
     restart: unless-stopped
   codex:
     profiles: [images]
+    image: ai-orchestrator-codex:latest
     build:
       context: .
       dockerfile: docker/worker.Dockerfile
@@ -83,6 +84,7 @@ services:
     restart: unless-stopped
   antigravity:
     profiles: [images]
+    image: ai-orchestrator-antigravity:latest
     build:
       context: .
       dockerfile: docker/antigravity.Dockerfile
