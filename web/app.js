@@ -197,6 +197,13 @@ function openSSE(projectId) {
   closeSSE();
   if (!projectId) return;
   const es = new EventSource(`/api/projects/${projectId}/events/stream?after_seq=${lastEventSeq}`);
+  let openedOnce = false;
+  es.onopen = () => {
+    if (openedOnce) {
+      loadProjectSnapshot(projectId, false).catch(() => {});
+    }
+    openedOnce = true;
+  };
   es.addEventListener('domain_event', async (e) => {
     try {
       const ev = JSON.parse(e.data);
@@ -212,6 +219,15 @@ function openSSE(projectId) {
   });
   eventSource = es;
 }
+
+// Safety-net sync every 5s whenever any ticket is still pending/running so UI never freezes if SSE drops
+setInterval(() => {
+  if (!snapshot || !activeProjectId) return;
+  const hasActive = (snapshot.jobs || []).some((j) => j.status === 'running' || j.status === 'pending');
+  if (hasActive) {
+    loadProjectSnapshot(activeProjectId, false).catch(() => {});
+  }
+}, 5000);
 
 async function loadProjects() {
   projectList = await api('projects');

@@ -670,13 +670,21 @@ def create_workspace_router(store: CoreStore, engine: OrchestrationEngine) -> AP
         async def event_gen():
             cursor = after_seq
             yield f"event: ready\ndata: {json.dumps({'project_id': project_id, 'after_seq': cursor})}\n\n"
+            ticks = 0
             while True:
                 if await request.is_disconnected():
                     break
                 batch = await asyncio.to_thread(store.list_events, project_id, after_seq=cursor, limit=50)
-                for ev in batch:
-                    cursor = max(cursor, int(ev["seq"]))
-                    yield f"id: {ev['seq']}\nevent: domain_event\ndata: {json.dumps(ev, ensure_ascii=False)}\n\n"
+                if batch:
+                    ticks = 0
+                    for ev in batch:
+                        cursor = max(cursor, int(ev["seq"]))
+                        yield f"id: {ev['seq']}\nevent: domain_event\ndata: {json.dumps(ev, ensure_ascii=False)}\n\n"
+                else:
+                    ticks += 1
+                    if ticks >= 15:
+                        ticks = 0
+                        yield ": keepalive\n\n"
                 await asyncio.sleep(1.0)
 
         return StreamingResponse(
