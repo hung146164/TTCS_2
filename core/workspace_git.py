@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import fnmatch
+import hashlib
 import io
 import json
 import os
@@ -299,23 +300,105 @@ class ProjectWorkspaceManager:
         return out
 
     @staticmethod
-    def count_test_cases(worktree_dir: Path) -> dict[str, int]:
-        """Count Python/JS test definitions in tests/ to detect reward-hacking test deletion during autofix."""
-        total_funcs = 0
-        total_asserts = 0
-        tests_dir = worktree_dir / "tests"
-        if not tests_dir.exists():
-            return {"test_funcs": 0, "asserts": 0}
-        for p in sorted(tests_dir.rglob("*")):
-            if not p.is_file() or p.suffix not in (".py", ".js", ".ts"):
+    def get_head_sha(repo_dir: Path) -> str:
+        res = _run_git(repo_dir, ["rev-parse", "HEAD"], check=False)
+        return (res.stdout or "").strip()
+
+    @staticmethod
+    def list_dir_files(root_dir: Path) -> list[str]:
+        if not root_dir.exists():
+            return []
+        files: list[str] = []
+        for path in sorted(root_dir.rglob("*")):
+            if path.is_dir():
                 continue
+            rel = path.relative_to(root_dir)
+            if any(part in SKIP_DIRS for part in rel.parts):
+                continue
+            files.append(rel.as_posix())
+        return files
+
+    @staticmethod
+    def get_tree_hash(worktree_dir: Path) -> str:
+        """Deterministic SHA-256 over source/test/config files in worktree to detect hidden mutations during verify."""
+        ignore_suffixes = (".db", ".sqlite", ".sqlite3", ".db-wal", ".db-shm", ".log", ".pyc")
+        h = hashlib.sha256()
+        for path in sorted(worktree_dir.rglob("*")):
+            if not path.is_file() or path.is_symlink():
+                continue
+            rel = path.relative_to(worktree_dir)
+            if any(part in SKIP_DIRS for part in rel.parts):
+                continue
+            if path.name == ".coverage" or path.suffix.lower() in ignore_suffixes:
+                continue
+            h.update(rel.as_posix().encode("utf-8"))
+            h.update(b"\x00")
             try:
-                txt = p.read_text(encoding="utf-8", errors="replace")
+                h.update(path.read_bytes())
             except OSError:
                 continue
-            total_funcs += len(re.findall(r"^\s*(?:async\s+)?def\s+test_\w+\s*\(", txt, re.MULTILINE))
-            total_funcs += len(re.findall(r"\b(?:it|test)\s*\(", txt))
-            total_asserts += len(re.findall(r"\b(?:assert|expect)\b", txt))
+            h.update(b"\x00")
+        return h.hexdigest()
+
+    @staticmethod
+    def get_changed_files_since(worktree_dir: Path, base_sha: str) -> list[str]:
+        """Return every modified, added, or deleted file relative to `base_sha` (covers both uncommitted & committed edits)."""
+        changed: set[str] = set()
+        if base_sha:
+            diff_res = _run_git(worktree_dir, ["diff", "--name-only", base_sha], check=False)
+            for line in (diff_res.stdout or "").splitlines():
+                s = line.strip()
+                if s:
+                    changed.add(s)
+        st_res = _run_git(worktree_dir, ["status", "--porcelain"], check=False)
+        for line in (st_res.stdout or "").splitlines():
+            if len(line) > 3:
+                entry = line[3:].strip()
+                if " -> " in entry:
+                    entry = entry.split(" -> ", 1)[1].strip()
+                if entry:
+                    changed.add(entry)
+        return sorted(changed)
+
+    def find_task_merge_commit(self, project_id: str, task_id: str) -> str | None:
+        """Check if `main` already has a merge commit for `task_id` (used for Git-DB crash recovery)."""
+        repo = self.project_dir(project_id)
+        if not (repo / ".git").exists():
+            return None
+        res = _run_git(repo, ["log", "main", "-n", "30", "--format=%h %s"], check=False)
+        needle = f"merge({task_id}):"
+        for line in (res.stdout or "").splitlines():
+            if needle in line:
+                return line.split(" ", 1)[0].strip()
+        return None
+
+    @staticmethod
+    def count_test_cases(worktree_dir: Path) -> dict[str, int]:
+        """Count Python/Dart/JS/TS test definitions across `tests/`, `test/`, and `tests_contract/` to detect test weakening."""
+        total_funcs = 0
+        total_asserts = 0
+        seen: set[Path] = set()
+        for folder in ("tests", "test", "tests_contract"):
+            tdir = worktree_dir / folder
+            if not tdir.exists():
+                continue
+            for p in sorted(tdir.rglob("*")):
+                if p in seen or not p.is_file() or p.suffix not in (".py", ".dart", ".js", ".ts", ".jsx", ".tsx"):
+                    continue
+                seen.add(p)
+                try:
+                    txt = p.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    continue
+                if p.suffix == ".py":
+                    total_funcs += len(re.findall(r"^\s*(?:async\s+)?def\s+test_\w+\s*\(", txt, re.MULTILINE))
+                    total_asserts += len(re.findall(r"\bassert\b", txt))
+                elif p.suffix == ".dart":
+                    total_funcs += len(re.findall(r"\b(?:test|testWidgets|blocTest)\s*\(", txt))
+                    total_asserts += len(re.findall(r"\bexpect\s*\(", txt))
+                else:
+                    total_funcs += len(re.findall(r"\b(?:it|test)\s*\(", txt))
+                    total_asserts += len(re.findall(r"\b(?:assert|expect)\b", txt))
         return {"test_funcs": total_funcs, "asserts": total_asserts}
 
     def commit_and_merge_worktree(
@@ -331,18 +414,26 @@ class ProjectWorkspaceManager:
 
         _run_git(wt_dir, ["add", "-A"])
         status = _run_git(wt_dir, ["status", "--porcelain"]).stdout.strip()
-        changed_files = [line[3:].strip() for line in status.splitlines() if line.strip()]
         if status:
             _run_git(wt_dir, ["commit", "-m", commit_message])
+        ahead = _run_git(repo, ["rev-list", "--count", f"main..{branch}"], check=False).stdout.strip()
+        has_commits = int(ahead or "0") > 0
+        changed_files = [
+            ln.strip()
+            for ln in (_run_git(repo, ["diff", "--name-only", f"main..{branch}"], check=False).stdout or "").splitlines()
+            if ln.strip()
+        ]
         diff_text = _run_git(repo, ["diff", f"main..{branch}"], check=False).stdout[:24000]
 
-        if status:
+        if has_commits:
             _run_git(repo, ["checkout", "main"])
             merge = _run_git(repo, ["merge", "--no-ff", branch, "-m", f"merge({task_id}): {commit_message}"], check=False)
             if merge.returncode != 0:
+                conflict_detail = (merge.stdout or merge.stderr or "").strip()[:500]
                 _run_git(repo, ["merge", "--abort"], check=False)
-                # Prefer task branch files cleanly if main diverged on boilerplate
-                _run_git(repo, ["merge", "-X", "theirs", "--no-ff", branch, "-m", f"merge({task_id}): {commit_message}"])
+                raise RuntimeError(
+                    f"Merge conflict khi tích hợp nhánh `{branch}` vào `main` (đã hủy merge an toàn, không dùng `-X theirs`): {conflict_detail}"
+                )
 
         commit_sha = _run_git(repo, ["rev-parse", "--short", "HEAD"]).stdout.strip()
         self.cleanup_worktree(project_id, task_id)

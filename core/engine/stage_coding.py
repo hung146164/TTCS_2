@@ -19,7 +19,13 @@ from ..contracts import (
     parse_coding_response,
 )
 from ..context_slicer import build_surgical_repo_context
-from ..harness_gates import distill_failure_summary, run_static_micro_gates, slice_sandbox_error
+from ..harness_gates import (
+    DEFAULT_PROTECTED_PATHS,
+    check_pre_merge_paths,
+    distill_failure_summary,
+    run_static_micro_gates,
+    slice_sandbox_error,
+)
 from ..llm_runner import AgenticNotSupportedError, RoleLLMRunner
 from ..runtime_stacks import get_runtime_stack
 from ..skills import load_stack_skill
@@ -297,18 +303,6 @@ class CodingStageMixin:
                         )
 
         allowed_files = ["*"] if is_bugfix else list(task_info.get("allowed_files") or ["*"])
-        if stack_spec.supports_flutter:
-            default_verify = (
-                ["flutter analyze --no-pub", "flutter test --no-pub"]
-                if is_bugfix
-                else list(task_info.get("verify_commands") or ["flutter analyze --no-pub", "flutter test --no-pub"])
-            )
-        else:
-            default_verify = (
-                ["python3 -m compileall -q .", "pytest -q || true"]
-                if is_bugfix
-                else list(task_info.get("verify_commands") or ["python3 -m compileall -q ."])
-            )
 
         async with self._git_lock(project_id):
             wt_dir, rel_workdir = await asyncio.to_thread(
@@ -317,7 +311,9 @@ class CodingStageMixin:
                 task_id,
                 proj["name"],
             )
-            file_tree = await asyncio.to_thread(self.workspace_mgr.list_files, project_id)
+            base_sha = await asyncio.to_thread(self.workspace_mgr.get_head_sha, wt_dir)
+            baseline_tests = await asyncio.to_thread(self.workspace_mgr.count_test_cases, wt_dir)
+            file_tree = await asyncio.to_thread(self.workspace_mgr.list_dir_files, wt_dir)
             ctx_budget = 9000 if policy.get("context_budget") == "compact" else 16000
             repo_snapshot = await asyncio.to_thread(
                 build_surgical_repo_context,
@@ -326,6 +322,37 @@ class CodingStageMixin:
                 target_files=allowed_files,
                 budget_chars=ctx_budget,
             )
+
+        if stack_spec.supports_flutter:
+            raw_mandatory = (
+                ["flutter analyze --no-pub", "flutter test --no-pub"]
+                if is_bugfix
+                else list(task_info.get("verify_commands") or ["flutter analyze --no-pub", "flutter test --no-pub"])
+            )
+            mandatory_verify_cmds = self._normalize_flutter_verify_commands(raw_mandatory)
+        else:
+            has_py_tests = any(
+                (f.startswith("tests/") or f.startswith("tests_contract/")) and f.endswith(".py")
+                for f in file_tree
+            )
+            default_bugfix_verify = ["python3 -m compileall -q .", "pytest -q"] if has_py_tests else ["python3 -m compileall -q ."]
+            mandatory_verify_cmds = (
+                default_bugfix_verify
+                if is_bugfix
+                else list(task_info.get("verify_commands") or ["python3 -m compileall -q ."])
+            )
+        default_verify = list(mandatory_verify_cmds)
+
+        def _compose_verify_commands(extra_overrides: list[str] | None) -> list[str]:
+            """Orchestrator-owned mandatory checks ALWAYS run last; AI overrides can only prepend extra checks."""
+            extras = [c.strip() for c in (extra_overrides or []) if (c or "").strip()]
+            if stack_spec.supports_flutter and extras:
+                extras = self._normalize_flutter_verify_commands(extras)
+            merged_cmds: list[str] = []
+            for cmd in [*extras, *mandatory_verify_cmds]:
+                if cmd and cmd not in merged_cmds:
+                    merged_cmds.append(cmd)
+            return merged_cmds or list(mandatory_verify_cmds)
 
         req_data = (req_art["data_json"] or {}) if req_art else {}
         adr_data = (adr_art["data_json"] or {}) if adr_art else {}
@@ -463,7 +490,7 @@ class CodingStageMixin:
                     agentic_turns += int(meta.get("num_turns") or 1)
                     acc_usage = _merge_usage(acc_usage, meta.get("usage"))
                     llm_calls += int(meta.get("llm_calls") or 1)
-                    changed_now = await asyncio.to_thread(self.workspace_mgr.get_worktree_changed_files, wt_dir)
+                    changed_now = await asyncio.to_thread(self.workspace_mgr.get_changed_files_since, wt_dir, base_sha)
                     code_res = CodingTaskResponseEnvelope(summary=agentic_summary[:1500])
                     self._emit_progress(
                         project_id,
@@ -524,8 +551,8 @@ class CodingStageMixin:
                 stack_image=stack_spec.sandbox_image,
             )
 
-            # Harness v3: 0-Token Deterministic Static Micro-Gates (syntax, stub/TODO, Flutter web-only import guard)
-            changed_now = await asyncio.to_thread(self.workspace_mgr.get_worktree_changed_files, wt_dir)
+            # Harness v3: 0-Token Deterministic Static Micro-Gates (syntax, NotImplementedError, 0-byte/stub HTML)
+            changed_now = await asyncio.to_thread(self.workspace_mgr.get_changed_files_since, wt_dir, base_sha)
             micro_gate = await asyncio.to_thread(
                 run_static_micro_gates,
                 wt_dir,
@@ -534,10 +561,32 @@ class CodingStageMixin:
                 supports_python=stack_spec.supports_python,
             )
 
-            verify_cmds = code_res.verify_commands_override or default_verify
-            if stack_spec.supports_flutter:
-                verify_cmds = self._normalize_flutter_verify_commands(verify_cmds)
+            verify_cmds = _compose_verify_commands(code_res.verify_commands_override)
             verify_timeout = 180 if stack_spec.supports_flutter else 90
+
+            async def _execute_verify(cmds: list[str]) -> dict[str, Any]:
+                has_custom_override = cmds != mandatory_verify_cmds
+                tree_before = await asyncio.to_thread(self.workspace_mgr.get_tree_hash, wt_dir) if has_custom_override else ""
+                res = await asyncio.to_thread(
+                    self.sandbox.run_verify,
+                    project_id=project_id,
+                    workdir_rel=rel_workdir,
+                    commands=cmds,
+                    timeout_seconds=verify_timeout,
+                    image=stack_spec.sandbox_image,
+                )
+                if has_custom_override and res.get("ok"):
+                    tree_after = await asyncio.to_thread(self.workspace_mgr.get_tree_hash, wt_dir)
+                    if tree_before != tree_after:
+                        return {
+                            **res,
+                            "ok": False,
+                            "exit_code": 3,
+                            "logs": (res.get("logs") or "")
+                            + "\n[Harness Guard] verify_commands_override đã tự sửa tệp trong khi verify — từ chối kết quả PASS.",
+                        }
+                return res
+
             if not micro_gate["ok"]:
                 self.store.add_event(
                     project_id,
@@ -559,19 +608,12 @@ class CodingStageMixin:
                     job,
                     f"3/5 Đang chạy kiểm thử chính thức trong Docker Sandbox (--network none · {stack_spec.id}): {' && '.join(verify_cmds)[:120]}",
                 )
-                sandbox_res = await asyncio.to_thread(
-                    self.sandbox.run_verify,
-                    project_id=project_id,
-                    workdir_rel=rel_workdir,
-                    commands=verify_cmds,
-                    timeout_seconds=verify_timeout,
-                    image=stack_spec.sandbox_image,
-                )
+                sandbox_res = await _execute_verify(verify_cmds)
 
             # Policy-bounded multi-round auto-fix (Agentic OR Targeted Patch) + Stagnation Guard + Anti-Test-Weakening Guard
-            baseline_tests = await asyncio.to_thread(self.workspace_mgr.count_test_cases, wt_dir)
             prev_err_sig = ""
             weakening_warning = ""
+            all_extra_patch_files: set[str] = set()
             for fix_round in range(1, max_autofix + 1):
                 if sandbox_res["ok"]:
                     break
@@ -609,7 +651,7 @@ class CodingStageMixin:
                         f"Lệnh verify chính thức (`{' && '.join(verify_cmds)}`) bị FAIL với exit_code={sandbox_res['exit_code']}.\n"
                         f"{err_slice['compact_text']}\n\n"
                         "Hãy đọc file lỗi trong thư mục hiện tại, sửa tận gốc nguyên nhân và tự chạy lại lệnh verify cho tới khi PASS 100%. "
-                        "NGHIÊM CẤM xóa test hoặc làm yếu assertion!"
+                        "NGHIÊM CẤM xóa test, làm yếu assertion hoặc chạm vào `tests_contract/`!"
                         + (f"\nCẢNH BÁO: {weakening_warning}" if weakening_warning else "")
                     )
                     fix_summary, meta = await self.runner.invoke_agentic_workspace(
@@ -624,8 +666,14 @@ class CodingStageMixin:
                     code_res = CodingTaskResponseEnvelope(summary=fix_summary[:1500])
                     applied_any = True
                 else:
-                    existing_tree = await asyncio.to_thread(self.workspace_mgr.list_files, project_id)
-                    extra_patch_files = self._extract_traceback_files(sandbox_res["logs"], existing_tree)
+                    live_tree = await asyncio.to_thread(self.workspace_mgr.list_dir_files, wt_dir)
+                    changed_live = await asyncio.to_thread(self.workspace_mgr.get_changed_files_since, wt_dir, base_sha)
+                    raw_extra = self._extract_traceback_files(sandbox_res["logs"], live_tree)
+                    extra_patch_files = [
+                        f for f in raw_extra
+                        if check_pre_merge_paths([f], allowed_files=["*"], protected_paths=DEFAULT_PROTECTED_PATHS, enforce_scope=False)["ok"]
+                    ]
+                    all_extra_patch_files.update(extra_patch_files)
                     if extra_patch_files and not is_bugfix:
                         self.store.add_event(
                             project_id,
@@ -634,8 +682,18 @@ class CodingStageMixin:
                             f"Cho phép vá cục bộ (<<<PATCH>>>) các tệp xuất hiện trong traceback: {', '.join(extra_patch_files)}",
                             {"job_id": job["id"], "files": extra_patch_files},
                         )
+                    # Refresh surgical snapshot from LIVE worktree so <<<PATCH>>> always matches current edits
+                    live_targets = list(dict.fromkeys([*changed_live, *extra_patch_files, *allowed_files]))
+                    live_snapshot = await asyncio.to_thread(
+                        build_surgical_repo_context,
+                        wt_dir,
+                        live_tree,
+                        target_files=live_targets,
+                        budget_chars=ctx_budget,
+                    )
                     fix_context = {
                         **context,
+                        "repo_snapshot": live_snapshot,
                         "previous_summary": code_res.summary,
                         "previous_written_files": [f.path for f in code_res.files_to_write],
                         "autofix_round": fix_round,
@@ -649,7 +707,7 @@ class CodingStageMixin:
                         "instruction": (
                             "ƯU TIÊN dùng khối `<<<PATCH:duong/dan>>>` (`<<<SEARCH>>>` / `<<<REPLACE>>>` / `<<<END_PATCH>>>`) "
                             "để vá đúng đoạn lỗi thay vì in lại cả tệp lớn. "
-                            "NGHIÊM CẤM xóa test case hoặc làm yếu assertion trong `tests/` để ép pass — hãy sửa lỗi thật trong mã nguồn ứng dụng!"
+                            "NGHIÊM CẤM xóa test case, làm yếu assertion trong `tests/` hoặc chạm vào `tests_contract/` để ép pass — hãy sửa lỗi thật trong mã nguồn ứng dụng!"
                             + (f"\nCẢNH BÁO: {weakening_warning}" if weakening_warning else "")
                         ),
                     }
@@ -684,14 +742,14 @@ class CodingStageMixin:
                         applied_any = True
                     if applied_any:
                         code_res = fix_res
-                        verify_cmds = fix_res.verify_commands_override or verify_cmds
+                        verify_cmds = _compose_verify_commands(fix_res.verify_commands_override)
 
                 if applied_any:
                     after_tests = await asyncio.to_thread(self.workspace_mgr.count_test_cases, wt_dir)
                     if baseline_tests["test_funcs"] > 0 and after_tests["test_funcs"] < baseline_tests["test_funcs"]:
                         weakening_warning = (
                             f"Phát hiện số lượng test giảm từ {baseline_tests['test_funcs']} xuống {after_tests['test_funcs']}! "
-                            "Không được xóa test để né lỗi."
+                            "Không được xóa test để né lỗi — PreMergeGate sẽ CHẶN merge nếu chưa khôi phục."
                         )
                         self.store.add_event(
                             project_id,
@@ -701,21 +759,29 @@ class CodingStageMixin:
                             {"job_id": job["id"], "before": baseline_tests, "after": after_tests},
                         )
 
-                    if stack_spec.supports_flutter:
-                        verify_cmds = self._normalize_flutter_verify_commands(verify_cmds)
-                    self._emit_progress(
-                        project_id,
-                        job,
-                        f"4.5/5 Đã áp dụng bản sửa vòng {fix_round}/{max_autofix} — chạy lại Docker Sandbox verify…",
+                    changed_after_fix = await asyncio.to_thread(self.workspace_mgr.get_changed_files_since, wt_dir, base_sha)
+                    fix_mg = await asyncio.to_thread(
+                        run_static_micro_gates,
+                        wt_dir,
+                        changed_files=changed_after_fix,
+                        supports_flutter=stack_spec.supports_flutter,
+                        supports_python=stack_spec.supports_python,
                     )
-                    sandbox_res = await asyncio.to_thread(
-                        self.sandbox.run_verify,
-                        project_id=project_id,
-                        workdir_rel=rel_workdir,
-                        commands=verify_cmds,
-                        timeout_seconds=verify_timeout,
-                        image=stack_spec.sandbox_image,
-                    )
+                    if not fix_mg["ok"]:
+                        sandbox_res = {
+                            "ok": False,
+                            "exit_code": 2,
+                            "logs": fix_mg["summary"],
+                            "duration_s": 0.0,
+                            "mode": "micro_gate:0_token",
+                        }
+                    else:
+                        self._emit_progress(
+                            project_id,
+                            job,
+                            f"4.5/5 Đã áp dụng bản sửa vòng {fix_round}/{max_autofix} — chạy lại Docker Sandbox verify…",
+                        )
+                        sandbox_res = await _execute_verify(verify_cmds)
                 else:
                     break
 
@@ -725,13 +791,77 @@ class CodingStageMixin:
                     f"Docker Sandbox verify thất bại cho {task_id} (exit {sandbox_res['exit_code']}):\n{sandbox_res['logs'][-1500:]}"
                 )
 
+            # Unified PreMergeGate (enforced identically for BOTH Agentic CLI and File/Patch paths)
+            final_changed = await asyncio.to_thread(self.workspace_mgr.get_changed_files_since, wt_dir, base_sha)
+            path_gate = check_pre_merge_paths(
+                final_changed,
+                allowed_files=allowed_files,
+                protected_paths=DEFAULT_PROTECTED_PATHS,
+                enforce_scope=not is_bugfix,
+                extra_allowed_files=sorted(all_extra_patch_files),
+            )
+            if not path_gate["ok"]:
+                self.store.add_event(
+                    project_id,
+                    "Coding",
+                    "coding.pre_merge_blocked",
+                    path_gate["summary"],
+                    {
+                        "job_id": job["id"],
+                        "task_id": task_id,
+                        "protected_hits": path_gate["protected_hits"],
+                        "scope_violations": path_gate["scope_violations"],
+                    },
+                )
+                raise RuntimeError(path_gate["summary"])
+
+            final_mg = await asyncio.to_thread(
+                run_static_micro_gates,
+                wt_dir,
+                changed_files=final_changed,
+                supports_flutter=stack_spec.supports_flutter,
+                supports_python=stack_spec.supports_python,
+            )
+            if not final_mg["ok"]:
+                self.store.add_event(
+                    project_id,
+                    "Coding",
+                    "coding.pre_merge_blocked",
+                    final_mg["summary"],
+                    {"job_id": job["id"], "task_id": task_id, "violations": final_mg["violations"]},
+                )
+                raise RuntimeError(final_mg["summary"])
+
+            final_tests = await asyncio.to_thread(self.workspace_mgr.count_test_cases, wt_dir)
+            if (
+                baseline_tests["test_funcs"] > 0
+                and final_tests["test_funcs"] < baseline_tests["test_funcs"]
+                and not payload.get("allow_test_reduction")
+            ):
+                block_msg = (
+                    f"PreMergeGate CHẶN: Số lượng test giảm từ {baseline_tests['test_funcs']} xuống {final_tests['test_funcs']} "
+                    "(nghiêm cấm xóa test để ép pass)."
+                )
+                self.store.add_event(
+                    project_id,
+                    "Coding",
+                    "coding.pre_merge_blocked",
+                    block_msg,
+                    {"job_id": job["id"], "task_id": task_id, "before": baseline_tests, "after": final_tests},
+                )
+                raise RuntimeError(block_msg)
+
             self._emit_progress(
                 project_id,
                 job,
-                f"5/5 Docker Sandbox PASS ({sandbox_res['duration_s']}s) — đang commit & merge vào nhánh main",
+                f"5/5 Docker Sandbox PASS ({sandbox_res['duration_s']}s) + PreMergeGate PASS — đang commit & merge vào nhánh main",
                 sandbox_res["logs"][-2000:],
             )
             async with self._git_lock(project_id):
+                if not self.store.verify_job_lease(job["id"], job.get("lease_token")):
+                    raise RuntimeError(
+                        f"Mất quyền sở hữu lease cho {task_id} trước khi merge — từ chối publish vào nhánh main."
+                    )
                 merged = await asyncio.to_thread(
                     self.workspace_mgr.commit_and_merge_worktree,
                     project_id,
@@ -880,4 +1010,5 @@ class CodingStageMixin:
                 usage_override=acc_usage,
                 extra={"llm_calls": llm_calls, "autofix_rounds": autofix_rounds_used, "patches_applied": patches_applied_total},
             ),
+            lease_token=job.get("lease_token"),
         )

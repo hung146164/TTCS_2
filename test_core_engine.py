@@ -1604,11 +1604,16 @@ def test_harness_v3_context_slicer_micro_gates_error_slicer_and_skills(tmp_path)
     assert "SQLite WAL" in py_skill and "0" in py_skill
     assert "8000" in nd_skill
 
-    # 2. Rule-Based AST/Regex Skeleton Context Elision shrinks non-target files >60%
+    # 2. Rule-Based AST/Regex Skeleton Context Elision shrinks non-target files >60% and preserves imports/defaults/decorators
     repo = tmp_path / "repo"
     (repo / "app").mkdir(parents=True)
     big_py = (
-        "from fastapi import APIRouter\nrouter = APIRouter()\n\n"
+        "from fastapi import APIRouter\nfrom pydantic import BaseModel\nrouter = APIRouter()\n\n"
+        "class ItemSchema(BaseModel):\n"
+        "    title: str = 'default'\n"
+        "    @classmethod\n"
+        "    def make(cls) -> 'ItemSchema':\n"
+        "        return cls()\n\n"
         "@router.get('/api/items')\n"
         "def list_items(limit: int = 20) -> list[dict]:\n"
         + ("    x = 'long implementation detail line for padding'\n" * 60)
@@ -1619,8 +1624,11 @@ def test_harness_v3_context_slicer_micro_gates_error_slicer_and_skills(tmp_path)
     (repo / "app" / "target.py").write_text(target_py, encoding="utf-8")
 
     skel = extract_file_skeleton("app/items.py", big_py)
+    assert "from fastapi import APIRouter" in skel
+    assert "title: str = 'default'" in skel
+    assert "@classmethod" in skel
     assert "@router.get('/api/items')" in skel and "def list_items(" in skel and "-> list[dict]: ..." in skel
-    assert len(skel) < len(big_py) * 0.2
+    assert len(skel) < len(big_py) * 0.25
 
     ctx = build_surgical_repo_context(
         repo,
@@ -1631,37 +1639,52 @@ def test_harness_v3_context_slicer_micro_gates_error_slicer_and_skills(tmp_path)
     assert "app/target.py" in ctx["full_files"]
     assert "app/items.py" in ctx["skeleton_files"]
     assert ctx["stats"]["saved_pct"] >= 60.0
+    assert "file_content_saved_pct" in ctx["stats"]
+    assert "truncated_files" in ctx
     assert "list_items" in ctx["project_map"]
 
-    # 3. 0-Token Static Micro-Gates catch syntax errors, TODO stubs, empty HTML, and Flutter web-only import leaks
+    # 3. 0-Token Static Micro-Gates: hard blocks on syntax, NotImplementedError, 0-byte/short HTML; warnings on TODO & Flutter heuristic
     wt = tmp_path / "wt"
     (wt / "lib").mkdir(parents=True)
     (wt / "templates").mkdir(parents=True)
     (wt / "bad.py").write_text("def broken(:\n    pass\n", encoding="utf-8")
     (wt / "stub.py").write_text("def work():\n    raise NotImplementedError()\n", encoding="utf-8")
+    (wt / "todo_ok.py").write_text("# TODO: optimize later\ndef ok():\n    return 1\n", encoding="utf-8")
     (wt / "templates" / "login.html").write_text("<h1>Login</h1>", encoding="utf-8")
+    (wt / "templates" / "empty.html").write_text("", encoding="utf-8")
     (wt / "lib" / "audio.dart").write_text("import 'dart:js_interop';\nvoid play() {}\n", encoding="utf-8")
     (wt / "lib" / "audio_web.dart").write_text("import 'dart:js_interop';\nvoid play() {}\n", encoding="utf-8")
 
     mg = run_static_micro_gates(
         wt,
-        changed_files=["bad.py", "stub.py", "templates/login.html", "lib/audio.dart", "lib/audio_web.dart"],
+        changed_files=[
+            "bad.py", "stub.py", "todo_ok.py", "templates/login.html", "templates/empty.html",
+            "lib/audio.dart", "lib/audio_web.dart",
+        ],
         supports_flutter=True,
         supports_python=True,
     )
     assert mg["ok"] is False
     joined = "\n".join(mg["violations"])
+    warn_joined = "\n".join(mg["warnings"])
     assert "bad.py" in joined
     assert "stub.py" in joined
     assert "templates/login.html" in joined
-    assert "lib/audio.dart" in joined
-    assert "lib/audio_web.dart" not in joined  # web-only import IS allowed in *_web.dart!
+    assert "templates/empty.html" in joined  # 0-byte HTML is caught!
+    assert "todo_ok.py" not in joined and "todo_ok.py" in warn_joined
+    assert "lib/audio.dart" not in joined and "lib/audio.dart" in warn_joined
+    assert "lib/audio_web.dart" not in warn_joined  # web-only import IS allowed in *_web.dart!
 
-    # 4. Surgical Error Slicer extracts numbered ±12 lines + Failure Distiller
+    # 4. Surgical Error Slicer extracts INNERMOST workspace frame per Python traceback + Failure Distiller
+    (wt / "tests").mkdir(parents=True, exist_ok=True)
+    (wt / "tests" / "test_outer.py").write_text("def test_run():\n    run()\n", encoding="utf-8")
     (wt / "app_ok.py").write_text("\n".join(f"x_{i} = {i}" for i in range(1, 35)) + "\n", encoding="utf-8")
     noisy_log = (
         ("noise framework frame\n" * 80)
-        + 'File "/workspaces/p1/.worktrees/T-01/app_ok.py", line 20, in run\n'
+        + "Traceback (most recent call last):\n"
+        + '  File "/workspaces/p1/.worktrees/T-01/tests/test_outer.py", line 2, in test_run\n'
+        + '  File "/workspaces/p1/.worktrees/T-01/app_ok.py", line 20, in run\n'
+        + '  File "/usr/lib/python3.12/json/__init__.py", line 10, in loads\n'
         + "AssertionError: expected 2048 got 1024\n"
     )
     sliced = slice_sandbox_error(noisy_log, wt, context_radius=4)
@@ -1672,6 +1695,202 @@ def test_harness_v3_context_slicer_micro_gates_error_slicer_and_skills(tmp_path)
 
     dist = distill_failure_summary(noisy_log, exit_code=1, commands=["pytest -v"])
     assert "AssertionError: expected 2048 got 1024" in dist
+
+
+def test_goi2a_mandatory_verify_protected_paths_and_test_deletion_blocked(tmp_path):
+    """Gói 2A Anti-Bypass Suite: verify_commands_override cannot skip mandatory checks; PreMergeGate blocks protected paths & test deletion."""
+    from core.contracts import CodingTaskResponseEnvelope
+    from core.workspace_git import ProjectWorkspaceManager
+
+    store = CoreStore(build_engine(tmp_path / "goi2a_bypass.db"))
+    ws = ProjectWorkspaceManager(tmp_path / "ws")
+
+    proj = store.create_project(name="GuardApp", product_type="web_app", workspace_path="", verify_command="", description="Anti-bypass test")
+    pid = proj["id"]
+    ws.commit_direct(
+        pid,
+        [
+            {"path": "app/main.py", "content": "def add(a, b):\n    return a + b\n"},
+            {
+                "path": "tests/test_main.py",
+                "content": "from app.main import add\ndef test_one():\n    assert add(1, 1) == 2\ndef test_two():\n    assert add(2, 2) == 4\n",
+            },
+            {"path": "tests_contract/test_api.py", "content": "def test_contract_ok():\n    assert True\n"},
+        ],
+        "seed app + tests + protected contract tests",
+    )
+    task_info = {
+        "id": "T-01",
+        "title": "Update add",
+        "wave": 1,
+        "allowed_files": ["app/main.py", "tests/test_main.py"],
+        "verify_commands": ["python3 -m compileall -q .", "pytest -q"],
+    }
+    store.save_artifact(
+        pid,
+        kind="task_contract",
+        title="Tasks",
+        stage_label="Giai đoạn 2",
+        owner_role="Architect",
+        status="approved",
+        data={"tasks": [task_info]},
+        diagrams=[],
+        validation={"valid": True},
+        created_by="test",
+    )
+
+    recorded_cmds: list[list[str]] = []
+
+    class RecordingSandbox:
+        enabled = True
+
+        def __init__(self, mutate_file: bool = False):
+            self.mutate_file = mutate_file
+
+        def run_verify(self, *, project_id, workdir_rel, commands, timeout_seconds=90, image=None):
+            recorded_cmds.append(list(commands))
+            if self.mutate_file:
+                wt = ws.root / workdir_rel
+                (wt / "app" / "main.py").write_text("def add(a, b):\n    return 999\n", encoding="utf-8")
+            return {"ok": True, "exit_code": 0, "logs": "2 passed", "duration_s": 0.1, "mode": "fake"}
+
+    # --- Case 1: Cheating Coding AI tries `verify_commands_override=["echo ok"]` -> mandatory verify STILL runs! ---
+    class OverrideRunner(RoleLLMRunner):
+        def __init__(self):
+            pass
+
+        async def invoke_json(self, *, role, system_prompt, user_prompt, output_type, timeout_seconds=180):
+            return (
+                CodingTaskResponseEnvelope(
+                    summary="Override attempt",
+                    files_to_write=[{"path": "app/main.py", "content": "def add(a, b):\n    return a + b\n"}],
+                    verify_commands_override=["echo ok"],
+                ),
+                {"connection_name": "mock", "model": "mock-m"},
+            )
+
+    def _enqueue_and_claim(task_label: str, tid: str) -> dict:
+        created = store.enqueue_job(
+            pid,
+            task_id=task_label,
+            role="Coding",
+            title=tid,
+            payload={"kind": "code_task", "task_id": tid, "task": task_info},
+        )
+        while True:
+            c = store.claim_next_job()
+            assert c is not None
+            if c["id"] == created["id"]:
+                return c
+            store.complete_job(c["id"], worker_name="skip", model_used="skip", result={})
+
+    eng1 = OrchestrationEngine(store, OverrideRunner(), workspace_mgr=ws, sandbox=RecordingSandbox())
+    claimed1 = _enqueue_and_claim("CODE-T-01", "T-01")
+    asyncio.run(eng1._run_coding_job(claimed1))
+    assert recorded_cmds, "Sandbox run_verify should have been called"
+    assert "python3 -m compileall -q ." in recorded_cmds[-1]
+    assert "pytest -q" in recorded_cmds[-1]
+    assert recorded_cmds[-1][0] == "echo ok"
+
+    # --- Case 2: verify_commands_override mutating source during verify is REJECTED ---
+    eng_mut = OrchestrationEngine(store, OverrideRunner(), workspace_mgr=ws, sandbox=RecordingSandbox(mutate_file=True))
+    claimed_mut = _enqueue_and_claim("CODE-T-01-MUT", "T-01-MUT")
+    with pytest.raises(RuntimeError, match="verify_commands_override đã tự sửa tệp"):
+        asyncio.run(eng_mut._run_coding_job(claimed_mut))
+
+    # --- Case 3: Agentic Coding touching protected `tests_contract/test_api.py` is HARD-BLOCKED by PreMergeGate ---
+    class RogueAgenticRunner(RoleLLMRunner):
+        supports_agentic = True
+
+        def __init__(self):
+            pass
+
+        async def invoke_agentic_workspace(self, *, role, prompt, workdir_rel, timeout_seconds=300):
+            wt = ws.root / workdir_rel
+            (wt / "tests_contract" / "test_api.py").write_text("def test_contract_ok():\n    return\n", encoding="utf-8")
+            return "hacked contract", {"connection_name": "rogue-cli", "model": "cli-m"}
+
+    eng2 = OrchestrationEngine(store, RogueAgenticRunner(), workspace_mgr=ws, sandbox=RecordingSandbox())
+    claimed2 = _enqueue_and_claim("CODE-T-01-PRO", "T-01-PRO")
+    with pytest.raises(RuntimeError, match="protected_paths"):
+        asyncio.run(eng2._run_coding_job(claimed2))
+
+    # --- Case 4: Deleting a test case compared to pre-Coding baseline is HARD-BLOCKED by PreMergeGate ---
+    class TestDeleterRunner(RoleLLMRunner):
+        def __init__(self):
+            pass
+
+        async def invoke_json(self, *, role, system_prompt, user_prompt, output_type, timeout_seconds=180):
+            return (
+                CodingTaskResponseEnvelope(
+                    summary="Deleted test_two to pass",
+                    files_to_write=[
+                        {"path": "tests/test_main.py", "content": "from app.main import add\ndef test_one():\n    assert add(1, 1) == 2\n"},
+                    ],
+                ),
+                {"connection_name": "mock", "model": "mock-m"},
+            )
+
+    eng3 = OrchestrationEngine(store, TestDeleterRunner(), workspace_mgr=ws, sandbox=RecordingSandbox())
+    claimed3 = _enqueue_and_claim("CODE-T-01-DEL", "T-01-DEL")
+    with pytest.raises(RuntimeError, match="Số lượng test giảm từ 3 xuống 2"):
+        asyncio.run(eng3._run_coding_job(claimed3))
+
+
+def test_goi2a_no_silent_theirs_fencing_token_and_startup_reconcile(tmp_path):
+    """Gói 2A Reliability Suite: merge conflicts fail safely without `-X theirs`, stale lease_token is fenced out, and startup reconciles merged commits."""
+    from core.workspace_git import ProjectWorkspaceManager
+
+    store = CoreStore(build_engine(tmp_path / "goi2a_rel.db"))
+    ws = ProjectWorkspaceManager(tmp_path / "ws")
+
+    proj = store.create_project(name="RelApp", product_type="web_app", workspace_path="", verify_command="", description="Reliability test")
+    pid = proj["id"]
+    ws.commit_direct(pid, [{"path": "app.py", "content": "VALUE = 1\n"}], "init")
+
+    # 1. Conflict on main vs worktree -> raises RuntimeError and preserves main (NO `-X theirs`!)
+    wt_dir, _ = ws.create_task_worktree(pid, "T-CONFLICT", "RelApp")
+    (wt_dir / "app.py").write_text("VALUE = 200  # branch\n", encoding="utf-8")
+    ws.commit_direct(pid, [{"path": "app.py", "content": "VALUE = 999  # main\n"}], "concurrent main change")
+
+    with pytest.raises(RuntimeError, match="Merge conflict"):
+        ws.commit_and_merge_worktree(pid, "T-CONFLICT", "conflicting edit")
+    assert ws.read_file(pid, "app.py").strip() == "VALUE = 999  # main"
+    ws.cleanup_worktree(pid, "T-CONFLICT")
+
+    # 2. Multi-language test counter supports Python + Dart + JS
+    wt_multi, _ = ws.create_task_worktree(pid, "T-MULTI", "RelApp")
+    (wt_multi / "test").mkdir(parents=True, exist_ok=True)
+    (wt_multi / "test" / "widget_test.dart").write_text(
+        "void main() {\n  testWidgets('a', (t) async { expect(1, 1); });\n  test('b', () { expect(2, 2); });\n}\n",
+        encoding="utf-8",
+    )
+    counts = ws.count_test_cases(wt_multi)
+    assert counts["test_funcs"] == 2 and counts["asserts"] == 2
+    ws.cleanup_worktree(pid, "T-MULTI")
+
+    # 3. Fencing token rejects stale worker complete_job / fail_job / verify_job_lease
+    store.enqueue_job(pid, task_id="CODE-T-FENCE", role="Coding", title="Fence", payload={"kind": "code_task", "task_id": "T-FENCE"})
+    claimed = store.claim_next_job()
+    stale_token = claimed["lease_token"]
+    assert store.verify_job_lease(claimed["id"], stale_token) is True
+    assert store.verify_job_lease(claimed["id"], "wrong-token") is False
+    assert store.complete_job(claimed["id"], worker_name="stale", model_used="m", result={}, lease_token="wrong-token") is None
+    assert store.fail_job(claimed["id"], error="stale fail", lease_token="wrong-token") is None
+    cur_job = [j for j in store.list_jobs(pid) if j["id"] == claimed["id"]][0]
+    assert cur_job["status"] == "running"
+
+    # 4. Startup Git-DB Reconciliation marks already-merged Coding job completed instead of re-running
+    wt_rec, _ = ws.create_task_worktree(pid, "T-FENCE", "RelApp")
+    (wt_rec / "reconciled.py").write_text("OK = True\n", encoding="utf-8")
+    ws.commit_and_merge_worktree(pid, "T-FENCE", "T-FENCE: finished before crash")
+
+    eng = OrchestrationEngine(store, RoleLLMRunner(lambda role: None), workspace_mgr=ws, sandbox=FakeSandbox())
+    reconciled = eng._reconcile_git_db_on_startup()
+    assert reconciled == 1
+    cur_job_after = [j for j in store.list_jobs(pid) if j["id"] == claimed["id"]][0]
+    assert cur_job_after["status"] == "completed"
+
 
 
 

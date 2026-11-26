@@ -1,24 +1,90 @@
 """
-Domain: 0-Token Deterministic Micro-Gates, Surgical Error Slicer & Failure Distiller (Harness v3).
-Public: run_static_micro_gates, slice_sandbox_error, distill_failure_summary
-Depends: ast, pathlib, re
+Domain: 0-Token Deterministic Micro-Gates, PreMerge Path/Protected Guard, Surgical Error Slicer & Failure Distiller.
+Public: DEFAULT_PROTECTED_PATHS, check_pre_merge_paths, run_static_micro_gates, slice_sandbox_error, distill_failure_summary
+Depends: ast, fnmatch, pathlib, re
 CalledBy: core.engine.stage_coding
 """
 from __future__ import annotations
 
 import ast
+import fnmatch
 import re
 from pathlib import Path
 from typing import Any
 
+DEFAULT_PROTECTED_PATHS = (
+    "tests_contract/*",
+    "tests_qa_adversarial/*",
+    "test/contract_*",
+    "pytest.ini",
+    ".github/*",
+)
 
-_STUB_PATTERNS = [
+_HARD_STUB_PATTERNS = [
     (re.compile(r"\braise\s+NotImplementedError\b"), "Còn `raise NotImplementedError` chưa hoàn thiện"),
     (re.compile(r"\bthrow\s+UnimplementedError\b"), "Còn `throw UnimplementedError` chưa hoàn thiện"),
-    (re.compile(r"(?:#|//)\s*TODO\b", re.I), "Còn đánh dấu `TODO` chưa triển khai"),
 ]
-
+_TODO_PATTERN = re.compile(r"(?:#|//)\s*TODO\b", re.I)
 _FLUTTER_WEB_ONLY_IMPORT = re.compile(r"""^\s*import\s+['"](?:dart:html|dart:js_interop|dart:js|package:web/)""", re.M)
+
+
+def _match_glob(rel_path: str, pattern: str) -> bool:
+    pat = (pattern or "").strip().lstrip("./")
+    if not pat:
+        return False
+    if pat == "*":
+        return True
+    if fnmatch.fnmatch(rel_path, pat) or rel_path == pat:
+        return True
+    if pat.endswith("/*") and rel_path.startswith(pat[:-1]):
+        return True
+    return False
+
+
+def check_pre_merge_paths(
+    changed_files: list[str],
+    *,
+    allowed_files: list[str],
+    protected_paths: tuple[str, ...] = DEFAULT_PROTECTED_PATHS,
+    enforce_scope: bool = True,
+    extra_allowed_files: list[str] | None = None,
+) -> dict[str, Any]:
+    """
+    Unified PreMergeGate path policy enforced identically for BOTH Agentic CLI and File/Patch paths:
+    1. Protected paths (contract tests, adversarial tests, CI/runner configs) are ALWAYS forbidden.
+    2. When `enforce_scope=True`, every changed file must match `allowed_files` (plus test/init helpers & traceback escalations).
+    """
+    protected_hits: list[str] = []
+    scope_violations: list[str] = []
+
+    eff_allowed = list(allowed_files or [])
+    if extra_allowed_files:
+        eff_allowed.extend(extra_allowed_files)
+    # Standard safe test/package helpers allowed during normal tasks (never overriding protected_paths!)
+    safe_helpers = ["tests/*", "test/*", "**/__init__.py", "__init__.py", "PROJECT_MAP.md"]
+
+    for raw in changed_files or []:
+        rel = str(raw).strip().lstrip("./").replace("\\", "/")
+        if not rel:
+            continue
+        if any(_match_glob(rel, p) for p in protected_paths):
+            protected_hits.append(rel)
+            continue
+        if enforce_scope and eff_allowed and "*" not in eff_allowed:
+            if not any(_match_glob(rel, p) for p in eff_allowed + safe_helpers):
+                scope_violations.append(rel)
+
+    reasons: list[str] = []
+    if protected_hits:
+        reasons.append(f"Chạm vào tệp được bảo vệ (protected_paths): {', '.join(protected_hits)}")
+    if scope_violations:
+        reasons.append(f"Chỉnh sửa tệp ngoài phạm vi allowed_files ({', '.join(eff_allowed[:8])}): {', '.join(scope_violations)}")
+    return {
+        "ok": not reasons,
+        "protected_hits": protected_hits,
+        "scope_violations": scope_violations,
+        "summary": "PreMerge path gate PASS" if not reasons else "PreMerge path gate CHẶN:\n- " + "\n- ".join(reasons),
+    }
 
 
 def run_static_micro_gates(
@@ -29,12 +95,12 @@ def run_static_micro_gates(
     supports_python: bool = True,
 ) -> dict[str, Any]:
     """
-    Fast (<0.1s, 0 LLM tokens) mechanical checks executed immediately after Coding writes files:
-    1. Python AST syntax check
-    2. Unimplemented stub / TODO / empty HTML stub guard
-    3. Flutter web-only import isolation check (must stay inside `*_web.dart`)
+    Fast (<0.1s, 0 LLM tokens) mechanical checks on changed files:
+    - Hard violations: Python SyntaxError, NotImplementedError/UnimplementedError, empty/stub HTML (<180 bytes including 0 bytes).
+    - Non-blocking warnings: TODO comments, Flutter web-only import heuristic (Android build remains authoritative).
     """
     violations: list[str] = []
+    warnings: list[str] = []
     checked = 0
 
     for rel in changed_files or []:
@@ -53,7 +119,7 @@ def run_static_micro_gates(
         low = norm.lower()
         is_test = low.startswith(("tests/", "test/", "tests_")) or "/test" in low or low.endswith("_test.dart")
 
-        # 1. Python syntax check
+        # 1. Python AST syntax check (hard block)
         if low.endswith(".py") and supports_python:
             try:
                 ast.parse(txt, filename=norm)
@@ -61,56 +127,55 @@ def run_static_micro_gates(
                 violations.append(f"`{norm}:{exc.lineno}`: Lỗi cú pháp Python ({exc.msg})")
                 continue
 
-        # 2. Stub / placeholder guard in non-test source files
+        # 2. Unimplemented stub check (hard block) + TODO (warning only to avoid false positives)
         if not is_test and low.endswith((".py", ".dart", ".js", ".ts", ".jsx", ".tsx")):
-            for pat, reason in _STUB_PATTERNS:
+            for pat, reason in _HARD_STUB_PATTERNS:
                 m = pat.search(txt)
                 if m:
                     lineno = txt[: m.start()].count("\n") + 1
                     violations.append(f"`{norm}:{lineno}`: {reason}")
                     break
+            tm = _TODO_PATTERN.search(txt)
+            if tm:
+                lineno = txt[: tm.start()].count("\n") + 1
+                warnings.append(f"`{norm}:{lineno}`: Có comment TODO (cảnh báo nhẹ)")
 
-        # 3. Empty HTML stub template guard (e.g. `<h1>Login</h1>` with no real content)
+        # 3. Empty or stub HTML template guard (catches 0-byte HTML too!)
         if low.endswith((".html", ".htm")) and not low.endswith("web/index.html"):
             stripped = txt.strip()
-            if 0 < len(stripped) < 180 and not re.search(r"<(?:form|input|main|section|table|ul|canvas|script)\b", stripped, re.I):
-                violations.append(f"`{norm}`: File HTML quá ngắn ({len(stripped)} bytes) dạng stub rỗng — hãy viết giao diện hoàn chỉnh")
+            if len(stripped) < 180 and not re.search(r"<(?:form|input|main|section|table|ul|canvas|script)\b", stripped, re.I):
+                violations.append(f"`{norm}`: File HTML rỗng hoặc stub quá ngắn ({len(stripped)} bytes) — hãy viết giao diện hoàn chỉnh")
 
-        # 4. Flutter cross-platform web-only import isolation guard
+        # 4. Flutter web-only import heuristic (early warning — Android build/compiler is authoritative)
         if supports_flutter and low.endswith(".dart") and not is_test:
             fname = Path(low).name
             if "web" not in fname and _FLUTTER_WEB_ONLY_IMPORT.search(txt):
-                violations.append(
-                    f"`{norm}`: Import thư viện chỉ dành cho Web (`dart:html`/`dart:js_interop`/`package:web`) "
-                    "trong file dùng chung Android! Hãy tách sang `*_web.dart` dùng Conditional Import."
+                warnings.append(
+                    f"`{norm}`: Nghi vấn import thư viện chỉ dành cho Web (`dart:html`/`dart:js_interop`/`package:web`) "
+                    "trong file không phải `*_web.dart` — hãy kiểm tra Conditional Import."
                 )
 
     return {
         "ok": len(violations) == 0,
         "checked_files": checked,
         "violations": violations[:12],
+        "warnings": warnings[:12],
         "summary": "0-token Micro-Gates PASS" if not violations else f"0-token Micro-Gates chặn {len(violations)} lỗi cơ học:\n- " + "\n- ".join(violations[:12]),
     }
 
 
-_LOC_PATTERNS = [
-    # Python traceback: File "/workspaces/.../app/main.py", line 42
-    re.compile(r'File\s+"([^"]+\.py)",\s+line\s+(\d+)'),
-    # Pytest / Dart / JS: path/to/file.dart:112:15 or tests/test_a.py:18:
-    re.compile(r'([A-Za-z0-9_./-]+\.(?:py|dart|js|ts|jsx|tsx)):(\d+)(?::\d+)?'),
-]
-
+_PY_TRACEBACK_FRAME_RE = re.compile(r'File\s+"([^"]+\.py)",\s+line\s+(\d+)')
+_DIRECT_DIAG_RE = re.compile(r'([A-Za-z0-9_./-]+\.(?:py|dart|js|ts|jsx|tsx)):(\d+)(?::\d+)?')
 _ERROR_LINE_RE = re.compile(
     r"(?:AssertionError|SyntaxError|ImportError|ModuleNotFoundError|NameError|TypeError|AttributeError|"
     r"ValueError|KeyError|RuntimeError|FAILED\s+|ERROR\s+|error\s+•|Error:|Exception:|Expected:|Actual:|"
-    r"The following .* was thrown|Some tests failed)",
+    r"The following .* was thrown|Some tests failed|00:\d+\s+\+\d+\s+-\d+:)",
     re.I,
 )
 
 
 def _resolve_workspace_file(raw_path: str, worktree_dir: Path) -> tuple[str, Path] | None:
     clean = raw_path.strip().replace("\\", "/")
-    # Strip container workdir prefix like /workspaces/<pid>/.worktrees/T-01/
     wt_str = str(worktree_dir).replace("\\", "/")
     if clean.startswith(wt_str + "/"):
         clean = clean[len(wt_str) + 1 :]
@@ -157,35 +222,46 @@ def slice_sandbox_error(
     max_snippets: int = 3,
 ) -> dict[str, Any]:
     """
-    Surgical Error Slicer (Paper 2609.20804 Rule-Based Elision):
-    Extracts exact `file:line` references + ±12 numbered code lines + distilled root errors,
-    replacing 5,000-char noisy raw stacktraces with a laser-focused ~1,000-char error package.
+    Surgical Error Slicer:
+    - For Python tracebacks: picks the INNERMOST (last) workspace frame per traceback block (actual failure line!).
+    - For compiler/Dart/JS/pytest diagnostics: picks direct `file:line` references + preserves test names & Expected/Actual.
     """
     text = logs or ""
+    ordered_locs: list[tuple[str, int, Path]] = []
     seen_locs: set[tuple[str, int]] = set()
-    snippets: list[dict[str, Any]] = []
 
-    for pat in _LOC_PATTERNS:
-        for m in pat.finditer(text):
-            raw_p, raw_ln = m.group(1), m.group(2)
-            resolved = _resolve_workspace_file(raw_p, worktree_dir)
-            if not resolved:
-                continue
-            rel, abs_p = resolved
-            ln = int(raw_ln)
-            key = (rel, ln)
-            if key in seen_locs:
-                continue
+    def _add_loc(rel: str, ln: int, abs_p: Path) -> None:
+        key = (rel, ln)
+        if key not in seen_locs:
             seen_locs.add(key)
-            excerpt = _excerpt_lines(abs_p, ln, radius=context_radius)
-            if excerpt:
-                snippets.append({"file": rel, "line": ln, "excerpt": excerpt})
-            if len(snippets) >= max_snippets:
-                break
-        if len(snippets) >= max_snippets:
+            ordered_locs.append((rel, ln, abs_p))
+
+    # 1. Per-traceback-block innermost workspace frame (Python prints outermost -> innermost)
+    tb_blocks = re.split(r"(?=Traceback \(most recent call last\):|^_{3,}\s+.*?\s+_{3,}$)", text, flags=re.M)
+    for block in tb_blocks:
+        frames = []
+        for m in _PY_TRACEBACK_FRAME_RE.finditer(block):
+            res = _resolve_workspace_file(m.group(1), worktree_dir)
+            if res:
+                frames.append((res[0], int(m.group(2)), res[1]))
+        if frames:
+            rel, ln, abs_p = frames[-1]  # INNERMOST workspace frame!
+            _add_loc(rel, ln, abs_p)
+
+    # 2. Direct compiler / Dart / pytest `file:line` diagnostics
+    for m in _DIRECT_DIAG_RE.finditer(text):
+        res = _resolve_workspace_file(m.group(1), worktree_dir)
+        if res:
+            _add_loc(res[0], int(m.group(2)), res[1])
+        if len(ordered_locs) >= max_snippets * 2:
             break
 
-    # Extract concise root-cause error lines (deduplicated)
+    snippets: list[dict[str, Any]] = []
+    for rel, ln, abs_p in ordered_locs[:max_snippets]:
+        excerpt = _excerpt_lines(abs_p, ln, radius=context_radius)
+        if excerpt:
+            snippets.append({"file": rel, "line": ln, "excerpt": excerpt})
+
     root_errors: list[str] = []
     seen_err: set[str] = set()
     for line in text.splitlines():
@@ -197,7 +273,7 @@ def slice_sandbox_error(
             if key not in seen_err:
                 seen_err.add(key)
                 root_errors.append(s[:260])
-        if len(root_errors) >= 12:
+        if len(root_errors) >= 14:
             break
 
     if not root_errors:
@@ -218,7 +294,7 @@ def slice_sandbox_error(
 
 
 def distill_failure_summary(logs: str, *, exit_code: int, commands: list[str]) -> str:
-    """Experience Observability (Paper 2604.25850): 3-5 line human & AI readable root-cause summary."""
+    """Experience Observability (Paper 2604.25850): 3-5 line root-cause failure summary."""
     lines = [ln.strip() for ln in (logs or "").splitlines() if ln.strip()]
     key_lines = [ln[:200] for ln in lines if _ERROR_LINE_RE.search(ln)]
     picked = list(dict.fromkeys(key_lines))[:4] or lines[-4:]

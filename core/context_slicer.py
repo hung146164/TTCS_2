@@ -24,25 +24,37 @@ def _py_skeleton(content: str) -> str:
 
     lines: list[str] = []
     for node in tree.body:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            lines.append(ast.unparse(node))
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             for dec in node.decorator_list:
                 lines.append(f"@{ast.unparse(dec)}")
             prefix = "async def " if isinstance(node, ast.AsyncFunctionDef) else "def "
             ret = f" -> {ast.unparse(node.returns)}" if node.returns else ""
             lines.append(f"{prefix}{node.name}({ast.unparse(node.args)}){ret}: ...")
         elif isinstance(node, ast.ClassDef):
+            for dec in node.decorator_list:
+                lines.append(f"@{ast.unparse(dec)}")
             bases = ", ".join(ast.unparse(b) for b in node.bases)
             lines.append(f"class {node.name}({bases}):" if bases else f"class {node.name}:")
             members = 0
             for sub in node.body:
                 if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    for dec in sub.decorator_list:
+                        lines.append(f"    @{ast.unparse(dec)}")
                     prefix = "async def " if isinstance(sub, ast.AsyncFunctionDef) else "def "
                     ret = f" -> {ast.unparse(sub.returns)}" if sub.returns else ""
                     lines.append(f"    {prefix}{sub.name}({ast.unparse(sub.args)}){ret}: ...")
                     members += 1
                 elif isinstance(sub, ast.AnnAssign) and isinstance(sub.target, ast.Name):
-                    lines.append(f"    {sub.target.id}: {ast.unparse(sub.annotation)}")
+                    val = f" = {ast.unparse(sub.value)}" if sub.value is not None else ""
+                    lines.append(f"    {sub.target.id}: {ast.unparse(sub.annotation)}{val}")
                     members += 1
+                elif isinstance(sub, ast.Assign):
+                    for t in sub.targets:
+                        if isinstance(t, ast.Name):
+                            lines.append(f"    {t.id} = {ast.unparse(sub.value)[:80]}")
+                            members += 1
             if members == 0:
                 lines.append("    ...")
         elif isinstance(node, ast.Assign):
@@ -168,6 +180,7 @@ def build_surgical_repo_context(
     """
     full_files: dict[str, str] = {}
     skeleton_files: dict[str, str] = {}
+    truncated_files: dict[str, dict[str, int]] = {}
     raw_chars = 0
     used_chars = 0
 
@@ -177,7 +190,7 @@ def build_surgical_repo_context(
         if not rel.lower().endswith(BINARY_EXTS) and not rel.startswith(NOISY_PREFIXES)
     ]
 
-    # Pass 1: Target files get priority with full content
+    # Pass 1: Target files get priority with full content (with explicit truncation metadata if sliced)
     for rel in eligible:
         if clean_targets and not _matches_any(rel, clean_targets):
             continue
@@ -191,7 +204,6 @@ def build_surgical_repo_context(
         except OSError:
             continue
         raw_chars += len(txt)
-        # If no specific target_files (e.g. bugfix wildcard "*"), only keep skeletons unless small
         if not clean_targets and len(txt) > 2500:
             skel = extract_file_skeleton(rel, txt)
             if used_chars + len(skel) <= budget_chars:
@@ -202,6 +214,13 @@ def build_surgical_repo_context(
         if used_chars + len(chunk) <= budget_chars:
             full_files[rel] = chunk
             used_chars += len(chunk)
+            if len(txt) > len(chunk):
+                truncated_files[rel] = {
+                    "shown_chars": len(chunk),
+                    "total_chars": len(txt),
+                    "shown_lines": chunk.count("\n") + 1,
+                    "total_lines": txt.count("\n") + 1,
+                }
         else:
             skel = extract_file_skeleton(rel, txt)
             if used_chars + len(skel) <= budget_chars:
@@ -239,11 +258,14 @@ def build_surgical_repo_context(
         "project_map": project_map,
         "full_files": full_files,
         "skeleton_files": skeleton_files,
+        "truncated_files": truncated_files,
         "stats": {
             "full_count": len(full_files),
             "skeleton_count": len(skeleton_files),
+            "truncated_count": len(truncated_files),
             "raw_chars": raw_chars,
             "sliced_chars": used_chars,
+            "file_content_saved_pct": max(0.0, saved_pct),
             "saved_pct": max(0.0, saved_pct),
         },
     }

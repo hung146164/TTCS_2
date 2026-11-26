@@ -823,6 +823,21 @@ class CoreStore:
             claimed = conn.execute(select(execution_jobs).where(execution_jobs.c.id == row["id"])).mappings().first()
             return self._ser_row(claimed)
 
+    def verify_job_lease(self, job_id: str, lease_token: str | None) -> bool:
+        """Fencing check: confirm this worker still owns `job_id` in `running` state before Git merge or DB publish."""
+        if not lease_token:
+            return True
+        with self.engine.begin() as conn:
+            row = conn.execute(
+                select(execution_jobs.c.status, execution_jobs.c.lease_token).where(execution_jobs.c.id == job_id)
+            ).mappings().first()
+            return bool(row and row["status"] == "running" and row["lease_token"] == lease_token)
+
+    def list_running_jobs(self) -> list[dict[str, Any]]:
+        with self.engine.begin() as conn:
+            rows = conn.execute(select(execution_jobs).where(execution_jobs.c.status == "running")).mappings().all()
+            return [self._ser_row(r) for r in rows]
+
     def complete_job(
         self,
         job_id: str,
@@ -831,6 +846,7 @@ class CoreStore:
         model_used: str,
         result: dict[str, Any],
         metrics: dict[str, Any] | None = None,
+        lease_token: str | None = None,
     ) -> dict[str, Any] | None:
         now = utc_now()
         clean_metrics = dict(metrics or {})
@@ -840,9 +856,12 @@ class CoreStore:
             row = conn.execute(select(execution_jobs).where(execution_jobs.c.id == job_id)).mappings().first()
             if not row:
                 return None
-            conn.execute(
+            conds = [execution_jobs.c.id == job_id]
+            if lease_token:
+                conds.extend([execution_jobs.c.status == "running", execution_jobs.c.lease_token == lease_token])
+            res = conn.execute(
                 update(execution_jobs)
-                .where(execution_jobs.c.id == job_id)
+                .where(*conds)
                 .values(
                     status="completed",
                     worker_name=worker_name,
@@ -855,6 +874,8 @@ class CoreStore:
                     last_error="",
                 )
             )
+            if res.rowcount != 1:
+                return None
             self._append_event(
                 conn,
                 row["project_id"],
@@ -948,7 +969,15 @@ class CoreStore:
         totals["first_pass_rate"] = round(100.0 * totals["first_pass"] / totals["completed"], 1) if totals["completed"] else 0.0
         return {"totals": totals, "by_role": role_rows}
 
-    def fail_job(self, job_id: str, *, error: str, worker_name: str = "", block: bool = False) -> dict[str, Any] | None:
+    def fail_job(
+        self,
+        job_id: str,
+        *,
+        error: str,
+        worker_name: str = "",
+        block: bool = False,
+        lease_token: str | None = None,
+    ) -> dict[str, Any] | None:
         now = utc_now()
         with self.engine.begin() as conn:
             row = conn.execute(select(execution_jobs).where(execution_jobs.c.id == job_id)).mappings().first()
@@ -960,9 +989,12 @@ class CoreStore:
                 next_status = "pending"
             else:
                 next_status = "failed"
-            conn.execute(
+            conds = [execution_jobs.c.id == job_id]
+            if lease_token:
+                conds.extend([execution_jobs.c.status == "running", execution_jobs.c.lease_token == lease_token])
+            res = conn.execute(
                 update(execution_jobs)
-                .where(execution_jobs.c.id == job_id)
+                .where(*conds)
                 .values(
                     status=next_status,
                     worker_name=worker_name or row["worker_name"],
@@ -972,6 +1004,8 @@ class CoreStore:
                     finished_at=now if next_status in ("failed", "blocked") else None,
                 )
             )
+            if res.rowcount != 1:
+                return None
             self._append_event(
                 conn,
                 row["project_id"],

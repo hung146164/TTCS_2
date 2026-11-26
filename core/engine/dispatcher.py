@@ -67,7 +67,35 @@ class OrchestrationEngine(
     def notify(self) -> None:
         self._wakeup.set()
 
+    def _reconcile_git_db_on_startup(self) -> int:
+        """Minimal Git-DB crash recovery: if a `running` Coding job already merged onto `main`, mark it completed."""
+        reconciled = 0
+        for row in self.store.list_running_jobs():
+            if row.get("role") != "Coding":
+                continue
+            payload = row.get("payload_json") or {}
+            task_id = str(payload.get("task_id") or row.get("task_id") or "")
+            if not task_id:
+                continue
+            try:
+                sha = self.workspace_mgr.find_task_merge_commit(row["project_id"], task_id)
+            except Exception:
+                sha = None
+            if sha:
+                self.store.complete_job(
+                    row["id"],
+                    worker_name=row.get("worker_name") or "Recovered",
+                    model_used=row.get("model_used") or "git-reconciled",
+                    result={"task_id": task_id, "commit_sha": sha, "reconciled": True},
+                    metrics={"reconciled": True},
+                )
+                reconciled += 1
+        return reconciled
+
     def start(self) -> None:
+        reconciled = self._reconcile_git_db_on_startup()
+        if reconciled:
+            logger.info("Reconciled %d already-merged Coding job(s) on startup", reconciled)
         recovered = self.store.recover_stale_jobs()
         if recovered:
             logger.info("Recovered %d stale running job(s) on startup", recovered)
@@ -132,27 +160,40 @@ class OrchestrationEngine(
         await self.process_job(job)
         return job
 
-    async def _lease_heartbeat(self, job_id: str, lease_token: str | None) -> None:
+    async def _lease_heartbeat(
+        self,
+        job_id: str,
+        lease_token: str | None,
+        owner_task: asyncio.Task[Any] | None = None,
+    ) -> None:
         try:
             while True:
                 await asyncio.sleep(60)
-                await asyncio.to_thread(
+                ok = await asyncio.to_thread(
                     self.store.extend_job_lease,
                     job_id,
                     lease_token=lease_token,
                     lease_seconds=900,
                 )
+                if not ok:
+                    logger.warning("Lease lost for job %s (fenced out) — cancelling active execution", job_id)
+                    if owner_task and not owner_task.done():
+                        owner_task.cancel()
+                    return
         except asyncio.CancelledError:
             return
-        except Exception:
+        except Exception as exc:
+            logger.warning("Lease heartbeat error for job %s: %s", job_id, exc)
             return
 
     async def process_job(self, job: dict[str, Any]) -> None:
         role = job["role"]
         project_id = job["project_id"]
         job_id = job["id"]
+        lease_token = job.get("lease_token")
         self._active_job_ids.add(job_id)
-        hb_task = asyncio.create_task(self._lease_heartbeat(job_id, job.get("lease_token")))
+        current_task = asyncio.current_task()
+        hb_task = asyncio.create_task(self._lease_heartbeat(job_id, lease_token, current_task))
         try:
             if role == "PM":
                 await self._run_pm_job(job)
@@ -174,9 +215,9 @@ class OrchestrationEngine(
                 else:
                     await self._run_deploy_job(job)
             else:
-                self.store.fail_job(job["id"], error=f"Vai trò không được hỗ trợ: {role}", block=True)
+                self.store.fail_job(job["id"], error=f"Vai trò không được hỗ trợ: {role}", block=True, lease_token=lease_token)
         except RoleNotAssignedError as exc:
-            self.store.fail_job(job["id"], error=str(exc), block=True)
+            self.store.fail_job(job["id"], error=str(exc), block=True, lease_token=lease_token)
             self.store.add_message(
                 project_id,
                 sender="pm",
@@ -184,10 +225,13 @@ class OrchestrationEngine(
                 content=f"Không thể chạy ticket `{job['task_id']}`: {exc}",
                 actions=[f"job.blocked({job['task_id']})"],
             )
+        except asyncio.CancelledError:
+            logger.warning("Job %s cancelled (lease lost or shutdown)", job["task_id"])
+            raise
         except Exception as exc:
             err = str(exc) or type(exc).__name__
             is_quota = _is_quota_error(err)
-            updated = self.store.fail_job(job["id"], error=err, block=is_quota)
+            updated = self.store.fail_job(job["id"], error=err, block=is_quota, lease_token=lease_token)
             if updated and updated["status"] in ("failed", "blocked"):
                 hint = (
                     "\n\nGợi ý: Tài khoản/worker đang hết hạn mức (quota). Hãy sang tab **Đội ngũ AI** đổi sang worker/API khác rồi bấm **Thử lại** ở Bảng việc."
