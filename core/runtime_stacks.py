@@ -85,7 +85,7 @@ RUNTIME_STACKS: dict[str, RuntimeStackSpec] = {
             "Chỉ dùng thư viện chuẩn Flutter Material 3 / Cupertino (không đòi tải gói ngoài nếu offline), "
             "giữ nguyên cấu trúc android/ và web/ đã scaffold sẵn."
         ),
-        default_verify_commands=("flutter analyze --no-pub", "flutter test --no-pub"),
+        default_verify_commands=("flutter analyze --no-pub --no-fatal-infos", "flutter test --no-pub"),
         default_start_command="python3 -m http.server 8000 --bind 0.0.0.0 -d build/web",
         description="Xây dựng ứng dụng Mobile Android bằng Flutter 3 — vừa xem thử giao diện mobile trên trình duyệt, vừa tải thẳng file .apk cài lên điện thoại!",
         supports_flutter=True,

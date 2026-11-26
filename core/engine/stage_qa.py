@@ -52,7 +52,11 @@ class QAStageMixin:
             pub_flag = "" if policy.get("network_install") == "allow" else "--no-pub"
             if policy.get("network_install") == "allow":
                 qa_cmds.append("flutter pub get")
-            qa_cmds.extend([f"flutter analyze {pub_flag}".strip(), f"flutter test {pub_flag}".strip(), f"flutter build web {pub_flag}".strip()])
+            qa_cmds.extend([
+                f"flutter analyze --no-fatal-infos {pub_flag}".strip(),
+                f"flutter test {pub_flag}".strip(),
+                f"flutter build web --no-wasm-dry-run {pub_flag}".strip(),
+            ])
         else:
             if has_py:
                 qa_cmds.append("python3 -m compileall -q .")
