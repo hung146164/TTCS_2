@@ -1,0 +1,589 @@
+from __future__ import annotations
+
+import base64
+import io
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import time
+import zipfile
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable
+
+import httpx
+from cryptography.fernet import Fernet
+
+
+DEFAULT_GITHUB_CI_REPO = "hung146164/ai-mobile-builds"
+
+SKIP_SNAPSHOT_DIRS = {
+    ".git",
+    ".worktrees",
+    ".artifacts",
+    ".dart_tool",
+    ".gradle",
+    ".qa_evidence",
+    ".py_deps",
+    ".venv",
+    "__pycache__",
+    "node_modules",
+    "build",
+}
+
+
+def normalize_github_repo(raw: str) -> str:
+    """Accept `owner/repo` or `https://github.com/owner/repo(.git)` and return `owner/repo`."""
+    text = (raw or "").strip()
+    if not text:
+        return ""
+    text = re.sub(r"^https?://(?:www\.)?github\.com/", "", text, flags=re.I)
+    text = re.sub(r"^git@github\.com:", "", text, flags=re.I)
+    text = re.sub(r"\.git$", "", text, flags=re.I).strip("/")
+    parts = [p for p in text.split("/") if p]
+    if len(parts) < 2:
+        raise ValueError("Repo GitHub phải có dạng `owner/repo` hoặc `https://github.com/owner/repo`.")
+    owner, repo = parts[0], parts[1]
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", owner) or not re.fullmatch(r"[A-Za-z0-9_.-]+", repo):
+        raise ValueError("Tên owner/repo GitHub chứa ký tự không hợp lệ.")
+    return f"{owner}/{repo}"
+
+
+def _token_hint(token: str) -> str:
+    t = (token or "").strip()
+    if not t:
+        return ""
+    if len(t) <= 10:
+        return "****"
+    return f"{t[:6]}…{t[-4:]}"
+
+
+def _utc_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+class GitHubCIConfigStore:
+    """Fernet-encrypted persistent configuration for GitHub Actions APK Build Farm."""
+
+    def __init__(self, config_path: Path, vault: Fernet) -> None:
+        self.path = config_path
+        self.vault = vault
+
+    def _read_raw(self) -> dict[str, Any]:
+        if not self.path.exists():
+            return {
+                "repo": DEFAULT_GITHUB_CI_REPO,
+                "token_enc": "",
+                "token_hint": "",
+                "auto_on_deploy": True,
+                "build_mode": "release",
+                "status": "unconfigured",
+                "detail": "Chưa nhập GitHub Personal Access Token (PAT).",
+                "checked_at": None,
+            }
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            pass
+        return {"repo": DEFAULT_GITHUB_CI_REPO, "token_enc": ""}
+
+    def _write_raw(self, data: dict[str, Any]) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.chmod(tmp, 0o600)
+        tmp.replace(self.path)
+
+    def get_secret_config(self) -> dict[str, Any]:
+        raw = self._read_raw()
+        token = ""
+        enc = raw.get("token_enc") or ""
+        if enc:
+            try:
+                token = self.vault.decrypt(enc.encode("utf-8")).decode("utf-8")
+            except Exception:
+                token = ""
+        return {
+            "repo": raw.get("repo") or DEFAULT_GITHUB_CI_REPO,
+            "token": token,
+            "auto_on_deploy": bool(raw.get("auto_on_deploy", True)),
+            "build_mode": "debug" if raw.get("build_mode") == "debug" else "release",
+            "status": raw.get("status") or ("configured" if token else "unconfigured"),
+            "detail": raw.get("detail") or "",
+            "checked_at": raw.get("checked_at"),
+        }
+
+    def get_public_config(self) -> dict[str, Any]:
+        raw = self._read_raw()
+        has_token = bool(raw.get("token_enc"))
+        return {
+            "configured": bool(has_token and raw.get("repo")),
+            "repo": raw.get("repo") or DEFAULT_GITHUB_CI_REPO,
+            "repo_url": f"https://github.com/{raw.get('repo') or DEFAULT_GITHUB_CI_REPO}",
+            "has_token": has_token,
+            "token_hint": raw.get("token_hint") or "",
+            "auto_on_deploy": bool(raw.get("auto_on_deploy", True)),
+            "build_mode": "debug" if raw.get("build_mode") == "debug" else "release",
+            "status": raw.get("status") or ("configured" if has_token else "unconfigured"),
+            "detail": raw.get("detail") or ("Sẵn sàng" if has_token else "Chưa nhập GitHub PAT"),
+            "checked_at": raw.get("checked_at"),
+        }
+
+    def save(
+        self,
+        *,
+        repo: str | None = None,
+        token: str | None = None,
+        auto_on_deploy: bool | None = None,
+        build_mode: str | None = None,
+        status: str | None = None,
+        detail: str | None = None,
+        checked_at: str | None = None,
+    ) -> dict[str, Any]:
+        raw = self._read_raw()
+        if repo is not None:
+            raw["repo"] = normalize_github_repo(repo)
+        elif not raw.get("repo"):
+            raw["repo"] = DEFAULT_GITHUB_CI_REPO
+        if token is not None and token.strip():
+            clean_tok = token.strip()
+            raw["token_enc"] = self.vault.encrypt(clean_tok.encode("utf-8")).decode("utf-8")
+            raw["token_hint"] = _token_hint(clean_tok)
+        if auto_on_deploy is not None:
+            raw["auto_on_deploy"] = bool(auto_on_deploy)
+        if build_mode is not None:
+            raw["build_mode"] = "debug" if build_mode == "debug" else "release"
+        if status is not None:
+            raw["status"] = status
+        if detail is not None:
+            raw["detail"] = detail
+        if checked_at is not None:
+            raw["checked_at"] = checked_at
+        self._write_raw(raw)
+        return self.get_public_config()
+
+    def clear_token(self) -> dict[str, Any]:
+        raw = self._read_raw()
+        raw["token_enc"] = ""
+        raw["token_hint"] = ""
+        raw["status"] = "unconfigured"
+        raw["detail"] = "Đã xóa GitHub PAT."
+        raw["checked_at"] = _utc_iso()
+        self._write_raw(raw)
+        return self.get_public_config()
+
+
+def _gh_headers(token: str) -> dict[str, str]:
+    return {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "ai-orchestrator-ci",
+    }
+
+
+def test_github_ci_connection(repo: str, token: str) -> dict[str, Any]:
+    """Verify PAT access & push permission against target GitHub repository."""
+    norm_repo = normalize_github_repo(repo)
+    clean_tok = (token or "").strip()
+    if not clean_tok:
+        return {"ok": False, "status": "error", "detail": "Chưa nhập GitHub Personal Access Token (PAT)."}
+    try:
+        with httpx.Client(timeout=15) as client:
+            r = client.get(f"https://api.github.com/repos/{norm_repo}", headers=_gh_headers(clean_tok))
+            if r.status_code == 401:
+                return {"ok": False, "status": "error", "detail": "GitHub PAT không hợp lệ hoặc đã hết hạn (401)."}
+            if r.status_code == 404:
+                return {
+                    "ok": False,
+                    "status": "error",
+                    "detail": f"Không thấy repo `{norm_repo}` (404) — kiểm tra tên repo hoặc cấp quyền repo cho PAT.",
+                }
+            if r.status_code >= 300:
+                return {"ok": False, "status": "error", "detail": f"GitHub API lỗi HTTP {r.status_code}: {r.text[:220]}"}
+            info = r.json()
+            perms = info.get("permissions") or {}
+            can_push = bool(perms.get("push", False))
+            priv = "Private" if info.get("private") else "Public"
+            if not can_push:
+                return {
+                    "ok": False,
+                    "status": "error",
+                    "detail": f"Repo `{norm_repo}` ({priv}) chỉ có quyền đọc — cần cấp Contents + Workflows + Actions (Read & Write).",
+                }
+            # Also verify Actions endpoint is reachable
+            ar = client.get(
+                f"https://api.github.com/repos/{norm_repo}/actions/runs?per_page=1",
+                headers=_gh_headers(clean_tok),
+            )
+            if ar.status_code == 403:
+                return {
+                    "ok": False,
+                    "status": "error",
+                    "detail": f"Kết nối được `{norm_repo}` nhưng PAT thiếu quyền `Actions: Read & Write` (403).",
+                }
+            return {
+                "ok": True,
+                "status": "ok",
+                "repo": norm_repo,
+                "private": bool(info.get("private")),
+                "detail": f"Kết nối thành công `{norm_repo}` ({priv}) · Đủ quyền Push & Actions!",
+            }
+    except httpx.HTTPError as exc:
+        return {"ok": False, "status": "error", "detail": f"Lỗi mạng khi gọi GitHub API: {type(exc).__name__}: {exc}"}
+
+
+def build_flutter_ci_workflow_yaml(*, build_mode: str = "release", artifact_basename: str = "app") -> str:
+    """Generate a fast cached GitHub Actions workflow that compiles an arm64 Flutter APK."""
+    mode = "debug" if build_mode == "debug" else "release"
+    safe_base = re.sub(r"[^a-zA-Z0-9_-]+", "-", artifact_basename or "app").strip("-").lower() or "app"
+    apk_src = (
+        "build/app/outputs/flutter-apk/app-debug.apk"
+        if mode == "debug"
+        else "build/app/outputs/flutter-apk/app-release.apk"
+    )
+    out_name = f"{safe_base}-{mode}.apk"
+    return f"""name: AI Orchestrator Flutter APK
+
+on:
+  push:
+    branches:
+      - 'build/**'
+
+concurrency:
+  group: apk-${{{{ github.ref }}}}
+  cancel-in-progress: true
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout project snapshot
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Flutter (cached)
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Setup Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Install pub dependencies
+        run: flutter pub get
+
+      - name: Build Android APK ({mode} · arm64)
+        run: |
+          flutter build apk --{mode} --target-platform android-arm64
+          mkdir -p dist
+          cp -f {apk_src} dist/{out_name}
+          ls -lh dist/{out_name}
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-apk
+          path: dist/{out_name}
+          retention-days: 7
+"""
+
+
+def _copy_workspace_snapshot(src_dir: Path, dst_dir: Path) -> int:
+    """Copy clean workspace files (excluding build/git/worktree caches) to a temp staging dir."""
+    copied = 0
+    for root, dirs, files in os.walk(src_dir):
+        dirs[:] = [d for d in dirs if d not in SKIP_SNAPSHOT_DIRS]
+        rel_root = Path(root).relative_to(src_dir)
+        target_root = dst_dir / rel_root
+        target_root.mkdir(parents=True, exist_ok=True)
+        for fname in files:
+            s_path = Path(root) / fname
+            if s_path.is_symlink():
+                continue
+            shutil.copy2(s_path, target_root / fname)
+            copied += 1
+    return copied
+
+
+def _git_push_snapshot(
+    *,
+    workspace_dir: Path,
+    repo: str,
+    token: str,
+    branch: str,
+    project_name: str,
+    build_mode: str,
+) -> dict[str, Any]:
+    """Create an isolated 1-commit snapshot with the CI workflow and push via ephemeral HTTP header (no token stored on disk)."""
+    norm_repo = normalize_github_repo(repo)
+    auth_b64 = base64.b64encode(f"x-access-token:{token}".encode("utf-8")).decode("ascii")
+    remote_url = f"https://github.com/{norm_repo}.git"
+
+    with tempfile.TemporaryDirectory(prefix="ai_gh_ci_") as tmp:
+        stage = Path(tmp) / "snapshot"
+        stage.mkdir(parents=True, exist_ok=True)
+        file_count = _copy_workspace_snapshot(workspace_dir, stage)
+        if not (stage / "pubspec.yaml").exists():
+            raise RuntimeError("Workspace không có `pubspec.yaml` — chưa phải dự án Flutter hoàn chỉnh.")
+        if not (stage / "android").exists():
+            raise RuntimeError("Workspace chưa có thư mục `android/` — hãy đảm bảo Flutter template đã được scaffold.")
+
+        wf_dir = stage / ".github" / "workflows"
+        wf_dir.mkdir(parents=True, exist_ok=True)
+        (wf_dir / "build-apk.yml").write_text(
+            build_flutter_ci_workflow_yaml(build_mode=build_mode, artifact_basename=project_name or "app"),
+            encoding="utf-8",
+        )
+
+        env = {
+            **os.environ,
+            "GIT_TERMINAL_PROMPT": "0",
+            "GIT_AUTHOR_NAME": "AI Orchestrator CI",
+            "GIT_AUTHOR_EMAIL": "ci@ai-orchestrator.local",
+            "GIT_COMMITTER_NAME": "AI Orchestrator CI",
+            "GIT_COMMITTER_EMAIL": "ci@ai-orchestrator.local",
+        }
+
+        def _run(args: list[str], *, redact: bool = False) -> str:
+            res = subprocess.run(args, cwd=str(stage), env=env, capture_output=True, text=True, timeout=120)
+            if res.returncode != 0:
+                err = (res.stderr or res.stdout or "").strip()
+                if redact:
+                    err = err.replace(token, "***").replace(auth_b64, "***")
+                raise RuntimeError(f"Git CI thất bại (exit {res.returncode}): {err[-600:]}")
+            return (res.stdout or "").strip()
+
+        _run(["git", "init", "-b", "main"])
+        _run(["git", "add", "-A"])
+        _run(["git", "commit", "-m", f"ci: build {build_mode} APK for {project_name or branch}"])
+        commit_sha = _run(["git", "rev-parse", "HEAD"])
+        _run(
+            [
+                "git",
+                "-c",
+                f"http.extraHeader=Authorization: Basic {auth_b64}",
+                "push",
+                "--force",
+                remote_url,
+                f"HEAD:refs/heads/{branch}",
+            ],
+            redact=True,
+        )
+        return {"commit_sha": commit_sha, "branch": branch, "files_pushed": file_count, "repo": norm_repo}
+
+
+def run_github_ci_apk_build(
+    *,
+    workspace_dir: Path,
+    project_id: str,
+    project_name: str,
+    repo: str,
+    token: str,
+    build_mode: str = "release",
+    timeout_seconds: int = 720,
+    on_progress: Callable[[str, dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    """Push Flutter project snapshot to GitHub Actions, poll until done, and download the built APK into `.artifacts/`."""
+    started = time.monotonic()
+    norm_repo = normalize_github_repo(repo)
+    mode = "debug" if build_mode == "debug" else "release"
+    pid_short = re.sub(r"[^a-zA-Z0-9]", "", project_id)[:8] or "proj"
+    branch = f"build/p-{pid_short}"
+
+    def _emit(msg: str, extra: dict[str, Any] | None = None) -> None:
+        if on_progress:
+            try:
+                on_progress(msg, extra or {})
+            except Exception:
+                pass
+
+    _emit(f"1/4 Đang đẩy mã nguồn dự án lên nhánh `{branch}` trên GitHub (`{norm_repo}`)…")
+    pushed = _git_push_snapshot(
+        workspace_dir=workspace_dir,
+        repo=norm_repo,
+        token=token,
+        branch=branch,
+        project_name=project_name,
+        build_mode=mode,
+    )
+    commit_sha = pushed["commit_sha"]
+    _emit(
+        f"2/4 Đã đẩy {pushed['files_pushed']} tệp (commit `{commit_sha[:8]}`) — đang chờ GitHub Actions khởi chạy…",
+        {"commit_sha": commit_sha, "branch": branch},
+    )
+
+    headers = _gh_headers(token)
+    run_id: int | None = None
+    run_url = f"https://github.com/{norm_repo}/actions"
+    last_step_reported = ""
+    deadline = time.monotonic() + timeout_seconds
+
+    with httpx.Client(timeout=30, follow_redirects=True) as client:
+        # Poll for the workflow run matching our exact pushed commit_sha
+        while time.monotonic() < deadline:
+            r = client.get(
+                f"https://api.github.com/repos/{norm_repo}/actions/runs",
+                params={"branch": branch, "event": "push", "per_page": 5},
+                headers=headers,
+            )
+            if r.status_code >= 300:
+                raise RuntimeError(f"GitHub Actions API lỗi ({r.status_code}): {r.text[:300]}")
+            runs = (r.json() or {}).get("workflow_runs") or []
+            matched = next((x for x in runs if x.get("head_sha") == commit_sha), None)
+            if not matched:
+                time.sleep(5)
+                continue
+
+            run_id = int(matched["id"])
+            run_url = matched.get("html_url") or run_url
+            status = str(matched.get("status") or "")
+            conclusion = str(matched.get("conclusion") or "")
+
+            # Fetch current active step name for crisp live progress
+            step_label = status
+            try:
+                jr = client.get(
+                    f"https://api.github.com/repos/{norm_repo}/actions/runs/{run_id}/jobs",
+                    headers=headers,
+                )
+                if jr.status_code == 200:
+                    jobs = (jr.json() or {}).get("jobs") or []
+                    if jobs:
+                        steps = jobs[0].get("steps") or []
+                        active = next((s for s in steps if s.get("status") == "in_progress"), None)
+                        if active:
+                            step_label = f"{status}: {active.get('name')}"
+            except Exception:
+                pass
+
+            if step_label != last_step_reported:
+                last_step_reported = step_label
+                _emit(
+                    f"3/4 GitHub Actions đang chạy (`{step_label}`) — {round(time.monotonic() - started)}s",
+                    {"run_id": run_id, "run_url": run_url, "status": status},
+                )
+
+            if status == "completed":
+                if conclusion != "success":
+                    failed_step = ""
+                    try:
+                        jr = client.get(
+                            f"https://api.github.com/repos/{norm_repo}/actions/runs/{run_id}/jobs",
+                            headers=headers,
+                        )
+                        if jr.status_code == 200:
+                            for jb in (jr.json() or {}).get("jobs") or []:
+                                for st in jb.get("steps") or []:
+                                    if st.get("conclusion") == "failure":
+                                        failed_step = st.get("name") or ""
+                                        break
+                    except Exception:
+                        pass
+                    detail_msg = f"GitHub Actions build APK thất bại (`{conclusion}`" + (
+                        f" ở bước `{failed_step}`" if failed_step else ""
+                    ) + f"). Xem log chi tiết tại: {run_url}"
+                    return {
+                        "ok": False,
+                        "source": "github_ci",
+                        "repo": norm_repo,
+                        "branch": branch,
+                        "commit_sha": commit_sha,
+                        "run_id": run_id,
+                        "run_url": run_url,
+                        "conclusion": conclusion,
+                        "duration_s": round(time.monotonic() - started, 1),
+                        "logs": detail_msg,
+                    }
+                break
+
+            time.sleep(7)
+        else:
+            return {
+                "ok": False,
+                "source": "github_ci",
+                "repo": norm_repo,
+                "branch": branch,
+                "commit_sha": commit_sha,
+                "run_id": run_id,
+                "run_url": run_url,
+                "duration_s": round(time.monotonic() - started, 1),
+                "logs": f"Quá thời gian chờ GitHub Actions ({timeout_seconds}s). Kiểm tra tại: {run_url}",
+            }
+
+        # Step 4: Download & extract `android-apk` artifact into workspace/.artifacts/
+        _emit("4/4 GitHub build xong! Đang tải file Android `.apk` về máy cục bộ…", {"run_id": run_id, "run_url": run_url})
+        ar = client.get(
+            f"https://api.github.com/repos/{norm_repo}/actions/runs/{run_id}/artifacts",
+            headers=headers,
+        )
+        if ar.status_code >= 300:
+            raise RuntimeError(f"Không lấy được danh sách artifact từ GitHub ({ar.status_code}): {ar.text[:250]}")
+        artifacts = (ar.json() or {}).get("artifacts") or []
+        apk_art = next((a for a in artifacts if a.get("name") == "android-apk"), None) or (artifacts[0] if artifacts else None)
+        if not apk_art:
+            raise RuntimeError(f"GitHub Actions run #{run_id} thành công nhưng không thấy artifact `android-apk`.")
+
+        dl_url = apk_art["archive_download_url"]
+        dl = client.get(dl_url, headers=headers, timeout=180)
+        if dl.status_code >= 300:
+            raise RuntimeError(f"Tải artifact APK từ GitHub thất bại ({dl.status_code}).")
+
+        artifacts_dir = workspace_dir / ".artifacts"
+        artifacts_dir.mkdir(parents=True, exist_ok=True)
+        out_filename = "app-release.apk" if mode == "release" else "app-debug.apk"
+        out_path = artifacts_dir / out_filename
+
+        extracted_name = ""
+        with zipfile.ZipFile(io.BytesIO(dl.content)) as zf:
+            apk_members = [n for n in zf.namelist() if n.lower().endswith(".apk")]
+            if not apk_members:
+                raise RuntimeError("File zip artifact từ GitHub không chứa tệp `.apk` nào.")
+            extracted_name = Path(apk_members[0]).name
+            out_path.write_bytes(zf.read(apk_members[0]))
+
+        size_bytes = out_path.stat().st_size
+        size_mb = round(size_bytes / (1024 * 1024), 2)
+        meta = {
+            "source": "github_ci",
+            "build_mode": mode,
+            "filename": out_filename,
+            "original_filename": extracted_name,
+            "size_bytes": size_bytes,
+            "size_mb": size_mb,
+            "repo": norm_repo,
+            "branch": branch,
+            "commit_sha": commit_sha,
+            "run_id": run_id,
+            "run_url": run_url,
+            "built_at": _utc_iso(),
+        }
+        (artifacts_dir / "apk_meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        return {
+            "ok": True,
+            "source": "github_ci",
+            "build_mode": mode,
+            "repo": norm_repo,
+            "branch": branch,
+            "commit_sha": commit_sha,
+            "run_id": run_id,
+            "run_url": run_url,
+            "apk_filename": out_filename,
+            "size_bytes": size_bytes,
+            "size_mb": size_mb,
+            "duration_s": round(time.monotonic() - started, 1),
+            "logs": f"✓ GitHub Actions ({norm_repo}) build xong {out_filename} ({size_mb} MB) trong {round(time.monotonic() - started, 1)}s.\nRun: {run_url}",
+        }

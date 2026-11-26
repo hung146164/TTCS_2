@@ -1468,32 +1468,45 @@ function renderBugTicketView(data) {
 function renderDeploymentManifestView(data, projId) {
   const prev = data.preview || {};
   const apk = data.apk || {};
-  const isFlutter = data.runtime_stack === 'flutter-mobile' || Boolean(apk.available) || Boolean(data.flutter_build);
+  const ci = data.ci_build || null;
+  const ghCfg = aiState?.github_ci || {};
+  const ghReady = Boolean(ghCfg.configured);
+  const managerUrl = (aiState?.manager_url || 'http://127.0.0.1:8060/').replace(/\/+$/, '') + '/#github-ci';
+  const isFlutter = data.runtime_stack === 'flutter-mobile' || Boolean(apk.available) || Boolean(data.flutter_build) || Boolean(ci);
   const url = prev.url || '';
   const running = Boolean(prev.running);
+  const apkBadgeLabel = apk.source === 'github_ci'
+    ? `GitHub CI · ${apk.build_mode === 'release' ? 'Release' : 'Debug'} APK · ${esc(apk.size_mb)} MB`
+    : `Local APK · ${esc(apk.size_mb)} MB`;
   return `
     <div class="decision-card ${running ? 'done' : ''}" id="livePreviewCard" style="margin-bottom:18px">
       <div class="decision-head">
         <h3>Chạy thử cục bộ trong Docker cô lập (Local Preview)</h3>
-        <div style="display:flex;gap:6px;align-items:center">
-          ${apk.available ? `<span class="tag ok">Android APK · ${esc(apk.size_mb)} MB</span>` : ''}
+        <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+          ${apk.available ? `<span class="tag ok">${apkBadgeLabel}</span>` : ''}
           <span class="tag ${running ? 'ok' : 'warn'}" id="previewStatusTag">${running ? 'Đang chạy' : esc(prev.status || 'Đã dừng')}</span>
         </div>
       </div>
       <p style="margin-bottom:10px">
         Runtime: <strong>${esc(data.stack_runtime || 'Docker Sandbox')}</strong> · Lệnh chạy: <code>${esc(data.start_command || '—')}</code>
+        ${apk.run_url ? ` · <a href="${esc(apk.run_url)}" target="_blank" rel="noopener">Xem GitHub Actions Run ↗</a>` : ''}
       </p>
       <div class="decision-actions">
         <a class="btn sm primary" id="previewOpenLink" href="${esc(url || '#')}" target="_blank" rel="noopener" ${running ? '' : 'style="opacity:0.5;pointer-events:none"'}>Mở ứng dụng (${esc(url || '—')}) ↗</a>
         ${apk.available ? `<a class="btn sm brand" href="/api/projects/${esc(projId)}/artifacts/apk/download">⬇ Tải file Android (.apk · ${esc(apk.size_mb)} MB)</a>` : ''}
-        ${isFlutter ? `<button class="btn sm" type="button" id="flutterRebuildApkBtn">Build lại Web + APK</button>` : ''}
+        ${isFlutter ? (ghReady
+          ? `<button class="btn sm primary" type="button" id="flutterCiApkBtn" title="Build Release APK ~20MB trên GitHub Actions (0% CPU máy bạn)">☁️ Build Release APK (GitHub CI)</button>`
+          : `<a class="btn sm" href="${esc(managerUrl)}" target="_blank" rel="noopener" title="Nhập GitHub PAT 1 lần tại Manager để build APK trên cloud">☁️ Cài GitHub CI Build APK ↗</a>`
+        ) : ''}
+        ${isFlutter ? `<button class="btn sm" type="button" id="flutterRebuildApkBtn">📱 Build APK (Local)</button>` : ''}
         <button class="btn sm" type="button" id="previewStartBtn">Khởi động / Chạy lại</button>
         <button class="btn sm ghost-danger" type="button" id="previewStopBtn">Dừng container</button>
         <button class="btn sm ghost" type="button" id="previewRefreshBtn">Làm mới Logs</button>
         <a class="btn sm" href="/api/projects/${esc(projId)}/workspace/download" style="margin-left:auto">Tải mã nguồn (.zip)</a>
       </div>
       <pre class="code-view" id="previewLogsBox" style="margin-top:12px;max-height:220px">${esc(prev.logs || 'Đang tải trạng thái container…')}</pre>
-      ${data.flutter_build?.logs ? `<details style="margin-top:10px"><summary style="cursor:pointer;font-size:12px;color:var(--ink-secondary)">Xem log biên dịch Flutter Web + Android APK (${data.flutter_build.ok ? 'PASS' : 'FAIL'} · ${esc(data.flutter_build.duration_s)}s)</summary><pre class="code-view" style="margin-top:6px;max-height:220px">${esc(data.flutter_build.logs)}</pre></details>` : ''}
+      ${ci?.logs ? `<details style="margin-top:10px"><summary style="cursor:pointer;font-size:12px;color:var(--ink-secondary)">Xem log GitHub Actions CI (${ci.ok ? 'PASS' : 'FAIL'} · ${esc(ci.duration_s)}s)</summary><pre class="code-view" style="margin-top:6px;max-height:220px">${esc(ci.logs)}</pre></details>` : ''}
+      ${data.flutter_build?.logs ? `<details style="margin-top:10px"><summary style="cursor:pointer;font-size:12px;color:var(--ink-secondary)">Xem log biên dịch Flutter Local (${data.flutter_build.ok ? 'PASS' : 'FAIL'} · ${esc(data.flutter_build.duration_s)}s)</summary><pre class="code-view" style="margin-top:6px;max-height:220px">${esc(data.flutter_build.logs)}</pre></details>` : ''}
     </div>
     <p style="margin:0 0 14px;font-size:13.5px;color:var(--ink-secondary)">${esc(data.summary || '')}</p>
     ${(data.run_instructions || []).length ? `
@@ -1658,17 +1671,27 @@ async function renderArtifacts() {
 
     if (selectedArtifactKind === 'deployment_manifest' && snapshot) {
       refreshPreviewStatusUI(snapshot.project.id);
+      $('#flutterCiApkBtn')?.addEventListener('click', async () => {
+        const btn = $('#flutterCiApkBtn');
+        if (btn) { btn.disabled = true; btn.textContent = 'Đang đẩy lên GitHub CI…'; }
+        try {
+          const r = await api(`projects/${snapshot.project.id}/flutter/build-apk-ci`, { method: 'POST' });
+          await loadProjectSnapshot(snapshot.project.id, false);
+          toast(`☁️ Đã đẩy ticket ${r.job?.task_id || 'CI-APK'} lên GitHub Actions (${r.repo}) — theo dõi trực tiếp ở Workspace!`);
+          switchTab('workspace');
+        } catch (err) { toast(err.message); }
+        finally { if (btn) { btn.disabled = false; btn.textContent = '☁️ Build Release APK (GitHub CI)'; } }
+      });
       $('#flutterRebuildApkBtn')?.addEventListener('click', async () => {
         const btn = $('#flutterRebuildApkBtn');
-        if (btn) { btn.disabled = true; btn.textContent = 'Đang build APK…'; }
+        if (btn) { btn.disabled = true; btn.textContent = 'Đang đưa vào hàng đợi…'; }
         try {
-          toast('Đang biên dịch Flutter Web + Android APK (có thể mất 1–2 phút)…');
-          const r = await api(`projects/${snapshot.project.id}/flutter/build-apk`, { method: 'POST' });
+          const r = await api(`projects/${snapshot.project.id}/flutter/build-apk?async_job=true`, { method: 'POST' });
           await loadProjectSnapshot(snapshot.project.id, false);
-          renderArtifacts();
-          toast(r.apk?.available ? `Build APK thành công (${r.apk.size_mb} MB)!` : 'Build xong — xem log để kiểm tra chi tiết');
+          toast(`📱 Đã đưa ticket ${r.job?.task_id || 'LOCAL-APK'} vào chạy nền — bạn vẫn dùng Web Preview bình thường!`);
+          switchTab('workspace');
         } catch (err) { toast(err.message); }
-        finally { if (btn) { btn.disabled = false; btn.textContent = 'Build lại Web + APK'; } }
+        finally { if (btn) { btn.disabled = false; btn.textContent = '📱 Build APK (Local)'; } }
       });
       $('#previewStartBtn')?.addEventListener('click', async () => {
         try {
@@ -1762,7 +1785,7 @@ function getJobEvents(job) {
     .sort((a, b) => Number(a.seq || 0) - Number(b.seq || 0));
 }
 
-function renderJobModalContent(job) {
+function renderJobModalContent(job, { resetScroll = false } = {}) {
   $('#jobDialogTitle').textContent = `${job.task_id} · ${job.title}`;
   const isRunning = job.status === 'running';
   const elapsedAttr = isRunning ? `data-elapsed-since="${esc(job.started_at || job.created_at)}"` : '';
@@ -1778,31 +1801,72 @@ function renderJobModalContent(job) {
   `;
 
   const evs = getJobEvents(job);
-  const logsHtml = evs.length
-    ? evs.map((ev) => {
-        const p = ev.payload_json || {};
-        const detail = p.detail || p.logs || p.error || '';
-        return `
-          <div style="padding:8px 10px;border-bottom:1px solid var(--border);font-size:12.5px">
-            <div style="display:flex;justify-content:space-between;gap:8px;align-items:baseline">
-              <span><code style="font-size:11px">${esc(ev.event_type)}</code> <strong>${esc(ev.summary)}</strong></span>
-              <span class="muted" style="flex-shrink:0">${esc(fmtTime(ev.created_at))}</span>
-            </div>
-            ${detail ? `<pre class="code-view" style="margin:6px 0 0;max-height:180px;font-size:11.5px">${esc(detail)}</pre>` : ''}
-          </div>`;
-      }).join('')
-    : '<div class="muted" style="padding:12px">Chưa có dòng log sự kiện nào cho ticket này.</div>';
+  const logsHost = $('#jobDialogLogs');
+  const lastSeq = evs.length ? (evs[evs.length - 1].seq || evs.length) : 0;
+  const logSig = `${job.id}:${evs.length}:${lastSeq}:${job.status}:${job.last_error || ''}`;
 
-  $('#jobDialogLogs').innerHTML = `
-    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
-      <strong style="font-size:12.5px">Nhật ký tiến trình trực tiếp (${evs.length} bước)</strong>
-      ${isRunning ? '<span class="muted">Tự động cập nhật qua SSE…</span>' : ''}
-    </div>
-    <div class="card-surface" style="padding:0;max-height:340px;overflow-y:auto">${logsHtml}</div>
-    ${job.last_error ? `<div class="error-detail" style="margin-top:8px"><strong>Lỗi gần nhất:</strong> ${esc(job.last_error)}</div>` : ''}
-  `;
+  // Skip re-rendering log DOM when nothing changed (eliminates 5s scroll jumps!)
+  if (resetScroll || logsHost.dataset.logSig !== logSig) {
+    const prevScroller = logsHost.querySelector('.job-log-scroll');
+    const prevScrollTop = prevScroller ? prevScroller.scrollTop : 0;
+    const wasAtBottom = resetScroll || !prevScroller
+      ? true
+      : (prevScroller.scrollHeight - prevScroller.scrollTop - prevScroller.clientHeight < 36);
+    const prevPreScroll = new Map();
+    if (!resetScroll && prevScroller) {
+      prevScroller.querySelectorAll('pre[data-ev-seq]').forEach((pre) => {
+        prevPreScroll.set(pre.dataset.evSeq, { top: pre.scrollTop, left: pre.scrollLeft });
+      });
+    }
 
-  $('#jobDialogBody').textContent = JSON.stringify({
+    const logsHtml = evs.length
+      ? evs.map((ev, idx) => {
+          const p = ev.payload_json || {};
+          const detail = p.detail || p.logs || p.error || '';
+          const seqKey = String(ev.seq || idx);
+          return `
+            <div style="padding:8px 10px;border-bottom:1px solid var(--border);font-size:12.5px">
+              <div style="display:flex;justify-content:space-between;gap:8px;align-items:baseline">
+                <span><code style="font-size:11px">${esc(ev.event_type)}</code> <strong>${esc(ev.summary)}</strong></span>
+                <span class="muted" style="flex-shrink:0">${esc(fmtTime(ev.created_at))}</span>
+              </div>
+              ${detail ? `<pre class="code-view" data-ev-seq="${esc(seqKey)}" style="margin:6px 0 0;max-height:180px;font-size:11.5px">${esc(detail)}</pre>` : ''}
+            </div>`;
+        }).join('')
+      : '<div class="muted" style="padding:12px">Chưa có dòng log sự kiện nào cho ticket này.</div>';
+
+    const showJumpBtn = !resetScroll && !wasAtBottom && logsHost.dataset.logSig && logsHost.dataset.logSig !== logSig;
+    logsHost.innerHTML = `
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;gap:8px">
+        <strong style="font-size:12.5px">Nhật ký tiến trình trực tiếp (${evs.length} bước)</strong>
+        <div style="display:flex;align-items:center;gap:8px">
+          ${showJumpBtn ? '<button type="button" class="btn sm" id="jobLogJumpBottomBtn" style="padding:2px 8px;font-size:11.5px">↓ Dòng mới nhất</button>' : ''}
+          ${isRunning ? '<span class="muted">Tự động cập nhật qua SSE…</span>' : ''}
+        </div>
+      </div>
+      <div class="card-surface job-log-scroll" style="padding:0;max-height:360px;overflow-y:auto;overflow-anchor:none">${logsHtml}</div>
+      ${job.last_error ? `<div class="error-detail" style="margin-top:8px"><strong>Lỗi gần nhất:</strong> ${esc(job.last_error)}</div>` : ''}
+    `;
+    logsHost.dataset.logSig = logSig;
+
+    const nextScroller = logsHost.querySelector('.job-log-scroll');
+    if (nextScroller) {
+      nextScroller.querySelectorAll('pre[data-ev-seq]').forEach((pre) => {
+        const saved = prevPreScroll.get(pre.dataset.evSeq);
+        if (saved) {
+          pre.scrollTop = saved.top;
+          pre.scrollLeft = saved.left;
+        }
+      });
+      nextScroller.scrollTop = wasAtBottom ? nextScroller.scrollHeight : prevScrollTop;
+      logsHost.querySelector('#jobLogJumpBottomBtn')?.addEventListener('click', () => {
+        nextScroller.scrollTop = nextScroller.scrollHeight;
+        logsHost.querySelector('#jobLogJumpBottomBtn')?.remove();
+      });
+    }
+  }
+
+  const bodyText = JSON.stringify({
     payload: job.payload_json,
     result: job.result_json,
     last_error: job.last_error || null,
@@ -1810,15 +1874,21 @@ function renderJobModalContent(job) {
     started_at: job.started_at,
     finished_at: job.finished_at
   }, null, 2);
+  if ($('#jobDialogBody').textContent !== bodyText) {
+    $('#jobDialogBody').textContent = bodyText;
+  }
 }
 
 function openJobModal(job) {
   openJobModalId = job.id;
-  renderJobModalContent(job);
+  renderJobModalContent(job, { resetScroll: true });
   if (!$('#jobDialog').open) $('#jobDialog').showModal();
 }
 
-$('#jobDialog')?.addEventListener('close', () => { openJobModalId = null; });
+$('#jobDialog')?.addEventListener('close', () => {
+  openJobModalId = null;
+  if ($('#jobDialogLogs')) delete $('#jobDialogLogs').dataset.logSig;
+});
 
 function fmtTokens(n) {
   const num = Number(n || 0);

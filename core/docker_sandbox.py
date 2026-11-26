@@ -276,14 +276,14 @@ class DockerSandboxRunner:
             timeout_seconds=timeout_seconds,
         )
 
-    def build_flutter_outputs(
+    def build_flutter_web(
         self,
         *,
         project_id: str,
         allow_network: bool = False,
-        timeout_seconds: int = 480,
+        timeout_seconds: int = 240,
     ) -> dict[str, Any]:
-        """Build BOTH Flutter Web (`build/web`) and Android Debug APK (`.artifacts/app-debug.apk`)."""
+        """Fast build of Flutter Web (`build/web`) so Local Preview starts immediately without waiting for Gradle APK."""
         safe_pid = self._safe_pid(project_id)
         pub_flag = "" if allow_network else "--no-pub"
         pub_step = "flutter pub get\n" if allow_network else "flutter pub get --offline\n"
@@ -291,10 +291,40 @@ class DockerSandboxRunner:
             "set -e\n"
             + pub_step
             + f"flutter build web --no-wasm-dry-run {pub_flag}\n"
-            + f"flutter build apk --debug {pub_flag}\n"
+            + "ls -lh build/web/index.html\n"
+        )
+        return self._run_ephemeral(
+            project_id=project_id,
+            workdir_rel=safe_pid,
+            script=script,
+            mode="install" if allow_network else "verify",
+            image=FLUTTER_SANDBOX_IMAGE,
+            network_mode="bridge" if allow_network else "none",
+            timeout_seconds=timeout_seconds,
+        )
+
+    def build_flutter_outputs(
+        self,
+        *,
+        project_id: str,
+        allow_network: bool = False,
+        include_web: bool = True,
+        timeout_seconds: int = 480,
+    ) -> dict[str, Any]:
+        """Build Flutter Android arm64 Debug APK (`.artifacts/app-debug.apk`) and optionally Web (`build/web`)."""
+        safe_pid = self._safe_pid(project_id)
+        pub_flag = "" if allow_network else "--no-pub"
+        pub_step = "flutter pub get\n" if allow_network else "flutter pub get --offline\n"
+        web_step = f"flutter build web --no-wasm-dry-run {pub_flag}\n" if include_web else ""
+        script = (
+            "set -e\n"
+            + pub_step
+            + web_step
+            + f"flutter build apk --debug --target-platform android-arm64 {pub_flag}\n"
             + "mkdir -p .artifacts\n"
             + "cp -f build/app/outputs/flutter-apk/app-debug.apk .artifacts/app-debug.apk\n"
-            + "ls -lh .artifacts/app-debug.apk build/web/index.html\n"
+            + 'python3 -c "import json, datetime, os; p=\'.artifacts/app-debug.apk\'; sz=os.path.getsize(p); open(\'.artifacts/apk_meta.json\',\'w\').write(json.dumps({\'source\':\'local_sandbox\',\'build_mode\':\'debug\',\'filename\':\'app-debug.apk\',\'size_bytes\':sz,\'size_mb\':round(sz/1048576,2),\'built_at\':datetime.datetime.now(datetime.timezone.utc).isoformat()}))"\n'
+            + "ls -lh .artifacts/app-debug.apk\n"
         )
         return self._run_ephemeral(
             project_id=project_id,

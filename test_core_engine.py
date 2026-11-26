@@ -1333,3 +1333,60 @@ def test_flutter_mobile_stack_scaffold_qa_and_apk_download(tmp_path):
     assert apk_res.status_code == 200
     assert apk_res.headers["content-type"] == "application/vnd.android.package-archive"
     assert apk_res.content[:2] == b"PK"
+
+
+def test_lease_heartbeat_prevents_concurrent_reclaim_and_flutter_analyze_norm(tmp_path):
+    store = CoreStore(build_engine(tmp_path / "lease.db"))
+    proj = store.create_project(name="LeaseTest", product_type="mobile", workspace_path="", verify_command="", description="x")
+    j = store.enqueue_job(proj["id"], task_id="CODE-T-02", role="Coding", title="Long task", payload={})
+    claimed = store.claim_next_job(lease_seconds=-5)  # already expired lease timestamp!
+    assert claimed and claimed["id"] == j["id"]
+
+    # While job ID is in active_job_ids, claim_next_job MUST NOT reclaim/duplicate it!
+    dup = store.claim_next_job(active_job_ids={claimed["id"]})
+    assert dup is None
+
+    # Extending the lease keeps it valid even without active_job_ids
+    assert store.extend_job_lease(claimed["id"], lease_token=claimed["lease_token"], lease_seconds=900) is True
+    dup2 = store.claim_next_job()
+    assert dup2 is None
+
+    # Flutter analyze normalization adds --no-pub --no-fatal-infos
+    norm = OrchestrationEngine._normalize_flutter_verify_commands(["flutter analyze", "flutter test test/widget_test.dart"])
+    assert norm[0] == "flutter analyze --no-pub --no-fatal-infos"
+    assert norm[1] == "flutter test test/widget_test.dart --no-pub"
+
+
+def test_github_ci_config_store_encryption_and_workflow_yaml(tmp_path):
+    from cryptography.fernet import Fernet
+    from core.github_ci import GitHubCIConfigStore, build_flutter_ci_workflow_yaml, normalize_github_repo
+
+    assert normalize_github_repo("https://github.com/hung146164/ai-mobile-builds.git") == "hung146164/ai-mobile-builds"
+    assert normalize_github_repo("hung146164/ai-mobile-builds") == "hung146164/ai-mobile-builds"
+
+    vault = Fernet(Fernet.generate_key())
+    cfg_path = tmp_path / "github_ci.json"
+    gh_store = GitHubCIConfigStore(cfg_path, vault)
+    pub0 = gh_store.get_public_config()
+    assert pub0["configured"] is False
+    assert pub0["repo"] == "hung146164/ai-mobile-builds"
+
+    pub1 = gh_store.save(
+        repo="https://github.com/hung146164/ai-mobile-builds",
+        token="github_pat_secret_1234567890abcd",
+        auto_on_deploy=True,
+        build_mode="release",
+    )
+    assert pub1["configured"] is True
+    assert pub1["repo"] == "hung146164/ai-mobile-builds"
+    assert "token" not in pub1
+    assert "secret_1234567890" not in cfg_path.read_text(encoding="utf-8")
+    sec = gh_store.get_secret_config()
+    assert sec["token"] == "github_pat_secret_1234567890abcd"
+
+    yaml_txt = build_flutter_ci_workflow_yaml(build_mode="release", artifact_basename="Game 2048")
+    assert "subosito/flutter-action@v2" in yaml_txt
+    assert "gradle/actions/setup-gradle@v4" in yaml_txt
+    assert "flutter build apk --release --target-platform android-arm64" in yaml_txt
+    assert "dist/game-2048-release.apk" in yaml_txt
+

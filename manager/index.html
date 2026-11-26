@@ -1,6 +1,6 @@
 <!doctype html><html lang="vi"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>AI Worker Manager</title>
 <style>*{box-sizing:border-box}body{margin:0;font:14px/1.6 system-ui;background:#f5f7fb;color:#243048}header{background:#fff;padding:20px 5%;border-bottom:1px solid #e1e5ef;display:flex;justify-content:space-between;align-items:center}main{max-width:1200px;margin:auto;padding:32px 24px}.mgr-tabs{display:flex;gap:8px;margin:18px 0 22px;border-bottom:1px solid #e1e5ef;padding-bottom:12px}.mgr-tab{background:#fff;border:1px solid #d9e0ec;padding:8px 16px;border-radius:8px;font-weight:600;color:#42526e}.mgr-tab.active{background:#625ce1;color:#fff;border-color:#625ce1}.api-layout{display:grid;grid-template-columns:minmax(320px,420px) 1fr;gap:22px;align-items:start}.api-form{display:flex;flex-direction:column;gap:12px;padding:0}.api-form label{display:grid;gap:5px;font-size:12px}.api-form input,.api-form select{width:100%;min-width:0}@media(max-width:860px){.api-layout{grid-template-columns:1fr}}h1{margin:0;font-size:30px}h2{font-size:18px}p,small{color:#708098}button,input,select{font:inherit;border:1px solid #d9e0ec;padding:9px 13px;border-radius:8px;background:white}button{cursor:pointer}button:disabled{opacity:.5;cursor:wait}a{color:#625ce1}.primary{background:#625ce1;color:#fff;border-color:#625ce1}.danger{color:#b33344}form{display:flex;gap:12px;flex-wrap:wrap;padding:20px 0}label{display:grid;gap:5px;font-size:12px}label input{min-width:250px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:18px}.card{background:white;border:1px solid #e1e5ef;border-radius:14px;padding:22px}.card h2{margin:0}.badge{display:inline-block;background:#eef1f7;padding:3px 9px;border-radius:20px;font-size:12px}.running{background:#ddf6e9;color:#176942}.actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:16px}.detail{overflow-wrap:anywhere;font-size:12px;white-space:pre-wrap}.detail-log{margin:10px 0 0;padding:10px 12px;border-radius:8px;background:#fff5f4;border:1px solid #f2dcd8;color:#9d2d37;font:12px/1.5 ui-monospace,monospace;max-height:170px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;user-select:text}.worker-note{margin:8px 0 0;padding:8px 10px;border-radius:8px;background:#f3f5fa;color:#42526e;font-size:12px;white-space:pre-wrap;overflow-wrap:anywhere}.worker-note.error{background:#fff5f4;border:1px solid #f2dcd8;color:#9d2d37}.worker-note.ok{background:#edf9f3;color:#176942}.status-error{color:#b33344}.status-ok{color:#176942}button[data-action="logs"]{opacity:1!important;cursor:pointer!important}dialog{width:min(850px,calc(100% - 24px));max-height:90vh;padding:24px;border:1px solid #dce0eb;border-radius:15px}dialog::backdrop{background:#17213599}pre{background:#152034;color:#d6e7fa;border-radius:10px;padding:16px;white-space:pre-wrap;overflow-wrap:anywhere;max-height:48vh;overflow:auto;font:12px/1.5 monospace}#terminalButtons{display:flex;gap:6px;flex-wrap:wrap}.terminal-input{display:flex;gap:10px;margin-top:12px}.terminal-input input{flex:1;min-width:0}.dialog-actions{display:flex;gap:10px;justify-content:flex-end;margin-top:18px}#notice{color:#b33344;white-space:pre-wrap}#empty{padding:40px;text-align:center;border:1px dashed #ccd5e3;border-radius:14px}#deleteName{width:100%}[hidden]{display:none!important}#terminalOutput{user-select:text;cursor:text;overflow-anchor:none}.terminal-toolbar{display:flex;gap:8px;flex-wrap:wrap;align-items:center}.auth-help{background:#eef0ff;border-radius:10px;padding:12px 16px}.auth-help ol{padding-left:20px;margin:8px 0}.auth-link{margin:12px 0}.auth-link textarea{width:100%;min-height:64px;font:12px/1.5 monospace;border:1px solid #d9e0ec;border-radius:8px;padding:10px;resize:vertical}#copyState{color:#48627d;font-size:12px}.quota-panel{border-top:1px solid #e1e5ef;margin-top:16px;padding-top:14px}.quota-panel h3{font-size:14px;margin:0 0 8px}.quota-row{margin:10px 0}.quota-line{display:flex;justify-content:space-between;gap:8px}.quota-panel progress{display:block;width:100%;height:10px;margin:6px 0;accent-color:#625ce1}.quota-panel small{display:block}.login-result{padding:12px;border-radius:8px;background:#eef1f7;white-space:pre-wrap}#endLogin{background:#625ce1;color:white}.quota-panel{margin-top:18px;padding-top:18px}.quota-panel h3{display:flex;align-items:center;gap:8px;margin-bottom:14px}.quota-plan{font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:.04em;background:#eef0ff;color:#625ce1;border-radius:5px;padding:2px 7px}.quota-group{margin:0 0 16px}.quota-group h4{font-size:12px;font-weight:650;margin:0 0 8px;color:#53617a}.quota-windows{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.quota-tile{padding:12px;background:#f7faf9;border:1px solid #e4ece8;border-radius:10px;min-width:0}.quota-window{font-size:12px;color:#53617a}.quota-number{display:flex;align-items:baseline;gap:5px;margin:5px 0 8px}.quota-number strong{font-size:24px;line-height:1.1;letter-spacing:-.7px;color:#16765a}.quota-number span{font-size:11px;color:#708098}.quota-tile progress{appearance:none;-webkit-appearance:none;height:5px;margin:0 0 9px;border:0;border-radius:8px;background:#e5ebe8;overflow:hidden;accent-color:#269779}.quota-tile progress::-webkit-progress-bar{background:#e5ebe8;border-radius:8px}.quota-tile progress::-webkit-progress-value{background:#269779;border-radius:8px}.quota-tile progress::-moz-progress-bar{background:#269779;border-radius:8px}.quota-tile.low{background:#fffaf0;border-color:#f0e6ca}.quota-tile.low strong{color:#9c7017}.quota-tile.low progress{accent-color:#c9982b}.quota-tile.low progress::-webkit-progress-value{background:#c9982b}.quota-tile.low progress::-moz-progress-bar{background:#c9982b}.quota-tile.critical{background:#fff5f4;border-color:#f2dcd8}.quota-tile.critical strong{color:#b34f40}.quota-tile.critical progress{accent-color:#cc6a59}.quota-tile.critical progress::-webkit-progress-value{background:#cc6a59}.quota-tile.critical progress::-moz-progress-bar{background:#cc6a59}.quota-reset{font-size:11px;line-height:1.55;color:#708098}.quota-footer{border-top:1px solid #edf0f5;padding-top:10px;font-size:10px;line-height:1.65;color:#8792a4}.quota-footer span{display:block}.quota-empty{background:#f7f8fc;border:1px dashed #dce2ec;border-radius:9px;padding:12px;color:#708098;font-size:12px}.model-control{display:flex;align-items:center;justify-content:space-between;gap:12px;background:#f7f8fc;border-radius:9px;padding:10px 12px;margin-top:16px}.model-control small{display:block;font-size:10px;letter-spacing:.06em;text-transform:uppercase}.model-control code{font:12px/1.5 ui-monospace,monospace;overflow-wrap:anywhere}.model-control>div{min-width:0}.model-control button{white-space:nowrap;font-size:12px;padding:6px 10px}#modelDialog{max-width:580px}#modelSelect{width:100%;margin:8px 0}#modelStatus{font-size:12px;white-space:pre-wrap;min-height:20px}#modelDialog p{font-size:13px}@media(max-width:420px){.quota-windows{grid-template-columns:1fr}.model-control{align-items:flex-start;flex-wrap:wrap}}</style>
-<header><strong>◈ AI Worker &amp; Connection Manager</strong><div style="display:flex;gap:10px;align-items:center"><button type="button" id="tabWorkersBtn" class="primary">CLI Workers (Docker)</button><button type="button" id="tabApisBtn">Kết nối API (Keys)</button><a href="http://127.0.0.1:8040/" id="orchestrator" style="margin-left:8px">← AI Orchestrator</a></div></header>
+<header><strong>◈ AI Worker &amp; Connection Manager</strong><div style="display:flex;gap:10px;align-items:center"><button type="button" id="tabWorkersBtn" class="primary">CLI Workers (Docker)</button><button type="button" id="tabApisBtn">Kết nối API (Keys)</button><button type="button" id="tabGithubCiBtn">☁️ GitHub CI (APK)</button><a href="http://127.0.0.1:8040/" id="orchestrator" style="margin-left:8px">← AI Orchestrator</a></div></header>
 <main>
 <section id="panelWorkers">
 <h1>Quản lý đội CLI của bạn</h1><p>Mỗi worker là một container, một CLI và một phiên tài khoản riêng. Image dùng chung; xóa worker sẽ xóa cả phiên đăng nhập. Tạo xong sẽ tự động đồng bộ sang tab <b>Đội ngũ AI</b> ở Orchestrator.</p><form id="create"><label>Tên worker<input id="name" placeholder="Ví dụ: Antigravity BA" required maxlength="100"></label><label>Loại CLI<select id="provider"><option value="codex">Codex · ChatGPT</option><option value="antigravity">Antigravity · Google</option></select></label><button class="primary" id="createButton">＋ Tạo worker</button></form><div id="notice" role="status"></div><div id="cards" class="grid"></div><div id="empty" hidden>Chưa có worker. Chọn CLI và tạo worker đầu tiên.</div><p><small>Container đang chạy ≠ đã đăng nhập. Bấm Đăng nhập, hoàn tất trên trang chính thức, đóng phiên đăng nhập rồi Kiểm tra. Chỉ quản lý worker do ứng dụng này tạo.</small></p>
@@ -39,6 +39,48 @@
 </div>
 <div id="apiCards" class="grid"></div>
 <div id="apiEmpty" hidden style="padding:36px;text-align:center;border:1px dashed #ccd5e3;border-radius:14px">Chưa có kết nối API nào. Thêm API key ở khung phía trên để sử dụng cùng CLI Workers.</div>
+</section>
+<section id="panelGithubCi" hidden>
+<h1>☁️ GitHub Actions Build Farm (Android Release APK)</h1>
+<p>Đẩy việc biên dịch Android APK sang runner miễn phí của GitHub (4 vCPU · 16 GB RAM · cache Flutter/Gradle chung). Máy cá nhân <b>0% CPU/RAM</b> và xuất file <b>Release APK ~20 MB</b> cài thẳng lên điện thoại!</p>
+<div class="card" style="margin:18px 0">
+  <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px">
+    <h2 style="margin:0">Cấu hình Repo &amp; Personal Access Token (PAT)</h2>
+    <span id="ghCiBadge" class="badge">○ Chưa cấu hình</span>
+  </div>
+  <form id="ghCiForm" style="padding:6px 0;align-items:flex-end">
+    <label style="flex:1;min-width:280px">GitHub Repo làm xưởng build (Private)
+      <input id="ghCiRepo" placeholder="hung146164/ai-mobile-builds" required>
+    </label>
+    <label style="flex:1;min-width:260px">GitHub Fine-grained PAT <span id="ghCiTokenHint" style="color:#176942"></span>
+      <input id="ghCiToken" type="password" autocomplete="new-password" placeholder="github_pat_... (để trống nếu giữ token cũ)">
+    </label>
+    <label>Chế độ APK
+      <select id="ghCiMode">
+        <option value="release">Release APK · arm64 (~20 MB · khuyên dùng)</option>
+        <option value="debug">Debug APK · arm64</option>
+      </select>
+    </label>
+    <label style="display:flex;flex-direction:row;align-items:center;gap:8px;padding:9px 4px;font-size:13px">
+      <input id="ghCiAuto" type="checkbox" style="min-width:auto;width:auto" checked>
+      Tự động đẩy build APK sau Giai đoạn 5 (Deploy)
+    </label>
+    <div style="display:flex;gap:8px;flex-wrap:wrap">
+      <button class="primary" id="ghCiSaveBtn" type="submit">Lưu &amp; Kiểm tra kết nối</button>
+      <button type="button" id="ghCiTestBtn">Kiểm tra lại</button>
+      <button type="button" id="ghCiClearBtn" class="danger">Xóa Token</button>
+    </div>
+  </form>
+  <div id="ghCiStatus" class="detail" style="margin-top:8px"></div>
+  <div class="auth-help" style="margin-top:14px">
+    <strong>Cách tạo Fine-grained PAT an toàn (chỉ cấp quyền duy nhất cho 1 repo build):</strong>
+    <ol>
+      <li>Mở <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener noreferrer">GitHub Fine-grained Tokens ↗</a> → chọn <b>Only select repositories</b> → chọn repo <code>ai-mobile-builds</code>.</li>
+      <li>Ở mục <b>Repository permissions</b>, bật <b>Read and write</b> cho 3 quyền: <code>Actions</code>, <code>Contents</code>, <code>Workflows</code>.</li>
+      <li>Copy token dán vào ô trên và bấm <b>Lưu &amp; Kiểm tra kết nối</b>. Token được mã hóa trong Fernet Vault cục bộ và <b>không bao giờ</b> lưu vào mã nguồn dự án.</li>
+    </ol>
+  </div>
+</div>
 </section>
 </main>
 <dialog id="terminalDialog"><h2 id="terminalTitle">Đăng nhập CLI</h2><p>URL/mã đăng nhập hiện ở bên dưới. Tự mở URL trên trình duyệt và đăng nhập nhà cung cấp. Antigravity: dùng ↑ ↓ và Enter khi CLI yêu cầu chọn; nếu hỏi xác thực, nhập mã vào ô rồi Gửi. Không nhập mật khẩu tài khoản vào terminal này.</p><div id="antigravityHelp" class="auth-help" hidden><strong>Đăng nhập Antigravity bằng tài khoản Google</strong><ol><li>Worker đã mở <code>agy</code>. Làm theo các bước thiết lập và lựa chọn đăng nhập do CLI hiển thị. Không dùng lệnh <code>/auth</code> của Gemini CLI cũ.</li><li>Khi hiện URL, nhấn <b>Copy link đăng nhập</b>, mở bằng trình duyệt của bạn và đăng nhập Google.</li><li>Nếu trình duyệt trả mã xác thực, dán mã vào ô bên dưới rồi nhấn <b>Gửi</b>. Chỉ dùng mã từ đúng phiên đăng nhập hiện tại.</li><li>Chờ CLI xác nhận hoàn tất rồi nhấn <b>Hoàn tất &amp; kiểm tra</b>. Hệ thống kiểm tra phiên và thử gọi model; chỉ dấu ✓ mới xác nhận gọi được model.</li></ol><p>Phiên Gemini CLI cũ không được chuyển tự động. Bạn cần đăng nhập mới. <a href="https://antigravity.google/docs/install?tab=cli" target="_blank" rel="noopener noreferrer">Hướng dẫn chính thức của Google ↗</a></p><button id="antigravityUsage" type="button">Xem /usage trong CLI</button><small>Nhấn sau khi đăng nhập xong để xem quota mà CLI cung cấp. Nút Làm mới hạn mức trên thẻ worker chỉ hiện số liệu nếu adapter đọc được từ nhà cung cấp.</small></div><div class="terminal-toolbar"><button id="copyTerminal" type="button">Copy nội dung</button><button id="pauseTerminal" type="button" aria-pressed="false">Tạm dừng cập nhật</button><span id="copyState" role="status"></span></div><div id="authLinkBox" class="auth-link" hidden><label>Link đăng nhập (chỉ chia sẻ với trình duyệt của bạn)<textarea id="authLink" readonly spellcheck="false" aria-label="Link đăng nhập"></textarea></label><button id="copyAuthLink" type="button">Copy link đăng nhập</button></div><pre id="terminalOutput" tabindex="0" aria-label="Nội dung terminal"></pre><div id="terminalButtons"><button data-key="up">↑</button><button data-key="down">↓</button><button data-key="enter">Enter</button><button data-key="escape">Esc</button><button data-key="ctrlc">Ctrl+C</button></div><form class="terminal-input" id="inputForm"><input id="terminalInput" placeholder="Mã xác thực hoặc câu trả lời CLI yêu cầu" autocomplete="off"><button>Gửi</button></form><p id="terminalState" role="status"></p><div id="loginResult" class="login-result" role="status" hidden></div><div class="dialog-actions"><button id="endLogin">Hoàn tất &amp; kiểm tra</button><button id="hideTerminal">Ẩn cửa sổ</button></div></dialog>
@@ -149,14 +191,21 @@ const apiBusy=new Set();
 async function apiReq(url,method='GET',body){const r=await fetch(url,{method,headers:{'Content-Type':'application/json'},body:body===undefined?undefined:JSON.stringify(body)});const d=await r.json();if(!r.ok)throw Error(typeof d.detail==='string'?d.detail:JSON.stringify(d.detail));return d}
 function switchManagerTab(which){
   const isWorkers=which==='workers';
+  const isApis=which==='apis';
+  const isGh=which==='github';
   $('#panelWorkers').hidden=!isWorkers;
-  $('#panelApis').hidden=isWorkers;
+  $('#panelApis').hidden=!isApis;
+  $('#panelGithubCi').hidden=!isGh;
   $('#tabWorkersBtn').className=isWorkers?'primary':'';
-  $('#tabApisBtn').className=isWorkers?'':'primary';
-  if(!isWorkers)loadApiConnections().catch(e=>{$('#apiNotice').textContent=e.message});
+  $('#tabApisBtn').className=isApis?'primary':'';
+  $('#tabGithubCiBtn').className=isGh?'primary':'';
+  if(isApis)loadApiConnections().catch(e=>{$('#apiNotice').textContent=e.message});
+  if(isGh)loadGithubCiConfig().catch(e=>{$('#ghCiStatus').textContent='Lỗi: '+e.message});
 }
 $('#tabWorkersBtn').onclick=()=>switchManagerTab('workers');
 $('#tabApisBtn').onclick=()=>switchManagerTab('apis');
+$('#tabGithubCiBtn').onclick=()=>switchManagerTab('github');
+if(location.hash==='#github-ci')switchManagerTab('github');
 
 function syncApiProviderForm(){
   const p=apiCatalog.find(x=>x.id===$('#apiProvider').value);
@@ -238,5 +287,60 @@ $('#apiCreateForm').onsubmit=async e=>{
     await loadApiConnections();
   }catch(err){$('#apiNotice').textContent=err.message}
   finally{$('#apiSaveBtn').disabled=false}
+};
+
+/* ==================== TAB 3: GITHUB ACTIONS CI BUILD FARM ==================== */
+function renderGithubCiState(cfg){
+  if(!cfg)return;
+  $('#ghCiRepo').value=cfg.repo||'hung146164/ai-mobile-builds';
+  $('#ghCiMode').value=cfg.build_mode==='debug'?'debug':'release';
+  $('#ghCiAuto').checked=cfg.auto_on_deploy!==false;
+  $('#ghCiTokenHint').textContent=cfg.has_token?`(đang lưu: ${cfg.token_hint})`:'';
+  const b=$('#ghCiBadge');
+  if(cfg.status==='ok'){b.className='badge running';b.textContent='✓ Đã kết nối · Sẵn sàng build APK';}
+  else if(cfg.status==='error'){b.className='badge';b.style.background='#fff5f4';b.style.color='#b33344';b.textContent='✕ Lỗi kết nối';}
+  else if(cfg.configured){b.className='badge';b.style.background='';b.style.color='';b.textContent='○ Đã lưu (chưa test)';}
+  else{b.className='badge';b.style.background='';b.style.color='';b.textContent='○ Chưa cấu hình PAT';}
+  const st=$('#ghCiStatus');
+  st.className='detail '+(cfg.status==='ok'?'status-ok':cfg.status==='error'?'status-error':'');
+  st.textContent=cfg.detail||'';
+}
+async function loadGithubCiConfig(){
+  const cfg=await apiReq('/api/github-ci');
+  renderGithubCiState(cfg);
+}
+$('#ghCiForm').onsubmit=async e=>{
+  e.preventDefault();
+  $('#ghCiSaveBtn').disabled=true;
+  $('#ghCiStatus').className='detail';
+  $('#ghCiStatus').textContent='Đang lưu mã hóa và kiểm tra quyền truy cập GitHub API…';
+  try{
+    const res=await apiReq('/api/github-ci','POST',{
+      repo:$('#ghCiRepo').value.trim(),
+      token:$('#ghCiToken').value.trim()||null,
+      build_mode:$('#ghCiMode').value,
+      auto_on_deploy:$('#ghCiAuto').checked,
+      test_after_save:true
+    });
+    $('#ghCiToken').value='';
+    renderGithubCiState(res.config);
+  }catch(err){
+    $('#ghCiStatus').className='detail status-error';
+    $('#ghCiStatus').textContent='✕ '+err.message;
+  }finally{$('#ghCiSaveBtn').disabled=false}
+};
+$('#ghCiTestBtn').onclick=async()=>{
+  $('#ghCiTestBtn').disabled=true;
+  $('#ghCiStatus').textContent='Đang kiểm tra kết nối GitHub…';
+  try{const res=await apiReq('/api/github-ci/test','POST');renderGithubCiState(res.config)}
+  catch(err){$('#ghCiStatus').className='detail status-error';$('#ghCiStatus').textContent='✕ '+err.message}
+  finally{$('#ghCiTestBtn').disabled=false}
+};
+$('#ghCiClearBtn').onclick=async()=>{
+  if(!confirm('Xóa GitHub PAT khỏi két mã hóa?'))return;
+  $('#ghCiClearBtn').disabled=true;
+  try{const res=await apiReq('/api/github-ci/token','DELETE');renderGithubCiState(res.config)}
+  catch(err){$('#ghCiStatus').className='detail status-error';$('#ghCiStatus').textContent='✕ '+err.message}
+  finally{$('#ghCiClearBtn').disabled=false}
 };
 </script></html>

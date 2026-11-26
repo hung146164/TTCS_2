@@ -512,3 +512,60 @@ async def proxy_provider_models(provider: str, request: Request):
             return r.json()
     except httpx.HTTPError as exc:
         raise HTTPException(503, f'Lỗi tải danh sách model từ provider: {type(exc).__name__}')
+
+
+# ---------- Proxy GitHub Actions CI Build Farm config (encrypted Fernet vault on Orchestrator) ----------
+@app.get('/api/github-ci')
+async def proxy_get_github_ci():
+    try:
+        async with httpx.AsyncClient(timeout=15) as http:
+            r = await http.get(_orchestrator_url() + '/api/github-ci')
+            r.raise_for_status()
+            return r.json()
+    except httpx.HTTPError as exc:
+        raise HTTPException(503, f'Không đọc được cấu hình GitHub CI từ Orchestrator: {type(exc).__name__}')
+
+
+@app.post('/api/github-ci')
+async def proxy_save_github_ci(request: Request):
+    body = await request.json()
+    try:
+        async with httpx.AsyncClient(timeout=30) as http:
+            r = await http.post(_orchestrator_url() + '/api/github-ci', json=body)
+            if r.status_code >= 300:
+                try:
+                    detail = r.json().get('detail', r.text[:400])
+                except ValueError:
+                    detail = r.text[:400]
+                raise HTTPException(r.status_code, detail)
+            return r.json()
+    except httpx.HTTPError as exc:
+        raise HTTPException(503, f'Lỗi lưu cấu hình GitHub CI: {type(exc).__name__}')
+
+
+@app.post('/api/github-ci/test')
+async def proxy_test_github_ci():
+    try:
+        async with httpx.AsyncClient(timeout=25) as http:
+            r = await http.post(_orchestrator_url() + '/api/github-ci/test')
+            if r.status_code >= 300:
+                try:
+                    detail = r.json().get('detail', r.text[:400])
+                except ValueError:
+                    detail = r.text[:400]
+                raise HTTPException(r.status_code, detail)
+            return r.json()
+    except httpx.HTTPError as exc:
+        raise HTTPException(503, f'Lỗi kiểm tra kết nối GitHub CI: {type(exc).__name__}')
+
+
+@app.delete('/api/github-ci/token')
+async def proxy_delete_github_ci_token():
+    try:
+        async with httpx.AsyncClient(timeout=15) as http:
+            r = await http.delete(_orchestrator_url() + '/api/github-ci/token')
+            if r.status_code >= 300:
+                raise HTTPException(r.status_code, r.text[:400])
+            return r.json()
+    except httpx.HTTPError as exc:
+        raise HTTPException(503, f'Lỗi xóa GitHub PAT: {type(exc).__name__}')

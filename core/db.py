@@ -748,18 +748,40 @@ class CoreStore:
                 recovered += 1
         return recovered
 
-    def claim_next_job(self, *, dispatcher_id: str = "dispatcher-1", lease_seconds: int = 360) -> dict[str, Any] | None:
+    def extend_job_lease(self, job_id: str, *, lease_token: str | None = None, lease_seconds: int = 900) -> bool:
+        """Heartbeat: extend an active running job's lease so long Coding/Flutter/CI tasks are never falsely reclaimed."""
+        now = utc_now()
+        expires = now + timedelta(seconds=lease_seconds)
+        with self.engine.begin() as conn:
+            conds = [execution_jobs.c.id == job_id, execution_jobs.c.status == "running"]
+            if lease_token:
+                conds.append(execution_jobs.c.lease_token == lease_token)
+            res = conn.execute(
+                update(execution_jobs).where(*conds).values(lease_expires_at=expires)
+            )
+            return res.rowcount == 1
+
+    def claim_next_job(
+        self,
+        *,
+        dispatcher_id: str = "dispatcher-1",
+        lease_seconds: int = 900,
+        active_job_ids: set[str] | None = None,
+    ) -> dict[str, Any] | None:
         """Atomically claim one pending job whose project is not paused (PostgreSQL SKIP LOCKED)."""
         now = utc_now()
         with self.engine.begin() as conn:
-            # Recover expired leases first
+            # Recover expired leases first — NEVER reclaim a job that is still actively executing in-process!
+            expire_conds = [
+                execution_jobs.c.status == "running",
+                execution_jobs.c.lease_expires_at.is_not(None),
+                execution_jobs.c.lease_expires_at < now,
+            ]
+            if active_job_ids:
+                expire_conds.append(execution_jobs.c.id.notin_(list(active_job_ids)))
             conn.execute(
                 update(execution_jobs)
-                .where(
-                    execution_jobs.c.status == "running",
-                    execution_jobs.c.lease_expires_at.is_not(None),
-                    execution_jobs.c.lease_expires_at < now,
-                )
+                .where(*expire_conds)
                 .values(status="pending", lease_token=None, lease_expires_at=None, last_error="Lease expired; re-queued")
             )
             stmt = (

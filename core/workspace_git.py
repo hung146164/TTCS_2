@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import fnmatch
 import io
+import json
 import os
 import re
 import shutil
@@ -253,23 +254,39 @@ class ProjectWorkspaceManager:
         return {"patched": patched, "failed": failed}
 
     def get_apk_info(self, project_id: str) -> dict[str, Any]:
-        """Locate built Android debug APK (if any) in workspace `.artifacts/` or Flutter output dir."""
+        """Locate the newest built Android APK (Release from GitHub CI or Debug from Local Sandbox)."""
         repo = self.project_dir(project_id)
         candidates = [
+            repo / ".artifacts" / "app-release.apk",
             repo / ".artifacts" / "app-debug.apk",
+            repo / "build" / "app" / "outputs" / "flutter-apk" / "app-release.apk",
             repo / "build" / "app" / "outputs" / "flutter-apk" / "app-debug.apk",
         ]
-        for p in candidates:
-            if p.exists() and p.is_file() and p.stat().st_size > 1000:
-                sz = p.stat().st_size
-                return {
-                    "available": True,
-                    "path": str(p),
-                    "filename": p.name,
-                    "size_bytes": sz,
-                    "size_mb": round(sz / (1024 * 1024), 2),
-                }
-        return {"available": False, "path": "", "filename": "", "size_bytes": 0, "size_mb": 0.0}
+        found = [p for p in candidates if p.exists() and p.is_file() and p.stat().st_size > 1000]
+        if not found:
+            return {"available": False, "path": "", "filename": "", "size_bytes": 0, "size_mb": 0.0}
+        newest = max(found, key=lambda p: p.stat().st_mtime)
+        sz = newest.stat().st_size
+        meta: dict[str, Any] = {}
+        meta_path = repo / ".artifacts" / "apk_meta.json"
+        if meta_path.exists():
+            try:
+                raw = json.loads(meta_path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict) and raw.get("filename") == newest.name:
+                    meta = raw
+            except Exception:
+                pass
+        return {
+            "available": True,
+            "path": str(newest),
+            "filename": newest.name,
+            "size_bytes": sz,
+            "size_mb": round(sz / (1024 * 1024), 2),
+            "source": meta.get("source") or "local_sandbox",
+            "build_mode": meta.get("build_mode") or ("release" if "release" in newest.name else "debug"),
+            "run_url": meta.get("run_url") or "",
+            "built_at": meta.get("built_at") or "",
+        }
 
     @staticmethod
     def get_worktree_changed_files(worktree_dir: Path) -> list[str]:

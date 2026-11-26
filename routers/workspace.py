@@ -557,17 +557,31 @@ def create_workspace_router(store: CoreStore, engine: OrchestrationEngine) -> AP
         from pathlib import Path
         apk_path = Path(apk["path"])
         slug = "".join(c if c.isalnum() or c in "-_" else "-" for c in proj["name"].lower()).strip("-") or "app"
+        mode_tag = apk.get("build_mode") or ("release" if "release" in apk.get("filename", "") else "debug")
         return Response(
             content=apk_path.read_bytes(),
             media_type="application/vnd.android.package-archive",
-            headers={"Content-Disposition": f'attachment; filename="{slug}-debug.apk"'},
+            headers={"Content-Disposition": f'attachment; filename="{slug}-{mode_tag}.apk"'},
         )
 
     @router.post("/projects/{project_id}/flutter/build-apk")
-    def rebuild_flutter_apk(project_id: str):
+    def rebuild_flutter_apk(project_id: str, async_job: bool = False):
         proj = require_project(project_id)
         if not engine.sandbox.enabled or not hasattr(engine.sandbox, "build_flutter_outputs"):
             raise HTTPException(503, "Docker Sandbox Flutter chưa sẵn sàng.")
+        if async_job:
+            seq = len(store.list_jobs(project_id)) + 1
+            job = store.enqueue_job(
+                project_id,
+                role="Deploy",
+                task_id=f"LOCAL-APK-{seq:02d}",
+                title="Đóng gói Android arm64 APK cục bộ (Docker Sandbox)",
+                payload={"kind": "local_build_apk"},
+                wave=6,
+                max_attempts=1,
+            )
+            engine.notify()
+            return {"queued": True, "job": job}
         policy = proj.get("policy_json") or {}
         res = engine.sandbox.build_flutter_outputs(
             project_id=project_id,
@@ -579,10 +593,35 @@ def create_workspace_router(store: CoreStore, engine: OrchestrationEngine) -> AP
             project_id,
             "User",
             "flutter.apk_built",
-            f"Build Flutter Web + Android APK: {'PASS' if res.get('ok') else 'FAIL'} ({res.get('duration_s', 0)}s)",
+            f"Build Flutter Android APK cục bộ: {'PASS' if res.get('ok') else 'FAIL'} ({res.get('duration_s', 0)}s)",
             {"ok": res.get("ok"), "apk": apk},
         )
         return {"build": res, "apk": apk}
+
+    @router.post("/projects/{project_id}/flutter/build-apk-ci")
+    def build_flutter_apk_github_ci(project_id: str, build_mode: str = ""):
+        require_project(project_id)
+        if not engine.github_ci_store:
+            raise HTTPException(503, "GitHub CI Builder chưa được khởi tạo.")
+        pub = engine.github_ci_store.get_public_config()
+        if not pub.get("configured"):
+            raise HTTPException(
+                422,
+                "Chưa cấu hình GitHub PAT! Hãy mở Worker Manager (http://127.0.0.1:8060) → mục GitHub Actions Build Farm để nhập PAT 1 lần duy nhất.",
+            )
+        eff_mode = "debug" if build_mode == "debug" else ("release" if build_mode == "release" else pub.get("build_mode", "release"))
+        seq = len(store.list_jobs(project_id)) + 1
+        job = store.enqueue_job(
+            project_id,
+            role="Deploy",
+            task_id=f"CI-APK-{seq:02d}",
+            title=f"Build Android {eff_mode.title()} APK trên GitHub CI ({pub['repo']})",
+            payload={"kind": "ci_build_apk", "build_mode": eff_mode},
+            wave=6,
+            max_attempts=1,
+        )
+        engine.notify()
+        return {"queued": True, "job": job, "repo": pub["repo"], "build_mode": eff_mode}
 
     @router.get("/projects/{project_id}/qa-evidence/{filename}")
     def get_qa_evidence(project_id: str, filename: str):

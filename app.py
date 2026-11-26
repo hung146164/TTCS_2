@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field
 
 from core.db import CoreStore, build_engine
 from core.engine import OrchestrationEngine
+from core.github_ci import GitHubCIConfigStore, test_github_ci_connection
 from core.llm_runner import RoleLLMRunner
 from routers.workspace import create_workspace_router
 
@@ -63,8 +64,9 @@ def _resolve_role_connection(role: str):
     return item
 
 core_store = CoreStore(build_engine(DATA / 'core.db'))
+github_ci_store = GitHubCIConfigStore(DATA / 'github_ci.json', vault)
 role_runner = RoleLLMRunner(_resolve_role_connection)
-orchestration_engine = OrchestrationEngine(core_store, role_runner)
+orchestration_engine = OrchestrationEngine(core_store, role_runner, github_ci_store=github_ci_store)
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
@@ -171,7 +173,70 @@ def state():
             elif item['id'] == 'claude':
                 item['guide'] = 'Chưa có worker Claude trong bộ Docker hiện tại. Hãy dùng Anthropic API hoặc cấu hình worker Claude riêng.'
     with connect() as db:
-        return dict(catalog=catalog, manager_url=os.environ.get('WORKER_MANAGER_PUBLIC_URL','http://127.0.0.1:8060/'), roles=ROLES, connections=[public(r) for r in db.execute('SELECT * FROM connections')], assignments=dict(db.execute('SELECT role,connection_id FROM roles').fetchall()))
+        return dict(
+            catalog=catalog,
+            manager_url=os.environ.get('WORKER_MANAGER_PUBLIC_URL','http://127.0.0.1:8060/'),
+            roles=ROLES,
+            connections=[public(r) for r in db.execute('SELECT * FROM connections')],
+            assignments=dict(db.execute('SELECT role,connection_id FROM roles').fetchall()),
+            github_ci=github_ci_store.get_public_config(),
+        )
+
+
+class GitHubCIUpdate(BaseModel):
+    repo: str | None = None
+    token: str | None = None
+    auto_on_deploy: bool | None = None
+    build_mode: str | None = None
+    test_after_save: bool = True
+
+
+@app.get('/api/github-ci')
+def get_github_ci_config():
+    return github_ci_store.get_public_config()
+
+
+@app.post('/api/github-ci')
+def save_github_ci_config(body: GitHubCIUpdate):
+    try:
+        pub = github_ci_store.save(
+            repo=body.repo,
+            token=body.token,
+            auto_on_deploy=body.auto_on_deploy,
+            build_mode=body.build_mode,
+        )
+    except ValueError as exc:
+        raise HTTPException(422, str(exc))
+    test_result = None
+    if body.test_after_save:
+        sec = github_ci_store.get_secret_config()
+        if sec.get('token'):
+            test_result = test_github_ci_connection(sec['repo'], sec['token'])
+            pub = github_ci_store.save(
+                status=test_result['status'],
+                detail=test_result['detail'],
+                checked_at=datetime.now(timezone.utc).isoformat(),
+            )
+    return {'config': pub, 'test': test_result}
+
+
+@app.post('/api/github-ci/test')
+def test_github_ci():
+    sec = github_ci_store.get_secret_config()
+    if not sec.get('token'):
+        raise HTTPException(422, 'Chưa nhập GitHub Personal Access Token (PAT).')
+    res = test_github_ci_connection(sec['repo'], sec['token'])
+    pub = github_ci_store.save(
+        status=res['status'],
+        detail=res['detail'],
+        checked_at=datetime.now(timezone.utc).isoformat(),
+    )
+    return {'config': pub, 'test': res}
+
+
+@app.delete('/api/github-ci/token')
+def delete_github_ci_token():
+    return {'config': github_ci_store.clear_token()}
 
 @app.get('/api/workers')
 async def available_workers():
