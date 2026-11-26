@@ -13,6 +13,26 @@ import httpx
 from .runtime_stacks import FLUTTER_SANDBOX_IMAGE, QA_BROWSER_IMAGE
 
 
+# Bundle Flutter SDK's local Roboto TTF fonts into build/web/assets/FontManifest.json so
+# CanvasKit renders crisp text (including Vietnamese) 100% offline without fetching fonts.gstatic.com.
+FLUTTER_WEB_OFFLINE_FONT_CMD = (
+    'python3 -c "'
+    "import json, pathlib, shutil; "
+    "src=pathlib.Path('/sdks/flutter/bin/cache/artifacts/material_fonts'); "
+    "dst=pathlib.Path('build/web/assets/fonts'); "
+    "mf=pathlib.Path('build/web/assets/FontManifest.json'); "
+    "dst.mkdir(parents=True, exist_ok=True); "
+    "weights=[('Roboto-Regular.ttf',400),('Roboto-Medium.ttf',500),('Roboto-Bold.ttf',700),('Roboto-Black.ttf',900)]; "
+    "entries=[]; "
+    "[shutil.copy2(src/f, dst/f) or entries.append({'asset':'fonts/'+f,'weight':w}) for f,w in weights if (src/f).exists()]; "
+    "data=json.loads(mf.read_text()) if mf.exists() else []; "
+    "data=[x for x in data if x.get('family')!='Roboto']; "
+    "entries and data.insert(0,{'family':'Roboto','fonts':entries}); "
+    "mf.write_text(json.dumps(data)); "
+    '"'
+)
+
+
 def _docker_base_url() -> str:
     raw = os.environ.get("DOCKER_HOST", "").strip()
     if raw.startswith("tcp://"):
@@ -290,8 +310,10 @@ class DockerSandboxRunner:
         script = (
             "set -e\n"
             + pub_step
-            + f"flutter build web --no-wasm-dry-run {pub_flag}\n"
-            + "ls -lh build/web/index.html\n"
+            + f"flutter build web --no-wasm-dry-run --no-web-resources-cdn {pub_flag}\n"
+            + FLUTTER_WEB_OFFLINE_FONT_CMD
+            + "\n"
+            + "ls -lh build/web/index.html build/web/assets/FontManifest.json\n"
         )
         return self._run_ephemeral(
             project_id=project_id,
@@ -315,7 +337,11 @@ class DockerSandboxRunner:
         safe_pid = self._safe_pid(project_id)
         pub_flag = "" if allow_network else "--no-pub"
         pub_step = "flutter pub get\n" if allow_network else "flutter pub get --offline\n"
-        web_step = f"flutter build web --no-wasm-dry-run {pub_flag}\n" if include_web else ""
+        web_step = (
+            f"flutter build web --no-wasm-dry-run --no-web-resources-cdn {pub_flag}\n{FLUTTER_WEB_OFFLINE_FONT_CMD}\n"
+            if include_web
+            else ""
+        )
         script = (
             "set -e\n"
             + pub_step

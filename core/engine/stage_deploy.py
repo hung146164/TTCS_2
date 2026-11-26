@@ -184,7 +184,7 @@ class DeployStageMixin:
 
         # Auto-dispatch non-blocking APK build job in background so Web Preview is playable IMMEDIATELY!
         apk_job_code = ""
-        if is_flutter and apk_async_mode and not self.store.has_active_job(project_id, exclude_job_id=job["id"]):
+        if is_flutter and apk_async_mode and not self.store.has_active_job(project_id, "Deploy", exclude_job_id=job["id"]):
             if apk_async_mode == "github_ci":
                 apk_job = self.store.enqueue_job(
                     project_id,

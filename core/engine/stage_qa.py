@@ -16,6 +16,7 @@ from ..contracts import (
     QABugItem,
     QAResponseEnvelope,
 )
+from ..docker_sandbox import FLUTTER_WEB_OFFLINE_FONT_CMD
 from ..runtime_stacks import get_runtime_stack
 from .helpers import _build_metrics, _merge_usage
 from .prompts import QA_ADVERSARIAL_SYSTEM_PROMPT, QA_SYSTEM_PROMPT
@@ -55,7 +56,8 @@ class QAStageMixin:
             qa_cmds.extend([
                 f"flutter analyze --no-fatal-infos {pub_flag}".strip(),
                 f"flutter test {pub_flag}".strip(),
-                f"flutter build web --no-wasm-dry-run {pub_flag}".strip(),
+                f"flutter build web --no-wasm-dry-run --no-web-resources-cdn {pub_flag}".strip(),
+                FLUTTER_WEB_OFFLINE_FONT_CMD,
             ])
         else:
             if has_py:
