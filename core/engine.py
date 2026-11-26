@@ -943,9 +943,9 @@ class OrchestrationEngine:
                     done.add(str(item["task_id"]))
         return done
 
-    def enqueue_next_coding_task(self, project_id: str) -> dict[str, Any] | None:
+    def enqueue_next_coding_task(self, project_id: str, *, exclude_job_id: str | None = None) -> dict[str, Any] | None:
         """Schedule the next ready Coding task in Wave/dependency order (1 active coding job per project)."""
-        if self.store.has_active_job(project_id, "Coding"):
+        if self.store.has_active_job(project_id, "Coding", exclude_job_id=exclude_job_id):
             return None
         task_art = self.store.get_latest_artifact(project_id, "task_contract")
         if not task_art:
@@ -1303,7 +1303,7 @@ class OrchestrationEngine:
                 actions.append("dispatch.qa(retest)")
                 next_note += "\n\nĐã tự động chuyển sang phòng **QA** kiểm thử lại trong Docker Sandbox."
         else:
-            next_job = self.enqueue_next_coding_task(project_id)
+            next_job = self.enqueue_next_coding_task(project_id, exclude_job_id=job["id"])
             if next_job:
                 actions.append(f"dispatch.coding({next_job['task_id']})")
                 next_note = f"\n\nTiếp tục tự động thi công gói tiếp theo: **`{next_job['task_id']}`** ({len(completed_list)}/{total_tasks} Task)."

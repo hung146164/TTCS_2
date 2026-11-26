@@ -741,12 +741,19 @@ def test_phase1_autonomous_oversight_policy_and_telemetry(tmp_path):
         ),
         interface_contract=InterfaceContractArtifact(),
         task_plan=TaskPlanArtifact(
-            tasks=[TaskContractItem(id="T-01", title="Core", objective="Init", requirement_ids=["FR-01"], allowed_files=["app.py"], verify_commands=["pytest"])]
+            tasks=[
+                TaskContractItem(id="T-01", title="Core", objective="Init", requirement_ids=["FR-01"], allowed_files=["app.py"], verify_commands=["pytest"]),
+                TaskContractItem(id="T-02", title="Routes", objective="Add routes", depends_on=["T-01"], requirement_ids=["FR-01"], allowed_files=["routes.py"], verify_commands=["pytest"]),
+            ]
         ),
     )
-    code_reply = CodingTaskResponseEnvelope(
+    code_reply_1 = CodingTaskResponseEnvelope(
         summary="Đã viết app.py",
         files_to_write=[FileChangeItem(path="app.py", content="from fastapi import FastAPI\napp = FastAPI()\n")],
+    )
+    code_reply_2 = CodingTaskResponseEnvelope(
+        summary="Đã viết routes.py",
+        files_to_write=[FileChangeItem(path="routes.py", content="ROUTES = ['/tasks']\n")],
     )
     qa_reply = QAResponseEnvelope(summary="QA PASS", passed=True, fr_checks=[FRCheckItem(fr_id="FR-01", status="pass", evidence="OK")])
     deploy_reply = DeployResponseEnvelope(
@@ -773,7 +780,7 @@ def test_phase1_autonomous_oversight_policy_and_telemetry(tmp_path):
             if role == "Architect":
                 return arch_reply, meta
             if role == "Coding":
-                return code_reply, meta
+                return (code_reply_2 if '"T-02"' in user_prompt else code_reply_1), meta
             if role == "QA":
                 return qa_reply, meta
             if role == "Deploy":
@@ -806,23 +813,23 @@ def test_phase1_autonomous_oversight_policy_and_telemetry(tmp_path):
     assert created["project"]["policy_json"]["network_install"] == "allow"
     assert created["project"]["policy_json"]["max_coding_autofix_rounds"] == 2
 
-    # Run all 6 roles end-to-end with ZERO manual gate clicks!
-    for _ in range(10):
+    # Run all 6 roles (including T-01 -> T-02 auto-chaining!) end-to-end with ZERO manual gate clicks!
+    for _ in range(12):
         ran = asyncio.run(engine.process_one_now())
         if not ran:
             break
 
     snap = client.get(f"/api/projects/{pid}").json()
     assert snap["project"]["stage"] == 5
-    # 3 verify calls during Coding (initial + 2 autofix rounds) + 1 verify call during QA = 4
-    assert len(sandbox.verify_calls) == 4
+    # 3 verify calls during T-01 (initial + 2 autofix rounds) + 1 during T-02 + 1 during QA = 5
+    assert len(sandbox.verify_calls) == 5
     tel = snap["telemetry"]
-    assert tel["totals"]["completed"] == 6  # PM, BA, Architect, Coding, QA, Deploy
-    # PM(1500) + BA(1500) + Arch(1500) + Coding(3*1500=4500) + QA(1500) + Deploy(1500) = 12000 tokens!
-    assert tel["totals"]["total_tokens"] == 12000
+    assert tel["totals"]["completed"] == 7  # PM, BA, Architect, T-01, T-02, QA, Deploy
+    # PM(1500) + BA(1500) + Arch(1500) + T-01(4500) + T-02(1500) + QA(1500) + Deploy(1500) = 13500 tokens!
+    assert tel["totals"]["total_tokens"] == 13500
     assert tel["totals"]["first_pass_rate"] == 100.0
     coding_stats = next(r for r in tel["by_role"] if r["role"] == "Coding")
-    assert coding_stats["total_tokens"] == 4500
+    assert coding_stats["total_tokens"] == 6000
 
     # Verify PATCH policy update persists & logs event
     upd = client.patch(f"/api/projects/{pid}", json={"oversight_mode": "steer", "policy_json": {"max_coding_autofix_rounds": 3}}).json()

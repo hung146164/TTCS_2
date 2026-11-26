@@ -447,17 +447,16 @@ class CoreStore:
             ).mappings().all()
             return [self._ser_row(r) for r in rows]
 
-    def has_active_job(self, project_id: str, role: str) -> dict[str, Any] | None:
+    def has_active_job(self, project_id: str, role: str, *, exclude_job_id: str | None = None) -> dict[str, Any] | None:
         with self.engine.begin() as conn:
-            row = conn.execute(
-                select(execution_jobs)
-                .where(
-                    execution_jobs.c.project_id == project_id,
-                    execution_jobs.c.role == role,
-                    execution_jobs.c.status.in_(["pending", "running"]),
-                )
-                .limit(1)
-            ).mappings().first()
+            stmt = select(execution_jobs).where(
+                execution_jobs.c.project_id == project_id,
+                execution_jobs.c.role == role,
+                execution_jobs.c.status.in_(["pending", "running"]),
+            )
+            if exclude_job_id:
+                stmt = stmt.where(execution_jobs.c.id != exclude_job_id)
+            row = conn.execute(stmt.limit(1)).mappings().first()
             return self._ser_row(row) if row else None
 
     def cancel_job(self, project_id: str, job_id: str) -> dict[str, Any] | None:
