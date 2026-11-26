@@ -293,6 +293,7 @@ $('#newProjectForm').onsubmit = async (e) => {
         name: $('#newProjName').value.trim(),
         product_type: $('#newProjType').value,
         oversight_mode: $('#newProjOversight')?.value || 'steer',
+        policy_json: { runtime_stack: $('#newProjRuntimeStack')?.value || 'python-fastapi' },
         workspace_path: $('#newProjPath').value.trim(),
         description: $('#newProjBrief').value.trim(),
       })
@@ -342,6 +343,7 @@ function syncGovernanceControls(proj) {
     sel.value = mode;
     sel.className = 'mode-select mode-' + mode;
   }
+  if ($('#polRuntimeStack')) $('#polRuntimeStack').value = pol.runtime_stack || 'python-fastapi';
   if ($('#polNetworkInstall')) $('#polNetworkInstall').value = pol.network_install || 'block';
   if ($('#polAutoMerge')) $('#polAutoMerge').value = pol.auto_merge_main || 'allow';
   if ($('#polCodingAutofix')) $('#polCodingAutofix').value = String(pol.max_coding_autofix_rounds ?? 2);
@@ -367,6 +369,7 @@ $('#savePolicyBtn')?.addEventListener('click', async () => {
   if (!snapshot) return;
   try {
     const policy_json = {
+      runtime_stack: $('#polRuntimeStack')?.value || 'python-fastapi',
       network_install: $('#polNetworkInstall').value,
       auto_merge_main: $('#polAutoMerge').value,
       max_coding_autofix_rounds: Number($('#polCodingAutofix').value),
@@ -1277,18 +1280,70 @@ function renderSourceCodeView(data, projId) {
   `;
 }
 
-function renderTestResultView(data) {
+function renderTestResultView(data, projId) {
   const passed = Boolean(data.passed);
   const checks = data.fr_checks || [];
   const recs = data.recommendations || [];
   const sb = data.sandbox_run || {};
+  const adv = data.adversarial_run || {};
+  const br = data.browser_qa || {};
+  const brIssues = br.issues || [];
+  const brPages = br.pages || [];
+  const brShots = br.screenshots || [];
   return `
-    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px">
+    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:14px">
       <span class="tag ${passed ? 'ok' : 'danger'}">Kết luận QA: ${passed ? 'PASS' : 'FAIL'}</span>
-      <span class="tag ${sb.ok ? 'ok' : 'danger'}">Docker Sandbox: exit ${esc(sb.exit_code ?? 0)} (${esc(sb.duration_s ?? 0)}s)</span>
+      <span class="tag ${sb.ok ? 'ok' : 'danger'}">Coding Pytest: exit ${esc(sb.exit_code ?? 0)} (${esc(sb.duration_s ?? 0)}s)</span>
+      <span class="tag ${adv.skipped ? '' : (adv.ok ? 'ok' : 'danger')}">QA Cấp 2 (Phản biện): ${adv.skipped ? 'SKIP' : (adv.ok ? 'PASS' : 'FAIL')}${adv.duration_s ? ` (${esc(adv.duration_s)}s)` : ''}</span>
+      <span class="tag ${br.skipped ? '' : (br.ok ? 'ok' : 'danger')}">BrowserEnv (Playwright): ${br.skipped ? 'SKIP' : (br.ok ? 'PASS' : `${brIssues.length} lỗi`)}${br.pages_checked ? ` · ${br.pages_checked} trang` : ''}</span>
       <span class="tag">${esc(data.bug_count ?? 0)} Bug</span>
+      <button class="btn sm" type="button" id="artRerunQaBtn" style="margin-left:auto">Chạy lại QA Cấp 2 &amp; BrowserEnv</button>
     </div>
     <p style="margin:0 0 14px;font-size:13.5px;color:var(--ink-secondary)">${esc(data.summary || '')}</p>
+    ${brIssues.length ? `
+      <div class="section-block">
+        <h4>Lỗi phát hiện bởi Trình duyệt thật · Playwright BrowserEnv (${brIssues.length})</h4>
+        <table class="clean-table">
+          <thead><tr><th>Mức độ</th><th>Loại</th><th>Route</th><th>Chi tiết lỗi</th></tr></thead>
+          <tbody>${brIssues.map((i) => `
+            <tr>
+              <td><span class="tag ${i.severity === 'critical' || i.severity === 'high' ? 'danger' : 'warn'}">${esc(i.severity || 'high')}</span></td>
+              <td><code>${esc(i.kind || 'browser')}</code></td>
+              <td><code>${esc(i.route || '/')}</code></td>
+              <td><strong>${esc(i.title || '')}</strong><div class="muted">${esc(i.detail || '')}</div></td>
+            </tr>`).join('')}
+          </tbody>
+        </table>
+      </div>` : ''}
+    ${brPages.length ? `
+      <div class="section-block">
+        <h4>Các trang Playwright đã kiểm định (${brPages.length})</h4>
+        <table class="clean-table">
+          <thead><tr><th>Route</th><th>HTTP</th><th>Form / Input / Nút</th><th>Ảnh vỡ / Đè chữ / Console</th></tr></thead>
+          <tbody>${brPages.map((p) => `
+            <tr>
+              <td><code>${esc(p.route)}</code>${p.final_path && p.final_path !== p.route ? ` <span class="muted">→ ${esc(p.final_path)}</span>` : ''}</td>
+              <td><span class="tag ${p.status < 400 ? 'ok' : 'danger'}">${esc(p.status)}</span></td>
+              <td class="muted">${p.forms || 0} form · ${p.inputs || 0} input · ${p.buttons || 0} nút</td>
+              <td>${p.broken_images || 0} ảnh vỡ · ${p.overlaps || 0} đè chữ · ${p.console_errors || 0} console</td>
+            </tr>`).join('')}
+          </tbody>
+        </table>
+      </div>` : (br.reason ? `<div class="muted" style="margin-bottom:12px">BrowserEnv: ${esc(br.reason)}</div>` : '')}
+    ${brShots.length && projId ? `
+      <div class="section-block">
+        <h4>Ảnh chụp bằng chứng từ Playwright (${brShots.length})</h4>
+        <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:12px">
+          ${brShots.map((s) => `
+            <a class="card-surface" href="/api/projects/${esc(projId)}/qa-evidence/${encodeURIComponent(s.filename)}" target="_blank" rel="noopener" style="padding:8px;text-decoration:none;color:inherit;display:block">
+              <img src="/api/projects/${esc(projId)}/qa-evidence/${encodeURIComponent(s.filename)}" alt="${esc(s.route)}" style="width:100%;height:130px;object-fit:cover;border-radius:6px;border:1px solid var(--border)">
+              <div style="margin-top:6px;display:flex;justify-content:space-between;font-size:11.5px">
+                <code>${esc(s.route)}</code>
+                <span class="tag ${Number(s.status) < 400 ? 'ok' : 'danger'}">${esc(s.status)}</span>
+              </div>
+            </a>`).join('')}
+        </div>
+      </div>` : ''}
     ${checks.length ? `
       <div class="section-block">
         <h4>Đối chiếu từng yêu cầu chức năng (${checks.length} FR)</h4>
@@ -1303,10 +1358,15 @@ function renderTestResultView(data) {
           </tbody>
         </table>
       </div>` : ''}
+    ${adv.logs ? `
+      <div class="section-block">
+        <h4>Log bộ test phản biện độc lập QA Cấp 2 (<code>tests_qa_adversarial</code>)</h4>
+        <pre class="code-view" style="max-height:280px">${esc(adv.logs)}</pre>
+      </div>` : ''}
     ${sb.logs ? `
       <div class="section-block">
-        <h4>Kết quả chạy lệnh kiểm thử thật (<code>${esc((data.commands || []).join(' && '))}</code>)</h4>
-        <pre class="code-view" style="max-height:320px">${esc(sb.logs)}</pre>
+        <h4>Kết quả chạy lệnh kiểm thử nền (<code>${esc((data.commands || []).join(' && '))}</code>)</h4>
+        <pre class="code-view" style="max-height:280px">${esc(sb.logs)}</pre>
       </div>` : ''}
     ${recs.length ? `<div class="section-block"><h4>Gợi ý cải thiện</h4><div class="card-surface" style="padding:12px"><ul style="margin:0;padding-left:16px;font-size:12.5px">${recs.map((x) => `<li>${esc(x)}</li>`).join('')}</ul></div></div>` : ''}
   `;
@@ -1480,7 +1540,7 @@ async function renderArtifacts() {
     else if (selectedArtifactKind === 'api_contract') body.innerHTML = renderApiContractView(real.data_json || {});
     else if (selectedArtifactKind === 'task_contract') body.innerHTML = renderTaskContractView(real.data_json || {});
     else if (selectedArtifactKind === 'source_code') body.innerHTML = renderSourceCodeView(real.data_json || {}, snapshot.project.id);
-    else if (selectedArtifactKind === 'test_result') body.innerHTML = renderTestResultView(real.data_json || {});
+    else if (selectedArtifactKind === 'test_result') body.innerHTML = renderTestResultView(real.data_json || {}, snapshot.project.id);
     else if (selectedArtifactKind === 'bug_ticket') body.innerHTML = renderBugTicketView(real.data_json || {});
     else if (selectedArtifactKind === 'deployment_manifest') body.innerHTML = renderDeploymentManifestView(real.data_json || {}, snapshot.project.id);
     else body.innerHTML = `<pre class="code-view">${esc(JSON.stringify(real.data_json, null, 2))}</pre>`;
@@ -1504,6 +1564,16 @@ async function renderArtifacts() {
         await loadProjectSnapshot(snapshot.project.id, false);
         switchTab('workspace');
         toast('Đã giao phòng Coding sửa Bug');
+      } catch (err) { toast(err.message); }
+    });
+
+    $('#artRerunQaBtn')?.addEventListener('click', async () => {
+      if (!snapshot) return;
+      try {
+        await api(`projects/${snapshot.project.id}/dispatch-qa`, { method: 'POST' });
+        await loadProjectSnapshot(snapshot.project.id, false);
+        switchTab('workspace');
+        toast('Đã giao phòng QA chạy lại kiểm thử 3 lớp (QA Cấp 2 + Playwright)');
       } catch (err) { toast(err.message); }
     });
 
@@ -1693,12 +1763,12 @@ function renderTelemetryPanel() {
         <div class="kpi-card">
           <small>Tỉ lệ đạt lần đầu (First-Pass)</small>
           <strong>${esc(t.first_pass_rate)}%</strong>
-          <span>${t.first_pass}/${t.completed} ticket hoàn tất ngay lần 1</span>
+          <span>${t.first_pass}/${t.completed} không cần sửa · ${t.autofix_rounds || 0} vòng tự sửa</span>
         </div>
         <div class="kpi-card">
-          <small>Chế độ tự chủ hiện tại</small>
+          <small>Chế độ &amp; Runtime Stack</small>
           <strong>${esc(snapshot.project.oversight_mode || 'steer')}</strong>
-          <span>Hoàn tất ${t.completed}/${t.jobs} · Lỗi ${t.failed}</span>
+          <span>${esc(snapshot.project.policy_json?.runtime_stack || 'python-fastapi')} · ${t.completed}/${t.jobs} pass</span>
         </div>
       </div>
       ${activeRoles.length ? `

@@ -8,11 +8,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     npm \
     && rm -rf /var/lib/apt/lists/*
 
-# Pre-install common Python web/CLI/test stack so air-gapped (NetworkMode=none)
+# Pre-install common Python web/CLI/Excel/image/test stack so air-gapped (NetworkMode=none)
 # verification and local previews work fast and reliably out of the box.
 RUN pip install --no-cache-dir \
     fastapi \
-    uvicorn[standard] \
+    "uvicorn[standard]" \
     pydantic \
     sqlalchemy \
     aiosqlite \
@@ -22,7 +22,11 @@ RUN pip install --no-cache-dir \
     jinja2 \
     python-multipart \
     flask \
-    requests
+    requests \
+    openpyxl \
+    pillow \
+    pyyaml \
+    beautifulsoup4
 
 RUN useradd -m -u 1000 sandbox && mkdir -p /workspaces && chown sandbox:sandbox /workspaces
 USER sandbox

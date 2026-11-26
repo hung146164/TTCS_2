@@ -1,6 +1,7 @@
 """Isolated Docker Sandbox Verify Runner & Local Preview Container Manager via docker-proxy."""
 from __future__ import annotations
 
+import json
 import os
 import re
 import time
@@ -8,6 +9,8 @@ from typing import Any
 from urllib.parse import urlparse
 
 import httpx
+
+from .runtime_stacks import QA_BROWSER_IMAGE
 
 
 def _docker_base_url() -> str:
@@ -78,6 +81,98 @@ class DockerSandboxRunner:
         clean = re.sub(r"[^0-9a-f]", "", project_id.lower())
         return (clean + "0" * 32)[:32]
 
+    def _safe_pid(self, project_id: str) -> str:
+        return re.sub(r"[^A-Za-z0-9._-]", "_", project_id)
+
+    def _run_ephemeral(
+        self,
+        *,
+        project_id: str,
+        workdir_rel: str,
+        script: str,
+        mode: str,
+        image: str,
+        network_mode: str,
+        timeout_seconds: int,
+        env_extra: list[str] | None = None,
+        memory_bytes: int = 1073741824,
+        pids_limit: int = 256,
+    ) -> dict[str, Any]:
+        started = time.monotonic()
+        if ".." in workdir_rel or workdir_rel.startswith("/"):
+            raise ValueError(f"workdir_rel không hợp lệ: {workdir_rel!r}")
+
+        pid_hex = self._hex_pid(project_id)
+        safe_pid = self._safe_pid(project_id)
+        env = [
+            "PYTHONDONTWRITEBYTECODE=1",
+            "PYTHONUNBUFFERED=1",
+            f"PYTHONPATH=.:/workspaces/{safe_pid}/.py_deps",
+            "HOME=/tmp",
+            *(env_extra or []),
+        ]
+        payload = {
+            "Image": image,
+            "User": "1000",
+            "WorkingDir": f"/workspaces/{workdir_rel}",
+            "Cmd": ["/bin/sh", "-lc", script],
+            "Env": env,
+            "Labels": {
+                "ai-orchestrator.sandbox": pid_hex,
+                "ai-orchestrator.sandbox.mode": mode,
+            },
+            "HostConfig": {
+                "Binds": [f"{self.workspace_volume}:/workspaces:rw"],
+                "CapDrop": ["ALL"],
+                "SecurityOpt": ["no-new-privileges:true"],
+                "NetworkMode": network_mode,
+                "Memory": memory_bytes,
+                "PidsLimit": pids_limit,
+            },
+        }
+
+        container_id = ""
+        with self._client(timeout=timeout_seconds + 20) as client:
+            try:
+                cr = client.post("/containers/create", json=payload)
+                if cr.status_code >= 300:
+                    raise RuntimeError(f"Tạo Docker Sandbox ({mode}) thất bại ({cr.status_code}): {cr.text[:400]}")
+                container_id = cr.json()["Id"]
+
+                st = client.post(f"/containers/{container_id}/start")
+                if st.status_code >= 300:
+                    raise RuntimeError(f"Khởi chạy Docker Sandbox ({mode}) thất bại ({st.status_code}): {st.text[:400]}")
+
+                wait_res = client.post(f"/containers/{container_id}/wait", timeout=timeout_seconds)
+                exit_code = int((wait_res.json() or {}).get("StatusCode", 1))
+                logs_res = client.get(f"/containers/{container_id}/logs?stdout=1&stderr=1&tail=400")
+                logs = _demux_docker_logs(logs_res.content)[-24000:]
+                return {
+                    "ok": exit_code == 0,
+                    "exit_code": exit_code,
+                    "logs": logs.strip() or ("(exit 0 — không có output)" if exit_code == 0 else f"(exit {exit_code})"),
+                    "duration_s": round(time.monotonic() - started, 1),
+                    "mode": f"docker_sandbox:{mode}",
+                    "image": image,
+                }
+            except httpx.TimeoutException:
+                if container_id:
+                    client.post(f"/containers/{container_id}/stop?t=2")
+                return {
+                    "ok": False,
+                    "exit_code": 124,
+                    "logs": f"Docker Sandbox ({mode}) vượt quá thời gian chờ ({timeout_seconds}s) và đã bị dừng tự động.",
+                    "duration_s": round(time.monotonic() - started, 1),
+                    "mode": f"docker_sandbox:{mode}",
+                    "image": image,
+                }
+            finally:
+                if container_id:
+                    try:
+                        client.delete(f"/containers/{container_id}?force=1")
+                    except Exception:
+                        pass
+
     def run_verify(
         self,
         *,
@@ -85,9 +180,9 @@ class DockerSandboxRunner:
         workdir_rel: str,
         commands: list[str],
         timeout_seconds: int = 90,
+        image: str | None = None,
     ) -> dict[str, Any]:
         """Run verification commands inside an ephemeral, non-root, --network none Docker container."""
-        started = time.monotonic()
         clean_cmds = [c.strip() for c in (commands or []) if c and c.strip()]
         if not clean_cmds:
             return {
@@ -97,70 +192,100 @@ class DockerSandboxRunner:
                 "duration_s": 0.0,
                 "mode": "docker_sandbox",
             }
-        if ".." in workdir_rel or workdir_rel.startswith("/"):
-            raise ValueError(f"workdir_rel không hợp lệ: {workdir_rel!r}")
-
         script = "set -e\n" + "\n".join(clean_cmds)
-        pid_hex = self._hex_pid(project_id)
-        payload = {
-            "Image": self.sandbox_image,
-            "User": "1000",
-            "WorkingDir": f"/workspaces/{workdir_rel}",
-            "Cmd": ["/bin/sh", "-lc", script],
-            "Env": ["PYTHONDONTWRITEBYTECODE=1", "PYTHONUNBUFFERED=1", "PYTHONPATH=.", "HOME=/tmp"],
-            "Labels": {
-                "ai-orchestrator.sandbox": pid_hex,
-                "ai-orchestrator.sandbox.mode": "verify",
-            },
-            "HostConfig": {
-                "Binds": [f"{self.workspace_volume}:/workspaces:rw"],
-                "CapDrop": ["ALL"],
-                "SecurityOpt": ["no-new-privileges:true"],
-                "NetworkMode": "none",
-                "Memory": 1073741824,
-                "PidsLimit": 256,
-            },
+        return self._run_ephemeral(
+            project_id=project_id,
+            workdir_rel=workdir_rel,
+            script=script,
+            mode="verify",
+            image=image or self.sandbox_image,
+            network_mode="none",
+            timeout_seconds=timeout_seconds,
+        )
+
+    def run_install(
+        self,
+        *,
+        project_id: str,
+        workdir_rel: str,
+        commands: list[str],
+        timeout_seconds: int = 120,
+        image: str | None = None,
+    ) -> dict[str, Any]:
+        """Phase 3: Controlled network dependency install phase (non-root, no ports, ephemeral) before offline verify."""
+        clean_cmds = [c.strip() for c in (commands or []) if c and c.strip()]
+        if not clean_cmds:
+            return {"ok": True, "exit_code": 0, "logs": "Không có gói cần cài.", "duration_s": 0.0, "mode": "docker_sandbox:install"}
+        script = "set -e\n" + "\n".join(clean_cmds)
+        return self._run_ephemeral(
+            project_id=project_id,
+            workdir_rel=workdir_rel,
+            script=script,
+            mode="install",
+            image=image or self.sandbox_image,
+            network_mode="bridge",
+            timeout_seconds=timeout_seconds,
+        )
+
+    def run_browser_qa(
+        self,
+        *,
+        project_id: str,
+        workdir_rel: str,
+        start_command: str = "",
+        routes_to_audit: list[str] | None = None,
+        browser_checks: list[dict[str, Any]] | None = None,
+        timeout_seconds: int = 120,
+    ) -> dict[str, Any]:
+        """Phase 4: Run air-gapped Playwright Chromium BrowserEnv audit inside `ai-orchestrator-sandbox-qa:latest`."""
+        safe_pid = self._safe_pid(project_id)
+        cfg = {
+            "start_command": start_command,
+            "routes_to_audit": list(routes_to_audit or []),
+            "browser_checks": list(browser_checks or []),
+            "evidence_dir": f"/workspaces/{safe_pid}/.qa_evidence",
         }
-
-        container_id = ""
-        with self._client(timeout=timeout_seconds + 20) as client:
+        res = self._run_ephemeral(
+            project_id=project_id,
+            workdir_rel=workdir_rel,
+            script="python3 /opt/qa_browser_audit.py",
+            mode="qa_browser",
+            image=QA_BROWSER_IMAGE,
+            network_mode="none",
+            timeout_seconds=timeout_seconds,
+            env_extra=[f"QA_BROWSER_CONFIG_JSON={json.dumps(cfg, ensure_ascii=False)}"],
+            memory_bytes=2147483648,
+            pids_limit=512,
+        )
+        logs = res.get("logs") or ""
+        m = re.search(r"QA_BROWSER_REPORT_BEGIN\s*(\{.*\})\s*QA_BROWSER_REPORT_END", logs, re.DOTALL)
+        if m:
             try:
-                cr = client.post("/containers/create", json=payload)
-                if cr.status_code >= 300:
-                    raise RuntimeError(f"Tạo Docker Sandbox thất bại ({cr.status_code}): {cr.text[:400]}")
-                container_id = cr.json()["Id"]
-
-                st = client.post(f"/containers/{container_id}/start")
-                if st.status_code >= 300:
-                    raise RuntimeError(f"Khởi chạy Docker Sandbox thất bại ({st.status_code}): {st.text[:400]}")
-
-                wait_res = client.post(f"/containers/{container_id}/wait", timeout=timeout_seconds)
-                exit_code = int((wait_res.json() or {}).get("StatusCode", 1))
-                logs_res = client.get(f"/containers/{container_id}/logs?stdout=1&stderr=1&tail=200")
-                logs = _demux_docker_logs(logs_res.content)[-12000:]
-                return {
-                    "ok": exit_code == 0,
-                    "exit_code": exit_code,
-                    "logs": logs.strip() or ("(exit 0 — không có output)" if exit_code == 0 else f"(exit {exit_code})"),
-                    "duration_s": round(time.monotonic() - started, 1),
-                    "mode": "docker_sandbox",
+                parsed = json.loads(m.group(1))
+                parsed["duration_s"] = res["duration_s"]
+                parsed["raw_logs"] = logs[-4000:]
+                return parsed
+            except json.JSONDecodeError:
+                pass
+        return {
+            "ok": False,
+            "skipped": False,
+            "duration_s": res["duration_s"],
+            "issues": [
+                {
+                    "severity": "high",
+                    "kind": "browser_runner_error",
+                    "route": "/",
+                    "title": "Playwright BrowserEnv không trả về báo cáo hợp lệ",
+                    "detail": logs[-800:],
                 }
-            except httpx.TimeoutException:
-                if container_id:
-                    client.post(f"/containers/{container_id}/stop?t=2")
-                return {
-                    "ok": False,
-                    "exit_code": 124,
-                    "logs": f"Docker Sandbox vượt quá thời gian chờ ({timeout_seconds}s) và đã bị dừng tự động.",
-                    "duration_s": round(time.monotonic() - started, 1),
-                    "mode": "docker_sandbox",
-                }
-            finally:
-                if container_id:
-                    try:
-                        client.delete(f"/containers/{container_id}?force=1")
-                    except Exception:
-                        pass
+            ],
+            "pages": [],
+            "screenshots": [],
+            "console_errors": [],
+            "failed_requests": [],
+            "raw_logs": logs[-4000:],
+        }
 
     def start_preview(
         self,
@@ -168,6 +293,7 @@ class DockerSandboxRunner:
         project_id: str,
         start_command: str,
         port: int | None = None,
+        image: str | None = None,
     ) -> dict[str, Any]:
         """Start (or restart) an isolated Local Docker Preview container bound strictly to 127.0.0.1:8100..8199."""
         host_port = int(port or deterministic_preview_port(project_id))
@@ -175,19 +301,26 @@ class DockerSandboxRunner:
             host_port = deterministic_preview_port(project_id)
         cname = preview_container_name(project_id)
         pid_hex = self._hex_pid(project_id)
-        safe_pid = re.sub(r"[^A-Za-z0-9._-]", "_", project_id)
+        safe_pid = self._safe_pid(project_id)
 
         cmd_text = (start_command or "").strip()
         if not cmd_text:
             raise ValueError("Thiếu lệnh khởi chạy start_command cho bản chạy thử Docker.")
 
         payload = {
-            "Image": self.sandbox_image,
+            "Image": image or self.sandbox_image,
             "User": "1000",
             "WorkingDir": f"/workspaces/{safe_pid}",
             "ExposedPorts": {"8000/tcp": {}},
             "Cmd": ["/bin/sh", "-lc", cmd_text],
-            "Env": ["PORT=8000", "HOST=0.0.0.0", "PYTHONDONTWRITEBYTECODE=1", "PYTHONUNBUFFERED=1", "PYTHONPATH=.", "HOME=/tmp"],
+            "Env": [
+                "PORT=8000",
+                "HOST=0.0.0.0",
+                "PYTHONDONTWRITEBYTECODE=1",
+                "PYTHONUNBUFFERED=1",
+                f"PYTHONPATH=.:/workspaces/{safe_pid}/.py_deps",
+                "HOME=/tmp",
+            ],
             "Labels": {
                 "ai-orchestrator.sandbox": pid_hex,
                 "ai-orchestrator.sandbox.mode": "preview",

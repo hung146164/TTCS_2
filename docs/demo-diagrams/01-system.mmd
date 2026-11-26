@@ -1,0 +1,27 @@
+---
+title: Kiến trúc tổng thể
+config: {"theme": "base", "themeVariables": {"fontFamily": "Arial", "fontSize": "17px", "lineColor": "#64748b"}, "flowchart": {"nodeSpacing": 28, "rankSpacing": 28, "wrappingWidth": 180, "htmlLabels": true, "curve": "basis"}, "sequence": {"actorMargin": 25, "diagramMarginX": 15, "messageMargin": 20, "noteMargin": 8}, "er": {"fontSize": 16, "entityPadding": 12, "layoutDirection": "LR"}}
+---
+flowchart LR
+ U("<span style='font-size:38px'>👤</span><br/>Người dùng") --> W("<span style='font-size:38px'>🖥️</span><br/>Web · 8040")
+ W --> E("<span style='font-size:38px'>⚙️</span><br/>Engine")
+ E --- PG[("<span style='font-size:38px'>🗄️</span><br/>PostgreSQL")]
+ E --> M("<span style='font-size:38px'>🗂️</span><br/>Manager · 8060")
+ M --> C("<span style='font-size:38px'>🐳</span><br/>CLI Workers")
+ C --> L("<span style='font-size:38px'>☁️</span><br/>LLM Cloud")
+ E --> API("<span style='font-size:38px'>🔌</span><br/>API Providers")
+ E --> G("<span style='font-size:38px'>📁</span><br/>Git Workspace")
+ G --> S("<span style='font-size:38px'>🧪</span><br/>Docker Sandbox")
+ W --- CFG[("SQLite · AI Config")]
+ M --- REG[("SQLite · Workers")]
+classDef ui fill:#f1f5f9,stroke:#94a3b8,color:#0f172a,stroke-width:2px
+classDef engine fill:#f5f3ff,stroke:#a78bfa,color:#4c1d95,stroke-width:2px
+classDef store fill:#eff6ff,stroke:#60a5fa,color:#1e3a8a,stroke-width:2px
+classDef worker fill:#ecfdf5,stroke:#34d399,color:#065f46,stroke-width:2px
+classDef external fill:#fff7ed,stroke:#fdba74,color:#9a3412,stroke-width:2px
+
+ class U,W ui
+ class E,M engine
+ class PG,CFG,REG store
+ class C,G,S worker
+ class L,API external

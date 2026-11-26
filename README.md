@@ -11,11 +11,17 @@ Nền tảng mã nguồn mở chạy cục bộ (**self-hosted, offline-first**)
 - **Quy chuẩn tài liệu & sơ đồ công ty (Company Diagram Standard v1)**:
   - 9 loại hồ sơ có cấu trúc & lịch sử phiên bản (`Evidence`, `Requirement`, `ADR`, `API/Interface Contract`, `Task Contract · Wave DAG`, `Source Code`, `Test Result`, `Bug Ticket`, `Deployment Manifest`).
   - Tự chấm điểm sơ đồ Mermaid (phân tầng `subgraph`, ERD đủ cột `PK/FK/UK`, Sequence có `autonumber` + `alt/else`, Wave DAG theo tầng), tự lọc lỗi cú pháp và tự sửa tối đa 1 lượt.
-- **Cô lập 100% trong Docker (không chạm máy thật)**:
+- **Chế độ tự chủ linh hoạt & Chính sách vận hành (v2 Oversight & Policy Engine)**:
+  - Chọn ngay trên từng dự án: `Steer` (dừng duyệt đủ 3 Cổng), `Semi-Auto` (tự duyệt Gate #1 & #3, dừng duyệt Kiến trúc), hoặc `Autonomous` (tự chạy 1 mạch ra bản chạy thử Docker).
+  - Chính sách phân quyền chi tiết: chọn **Runtime Stack** (`Python FastAPI + openpyxl/Pillow`, `Node 22 + React/Vite/Express`, `Fullstack`), bật/tắt **Pha cài gói mạng 2 giai đoạn (`network_install`)**, giới hạn vòng tự sửa Coding (`0–3`) và vòng QA Bugfix (`0–2`), bật/tắt **QA Trình duyệt Playwright**.
+- **Telemetry & Lớp CLI Adapter chuẩn hóa**:
+  - Theo dõi chi tiết Token (`input`, `output`, `thinking`), thời gian, tỷ lệ **First-Pass thật** (tách rõ ticket không cần tự sửa), và số vòng autofix theo từng phòng ban.
+  - Chuẩn hóa lớp plugin `core/cli_adapters.py` (`Antigravity`, `Codex`, sẵn sàng `Claude Code`, `Ollama`).
+- **Cô lập 100% trong Docker + Vòng vá cục bộ + QA Cấp 2 & BrowserEnv (Playwright)**:
   - Mỗi CLI worker chạy trong container non-root (`CapDrop: ALL`, `no-new-privileges:true`), chỉ giao tiếp qua `docker-proxy` whitelist.
-  - Mỗi Task Coding chạy trên **Git Worktree riêng** + **Scope Guard** (chặn ghi ngoài `allowed_files`), kiểm thử tự động trong container **Docker Sandbox cắt mạng (`--network none`)**, có vòng tự sửa lỗi tối đa 1 lượt.
+  - Mỗi Task Coding chạy trên **Git Worktree riêng** + **Scope Guard** + **Targeted Patch Loop (`<<<PATCH>>>` / `<<<SEARCH>>>` / `<<<REPLACE>>>`)** + **Stagnation Guard** + **Anti-Test-Weakening Guard**, kiểm thử tự động trong container **Docker Sandbox cắt mạng (`--network none`)**.
+  - **QA Cấp 2 phản biện độc lập (Creator vs. Verifier)** chạy trên worktree riêng không tin bộ test của Coding, kết hợp **BrowserEnv Playwright Chromium headless (`--network none`)** tự động quét mọi `<a href>`, phát hiện link 404, trang stub thiếu form, lỗi JS console, ảnh vỡ, tràn/đè layout và đính kèm ảnh chụp màn hình bằng chứng.
   - Giai đoạn 5 tự động khởi chạy bản **Local Preview** trong container cô lập ở cổng `127.0.0.1:8100–8199` để mở trình duyệt kiểm tra trực tiếp và tải mã nguồn `.zip`.
-- **Kiểm soát con người (Human-in-the-loop)**: 3 Cổng duyệt rõ ràng (`Gate #1` Nghiệp vụ, `Gate #2` Kiến trúc trước khi Code, `Gate #3` QA trước khi Bàn giao) + cơ chế phản biện có giới hạn 1 vòng (`Objection`).
 
 ---
 
@@ -94,23 +100,28 @@ ai-orchestrator/
 ├── compose.yaml             # 4 service chính (postgres, web, manager, docker-proxy) + 3 profile images
 ├── Dockerfile               # Image web Orchestrator (Python 3.12 + git)
 ├── core/
-│   ├── db.py                # PostgreSQL/SQLite schema (7 bảng), SKIP LOCKED queue, Stale Job Recovery
-│   ├── contracts.py         # Pydantic schemas cho cả 5 giai đoạn + JSON/block parser + Validator
+│   ├── db.py                # PostgreSQL/SQLite schema (7 bảng), SKIP LOCKED queue, Policy & Telemetry
+│   ├── cli_adapters.py      # Lớp CLI Adapter chuẩn hóa (Antigravity, Codex, Claude Code, Ollama)
+│   ├── runtime_stacks.py    # Multi-Stack Custom Runtime Presets (Python FastAPI, Node/Vite, Fullstack)
+│   ├── contracts.py         # Pydantic schemas cho 5 giai đoạn + <<<FILE>>>/<<<PATCH>>> parser + Validator
 │   ├── diagram_standards.py # Company Diagram Standard v1, Mermaid sanitizer & quality gate
-│   ├── llm_runner.py        # Gọi CLI Worker & API Providers, per-connection lock, auto-repair
-│   ├── workspace_git.py     # Isolated Git repo, Task Worktree, Scope Guard, ZIP exporter
-│   ├── docker_sandbox.py    # Ephemeral --network none Verify runner & Local Preview manager
-│   └── engine.py            # Parallel Dispatcher & state machine cho PM/BA/Architect/Coding/QA/Deploy
+│   ├── llm_runner.py        # Gọi CLI Worker & API Providers, per-connection lock, usage tracking
+│   ├── workspace_git.py     # Isolated Git repo, Task Worktree, Scope Guard, Targeted Patch, ZIP export
+│   ├── docker_sandbox.py    # Verify (--network none), 2-Phase Install, Playwright BrowserEnv & Preview
+│   └── engine.py            # Parallel Dispatcher, Oversight state machine, QA Cấp 2 & BrowserEnv
 ├── routers/
-│   └── workspace.py         # REST API + SSE event stream + preview control + file browser/download
+│   └── workspace.py         # REST API + SSE event stream + preview + capabilities + QA evidence PNGs
 ├── web/                     # Giao diện offline 100% (index.html, styles.css, app.js, vendor/mermaid.min.js)
 ├── manager/                 # AI Worker Manager độc lập (cổng 8060)
 ├── docker-proxy/            # Cổng kiểm soát Docker socket theo whitelist bảo mật nghiêm ngặt
 ├── docker/
-│   ├── worker.py            # HTTP server bên trong mỗi CLI worker (login, quota, models, /run)
+│   ├── worker.py            # HTTP server bên trong mỗi CLI worker (login, quota, models, /run + usage)
 │   ├── worker.Dockerfile    # Image Codex CLI worker
 │   ├── antigravity.Dockerfile # Image Antigravity CLI worker
-│   └── sandbox.Dockerfile   # Image Docker Sandbox (Python 3.12, FastAPI, Pytest, SQLite, Node.js)
+│   ├── sandbox.Dockerfile   # Image Sandbox Python 3.12 (FastAPI, SQLAlchemy, openpyxl, Pillow, Pytest, Node)
+│   ├── sandbox-node.Dockerfile # Image Sandbox Node 22 (TypeScript, Vite, Vitest, esbuild)
+│   ├── sandbox-qa.Dockerfile # Image Sandbox QA Playwright Chromium (--network none BrowserEnv)
+│   └── qa_browser_audit.py  # Trình kiểm định Playwright headless tự crawl link, form, console, layout & chụp ảnh
 └── scripts/
     ├── start.sh             # Build toàn bộ images và khởi động stack
     └── stop-all.sh          # Dừng sạch Compose services, CLI workers và Sandbox preview containers

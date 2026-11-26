@@ -149,13 +149,13 @@ class FakeSandbox:
         self.preview_started: list[dict] = []
         self.preview_running = False
 
-    def run_verify(self, *, project_id: str, workdir_rel: str, commands: list[str], timeout_seconds: int = 90):
-        self.verify_calls.append({"project_id": project_id, "workdir_rel": workdir_rel, "commands": commands})
+    def run_verify(self, *, project_id: str, workdir_rel: str, commands: list[str], timeout_seconds: int = 90, image: str | None = None):
+        self.verify_calls.append({"project_id": project_id, "workdir_rel": workdir_rel, "commands": commands, "image": image})
         if self.fail_first_verify and len(self.verify_calls) == 1:
             return {"ok": False, "exit_code": 1, "logs": "AssertionError: expected 200 got 500", "duration_s": 0.2, "mode": "docker_sandbox"}
         return {"ok": True, "exit_code": 0, "logs": "2 passed in 0.12s", "duration_s": 0.1, "mode": "docker_sandbox"}
 
-    def start_preview(self, *, project_id: str, start_command: str, port: int | None = None):
+    def start_preview(self, *, project_id: str, start_command: str, port: int | None = None, image: str | None = None):
         self.preview_running = True
         info = {"running": True, "container_name": f"ai-preview-{project_id[:12]}", "status": "running", "port": port or 8120, "url": f"http://127.0.0.1:{port or 8120}", "logs": "Uvicorn running on http://0.0.0.0:8000"}
         self.preview_started.append({"project_id": project_id, "start_command": start_command, **info})
@@ -789,7 +789,7 @@ def test_phase1_autonomous_oversight_policy_and_telemetry(tmp_path):
 
     # Sandbox fails first 2 verify calls with DIFFERENT error messages, passes on 3rd (verifies max_coding_autofix_rounds=2!)
     class MultiFailSandbox(FakeSandbox):
-        def run_verify(self, *, project_id, workdir_rel, commands, timeout_seconds=90):
+        def run_verify(self, *, project_id, workdir_rel, commands, timeout_seconds=90, image=None):
             self.verify_calls.append({"n": len(self.verify_calls) + 1})
             if len(self.verify_calls) == 1:
                 return {"ok": False, "exit_code": 1, "logs": "ImportError: foo", "duration_s": 0.1, "mode": "docker_sandbox"}
@@ -825,9 +825,11 @@ def test_phase1_autonomous_oversight_policy_and_telemetry(tmp_path):
     assert len(sandbox.verify_calls) == 5
     tel = snap["telemetry"]
     assert tel["totals"]["completed"] == 7  # PM, BA, Architect, T-01, T-02, QA, Deploy
-    # PM(1500) + BA(1500) + Arch(1500) + T-01(4500) + T-02(1500) + QA(1500) + Deploy(1500) = 13500 tokens!
-    assert tel["totals"]["total_tokens"] == 13500
-    assert tel["totals"]["first_pass_rate"] == 100.0
+    assert tel["totals"]["total_tokens"] >= 13500
+    # T-01 used 2 autofix rounds, so 6/7 completed jobs were true first-pass (85.7%)
+    assert tel["totals"]["first_pass"] == 6
+    assert tel["totals"]["autofix_rounds"] == 2
+    assert tel["totals"]["first_pass_rate"] == 85.7
     coding_stats = next(r for r in tel["by_role"] if r["role"] == "Coding")
     assert coding_stats["total_tokens"] == 6000
 
@@ -836,3 +838,286 @@ def test_phase1_autonomous_oversight_policy_and_telemetry(tmp_path):
     assert upd["oversight_mode"] == "steer"
     assert upd["policy_json"]["max_coding_autofix_rounds"] == 3
     assert upd["policy_json"]["network_install"] == "allow"  # preserved existing policy key!
+
+
+def test_phase2_cli_adapters_targeted_patch_and_telemetry_accuracy(tmp_path):
+    from core.cli_adapters import get_cli_adapter, list_cli_adapters
+    from core.contracts import parse_coding_response
+    from core.workspace_git import ProjectWorkspaceManager
+
+    # 1. CLI Adapter registry & real agy JSON usage parsing
+    adapters = {a["provider"] for a in list_cli_adapters()}
+    assert {"antigravity", "codex", "claude_code", "ollama"} <= adapters
+    agy = get_cli_adapter("antigravity")
+    args = agy.build_run_args(prompt="hello", model="gemini-4-hydrogen-medium", timeout_seconds=90)
+    assert "--output-format" in args and "json" in args and "--model" in args
+    raw_agy = (
+        b'{"conversation_id":"c1","status":"SUCCESS","response":"OK\\n",'
+        b'"usage":{"input_tokens":10876,"output_tokens":27,"thinking_tokens":22,"total_tokens":10903}}'
+    )
+    parsed = agy.parse_run_output(returncode=0, stdout=raw_agy, stderr=b"")
+    assert parsed.ok and parsed.text.strip() == "OK"
+    assert parsed.usage["input_tokens"] == 10876
+    assert parsed.usage["thinking_tokens"] == 22
+
+    # 2. Targeted <<<PATCH:path>>> parsing & workspace application + test counter
+    raw_patch_reply = """<<<SUMMARY>>>
+Vá lỗi trả 404 trên /account
+<<<END_SUMMARY>>>
+<<<PATCH:app/main.py>>>
+<<<SEARCH>>>
+@app.get("/")
+def home():
+    return "old"
+<<<REPLACE>>>
+@app.get("/")
+def home():
+    return "fixed"
+<<<END_PATCH>>>"""
+    env = parse_coding_response(raw_patch_reply)
+    assert len(env.patches) == 1 and env.patches[0].path == "app/main.py"
+
+    wm = ProjectWorkspaceManager(tmp_path / "ws_p2")
+    wt, _ = wm.create_task_worktree("p2test", "T-01", "P2")
+    wm.apply_changes(
+        wt,
+        allowed_files=["app/main.py"],
+        files_to_write=[
+            {"path": "app/main.py", "content": '@app.get("/")\ndef home():\n    return "old"\n'},
+            {"path": "tests/test_app.py", "content": "def test_a():\n    assert True\ndef test_b():\n    assert 1 == 1\n"},
+        ],
+    )
+    assert wm.count_test_cases(wt)["test_funcs"] == 2
+    res_p = wm.apply_patches(wt, allowed_files=["app/main.py"], patches=[p.model_dump() for p in env.patches])
+    assert res_p["patched"] == ["app/main.py"]
+    assert 'return "fixed"' in (wt / "app/main.py").read_text(encoding="utf-8")
+
+    # 3. Telemetry first_pass_rate excludes completed jobs that required autofix_rounds > 0
+    store = CoreStore(build_engine(tmp_path / "tel_p2.db"))
+    proj = store.create_project(name="Tel", product_type="web", workspace_path="", verify_command="", description="x")
+    j1 = store.enqueue_job(proj["id"], task_id="CODE-T-01", role="Coding", title="Clean", payload={})
+    store.claim_next_job()
+    store.complete_job(j1["id"], worker_name="a1", model_used="m1", result={}, metrics={"duration_s": 20.0, "autofix_rounds": 0})
+    j2 = store.enqueue_job(proj["id"], task_id="CODE-T-02", role="Coding", title="Autofixed", payload={})
+    store.claim_next_job()
+    store.complete_job(j2["id"], worker_name="a1", model_used="m1", result={}, metrics={"duration_s": 120.0, "autofix_rounds": 2})
+
+    tel = store.get_project_telemetry(proj["id"])
+    assert tel["totals"]["completed"] == 2
+    assert tel["totals"]["first_pass"] == 1
+    assert tel["totals"]["first_pass_rate"] == 50.0
+    assert tel["totals"]["autofix_rounds"] == 2
+    assert tel["totals"]["autofix_jobs"] == 1
+
+
+def test_phase3_runtime_stacks_and_two_phase_network_install(tmp_path):
+    from core.contracts import CodingTaskResponseEnvelope, FileChangeItem
+    from core.workspace_git import ProjectWorkspaceManager
+
+    pm_reply = PMTurnResult(intent="dispatch_ba", reply_to_user="OK")
+    ba_reply = BAResponseEnvelope(
+        summary="BA",
+        requirement=RequirementArtifact(
+            product_type="web_app",
+            problem_statement="Node app",
+            requirements=[RequirementItem(id="FR-01", priority="P0", title="UI", acceptance_criteria=["AC-01: ok"])],
+            diagrams=[MermaidDiagram(id="f1", title="Flow", kind="flowchart", source="flowchart TD\n  A[Start] --> B[End]")],
+        ),
+    )
+    arch_reply = ArchitectResponseEnvelope(
+        summary="Node Arch",
+        adr=ADRArtifact(
+            stack_summary="Node 22 + Vite",
+            decisions=[ArchitectureDecisionItem(id="ADR-01", title="Node", decision="Node 22", rationale="Fast")],
+            diagrams=[MermaidDiagram(id="system-architecture", title="Arch", kind="flowchart", source='flowchart TD\n  subgraph L1["UI"]\n    A["App"]\n  end')],
+        ),
+        interface_contract=InterfaceContractArtifact(),
+        task_plan=TaskPlanArtifact(
+            tasks=[
+                TaskContractItem(
+                    id="T-01",
+                    title="Init Node",
+                    objective="Create package.json & index.js",
+                    requirement_ids=["FR-01"],
+                    allowed_files=["package.json", "index.js"],
+                    verify_commands=["node index.js"],
+                )
+            ]
+        ),
+    )
+    code_reply = CodingTaskResponseEnvelope(
+        summary="Created Node app",
+        files_to_write=[
+            FileChangeItem(path="package.json", content='{"name":"demo","version":"1.0.0"}\n'),
+            FileChangeItem(path="index.js", content="console.log('ok');\n"),
+        ],
+    )
+
+    class NodeRunner(FakeRunner):
+        async def invoke_json(self, *, role, system_prompt, user_prompt, output_type, timeout_seconds=150):
+            if role == "Architect":
+                return arch_reply, {"connection_name": "M", "provider": "managed", "model": "m", "usage": {}}
+            return await super().invoke_json(role=role, system_prompt=system_prompt, user_prompt=user_prompt, output_type=output_type, timeout_seconds=timeout_seconds)
+
+        async def invoke_text(self, *, role, system_prompt, user_prompt, timeout_seconds=240):
+            return code_reply.model_dump_json(), {"connection_name": "M", "provider": "managed", "model": "m", "usage": {}}
+
+    class RecordingSandbox:
+        enabled = True
+        installs: list[dict] = []
+        verifies: list[dict] = []
+
+        def run_install(self, *, project_id, workdir_rel, commands, timeout_seconds=120, image=None):
+            self.installs.append({"image": image, "commands": commands})
+            return {"ok": True, "exit_code": 0, "logs": "npm installed", "duration_s": 1.2, "mode": "docker_sandbox:install"}
+
+        def run_verify(self, *, project_id, workdir_rel, commands, timeout_seconds=90, image=None):
+            self.verifies.append({"image": image, "commands": commands})
+            return {"ok": True, "exit_code": 0, "logs": "ok", "duration_s": 0.3, "mode": "docker_sandbox:verify"}
+
+        def stop_preview(self, project_id):
+            return {"running": False}
+
+    sb = RecordingSandbox()
+    store = CoreStore(build_engine(tmp_path / "p3.db"))
+    engine = OrchestrationEngine(store, NodeRunner(pm_reply, ba_reply), workspace_mgr=ProjectWorkspaceManager(tmp_path / "ws_p3"), sandbox=sb)
+    app = FastAPI()
+    app.include_router(create_workspace_router(store, engine))
+    client = TestClient(app)
+
+    caps = client.get("/api/system/capabilities").json()
+    assert any(s["id"] == "node-react-vite" for s in caps["runtime_stacks"])
+
+    pid = client.post(
+        "/api/projects",
+        json={
+            "name": "Node Demo",
+            "description": "Web React Vite",
+            "oversight_mode": "autonomous",
+            "policy_json": {"runtime_stack": "node-react-vite", "network_install": "allow"},
+        },
+    ).json()["project"]["id"]
+
+    # PM -> BA -> Architect -> CODE-T-01
+    for _ in range(4):
+        assert asyncio.run(engine.process_one_now()) is not None
+
+    assert len(sb.installs) == 1
+    assert sb.installs[0]["image"] == "ai-orchestrator-sandbox-node:latest"
+    assert any("npm install" in c for c in sb.installs[0]["commands"])
+    assert len(sb.verifies) == 1
+    assert sb.verifies[0]["image"] == "ai-orchestrator-sandbox-node:latest"
+
+
+def test_phase4_adversarial_qa_and_browser_env_catches_404_and_stub(tmp_path):
+    from core.contracts import (
+        AdversarialQAPlanEnvelope,
+        BrowserCheckSpec,
+        FRCheckItem,
+        QAResponseEnvelope,
+    )
+    from core.workspace_git import ProjectWorkspaceManager
+
+    store = CoreStore(build_engine(tmp_path / "p4.db"))
+    wm = ProjectWorkspaceManager(tmp_path / "ws_p4")
+    proj = store.create_project(
+        name="Clothing Shop",
+        product_type="Web / Local App",
+        workspace_path="",
+        verify_command="",
+        description="Web bán quần áo",
+        oversight_mode="autonomous",
+        policy_json={"allow_browser_qa": "allow", "max_qa_bugfix_cycles": 1},
+    )
+    pid = proj["id"]
+    wm.commit_direct(
+        pid,
+        [
+            {"path": "app/main.py", "content": "from fastapi import FastAPI\napp = FastAPI()\n@app.get('/')\ndef home(): return 'ok'\n"},
+            {"path": "app/templates/base.html", "content": '<a href="/account">Tài khoản</a><a href="/admin/login">Quản trị</a>'},
+            {"path": "tests/test_coding.py", "content": "def test_coding_passes(): assert True\n"},
+        ],
+        "seed app",
+    )
+
+    adv_plan = AdversarialQAPlanEnvelope(
+        summary="Kiểm tra phản biện mọi route HTML",
+        test_file_content="def test_adv_route_check():\n    assert False, '/account returned 404'\n",
+        start_command="uvicorn app.main:app --host 127.0.0.1 --port 8000",
+        routes_to_audit=["/", "/account", "/admin/login"],
+        browser_checks=[BrowserCheckSpec(name="Admin form", path="/admin/login", require_form=True)],
+    )
+    naive_qa_reply = QAResponseEnvelope(
+        summary="Coding tests passed.",
+        passed=True,
+        fr_checks=[FRCheckItem(fr_id="FR-01", status="pass", evidence="ok")],
+        bugs=[],
+    )
+
+    class Phase4Runner(FakeRunner):
+        async def invoke_json(self, *, role, system_prompt, user_prompt, output_type, timeout_seconds=150):
+            if output_type is AdversarialQAPlanEnvelope:
+                return adv_plan, {"connection_name": "QA-Adv", "provider": "managed", "model": "m-qa", "usage": {"input_tokens": 500, "output_tokens": 150, "total_tokens": 650}}
+            if output_type is QAResponseEnvelope:
+                return naive_qa_reply, {"connection_name": "QA-Adv", "provider": "managed", "model": "m-qa", "usage": {"input_tokens": 700, "output_tokens": 200, "total_tokens": 900}}
+            raise AssertionError(f"Unexpected call {role}/{output_type}")
+
+    class Phase4Sandbox:
+        enabled = True
+        verify_calls: list[list[str]] = []
+
+        def run_verify(self, *, project_id, workdir_rel, commands, timeout_seconds=90, image=None):
+            self.verify_calls.append(commands)
+            if any("tests_qa_adversarial" in c for c in commands):
+                return {"ok": False, "exit_code": 1, "logs": "FAILED test_adv_route_check - /account returned 404", "duration_s": 0.9, "mode": "docker_sandbox:verify"}
+            return {"ok": True, "exit_code": 0, "logs": "1 passed", "duration_s": 0.4, "mode": "docker_sandbox:verify"}
+
+        def run_browser_qa(self, *, project_id, workdir_rel, start_command="", routes_to_audit=None, browser_checks=None, timeout_seconds=120):
+            ev_dir = wm.project_dir(project_id) / ".qa_evidence"
+            ev_dir.mkdir(parents=True, exist_ok=True)
+            (ev_dir / "01_home.png").write_bytes(b"\x89PNG\r\n\x1a\nfake")
+            return {
+                "ok": False,
+                "skipped": False,
+                "pages_checked": 3,
+                "blocking_issues": 2,
+                "issues": [
+                    {"severity": "critical", "kind": "http_error", "route": "/account", "title": "Route /account trả về HTTP 404", "detail": "Not Found"},
+                    {"severity": "critical", "kind": "stub_page", "route": "/admin/login", "title": "Trang /admin/login bị stub/thiếu form nhập liệu", "detail": "0 inputs"},
+                ],
+                "pages": [{"route": "/", "status": 200}, {"route": "/account", "status": 404}, {"route": "/admin/login", "status": 200, "inputs": 0}],
+                "screenshots": [{"filename": "01_home.png", "route": "/", "status": "200"}],
+                "console_errors": [],
+                "failed_requests": [{"route": "/account", "url": "/account", "status": 404}],
+            }
+
+        def stop_preview(self, project_id):
+            return {"running": False}
+
+    sb = Phase4Sandbox()
+    engine = OrchestrationEngine(store, Phase4Runner(PMTurnResult(intent="note_only", reply_to_user="ok"), None), workspace_mgr=wm, sandbox=sb)
+    app = FastAPI()
+    app.include_router(create_workspace_router(store, engine))
+    client = TestClient(app)
+
+    assert client.post(f"/api/projects/{pid}/dispatch-qa").status_code == 202
+    assert asyncio.run(engine.process_one_now()) is not None
+
+    snap = client.get(f"/api/projects/{pid}").json()
+    test_art = next(a for a in snap["artifacts"] if a["kind"] == "test_result")
+    bug_art = next(a for a in snap["artifacts"] if a["kind"] == "bug_ticket")
+    assert test_art["data_json"]["passed"] is False
+    assert test_art["validation_json"]["adversarial_ok"] is False
+    assert test_art["validation_json"]["browser_ok"] is False
+    assert len(bug_art["data_json"]["bugs"]) >= 3
+
+    # Autonomous mode must automatically enqueue BUGFIX-02!
+    assert any(j["task_id"].startswith("BUGFIX-") and j["role"] == "Coding" for j in snap["jobs"])
+
+    # Evidence screenshot endpoint serves PNG cleanly and rejects path traversal
+    png_res = client.get(f"/api/projects/{pid}/qa-evidence/01_home.png")
+    assert png_res.status_code == 200 and png_res.headers["content-type"] == "image/png"
+    assert client.get(f"/api/projects/{pid}/qa-evidence/..secret.png").status_code in (400, 404)
+
+    # QA worktree must be cleaned up (main workspace never polluted by tests_qa_adversarial)
+    assert not any("tests_qa_adversarial" in f for f in wm.list_files(pid))

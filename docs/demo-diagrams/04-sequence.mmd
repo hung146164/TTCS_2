@@ -1,0 +1,32 @@
+---
+title: Sequence gọi CLI cho một job
+config: {"theme": "base", "themeVariables": {"fontFamily": "Arial", "fontSize": "17px", "lineColor": "#64748b"}, "flowchart": {"nodeSpacing": 28, "rankSpacing": 28, "wrappingWidth": 180, "htmlLabels": true, "curve": "basis"}, "sequence": {"actorMargin": 25, "diagramMarginX": 15, "messageMargin": 20, "noteMargin": 8}, "er": {"fontSize": 16, "entityPadding": 12, "layoutDirection": "LR"}}
+---
+sequenceDiagram
+ autonumber
+ participant E as Engine
+ participant D as PostgreSQL
+ participant R as Role Runner
+ participant M as Manager
+ participant C as CLI Worker
+ participant L as LLM Cloud
+ E->>D: BEGIN + SKIP LOCKED
+ D-->>E: Job + lease
+ E->>D: running + COMMIT
+ E->>R: Role + prompt + schema
+ R->>R: roles → connections
+ R->>M: POST /workers/id/run
+ M->>M: container + model
+ M->>C: POST :8090/run
+ C->>L: codex exec / agy -p
+ L-->>C: Kết quả
+ C-->>M: text + model
+ M-->>R: Phản hồi
+ alt JSON hợp lệ
+ R-->>E: Dữ liệu có cấu trúc
+ E->>D: Artifact + completed + event
+ else Sai schema
+ R->>R: Sửa JSON tối đa 1 lượt
+ R-->>E: Kết quả hoặc lỗi
+ E->>D: Lưu kết quả / trạng thái retry
+ end

@@ -11,7 +11,7 @@ import zipfile
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-SKIP_DIRS = {".git", ".worktrees", "__pycache__", ".pytest_cache", "node_modules", ".venv", "venv"}
+SKIP_DIRS = {".git", ".worktrees", "__pycache__", ".pytest_cache", "node_modules", ".venv", "venv", ".py_deps", ".qa_evidence", "tests_qa_adversarial"}
 MAX_SNAPSHOT_FILE_BYTES = 16_000
 
 
@@ -115,7 +115,7 @@ class ProjectWorkspaceManager:
             _run_git(repo, ["config", "user.name", "AI Orchestrator"])
             _run_git(repo, ["config", "user.email", "orchestrator@local"])
             (repo / ".gitignore").write_text(
-                "__pycache__/\n*.pyc\n.pytest_cache/\n.worktrees/\nnode_modules/\n*.db-wal\n*.db-shm\n.venv/\n",
+                "__pycache__/\n*.pyc\n.pytest_cache/\n.worktrees/\nnode_modules/\n*.db-wal\n*.db-shm\n.venv/\n.py_deps/\n.qa_evidence/\ntests_qa_adversarial/\n",
                 encoding="utf-8",
             )
             (repo / "README.md").write_text(
@@ -186,6 +186,88 @@ class ProjectWorkspaceManager:
                 f"Scope Guard chặn ghi file ngoài phạm vi allowed_files ({', '.join(allowed_files)}): {', '.join(violations)}"
             )
         return {"written": written, "deleted": deleted}
+
+    def apply_patches(
+        self,
+        worktree_dir: Path,
+        *,
+        allowed_files: list[str],
+        patches: list[dict[str, Any]],
+        enforce_scope: bool = True,
+        extra_allowed_files: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Apply targeted SEARCH/REPLACE patches (Phase 2) without rewriting full files."""
+        patched: list[str] = []
+        failed: list[str] = []
+        violations: list[str] = []
+        effective_allowed = list(allowed_files or []) + list(extra_allowed_files or [])
+
+        for item in patches or []:
+            raw_path = item.get("path", "")
+            norm = normalize_rel_path(raw_path)
+            if enforce_scope and not path_matches_scope(norm, effective_allowed):
+                violations.append(norm)
+                continue
+            target = (worktree_dir / norm).resolve()
+            if not str(target).startswith(str(worktree_dir.resolve())):
+                raise ValueError(f"Path traversal blocked: {raw_path!r}")
+            if not target.exists() or not target.is_file():
+                failed.append(f"{norm}: tệp chưa tồn tại để vá cục bộ")
+                continue
+            original = target.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
+            search_txt = str(item.get("search", "")).replace("\r\n", "\n")
+            replace_txt = str(item.get("replace", "")).replace("\r\n", "\n")
+            if not search_txt.strip():
+                failed.append(f"{norm}: khối SEARCH rỗng")
+                continue
+            if search_txt in original:
+                updated = original.replace(search_txt, replace_txt, 1)
+                target.write_text(updated, encoding="utf-8")
+                patched.append(norm)
+                continue
+            # Line-trimmed fallback if indentation/trailing spaces differ slightly
+            orig_lines = original.splitlines(keepends=True)
+            search_lines = [ln.strip() for ln in search_txt.splitlines()]
+            matched_idx = -1
+            if search_lines:
+                win = len(search_lines)
+                for idx in range(0, len(orig_lines) - win + 1):
+                    if [ln.strip() for ln in orig_lines[idx : idx + win]] == search_lines:
+                        matched_idx = idx
+                        break
+            if matched_idx >= 0:
+                rep_block = replace_txt if replace_txt.endswith("\n") or not replace_txt else replace_txt + "\n"
+                updated = "".join(orig_lines[:matched_idx]) + rep_block + "".join(orig_lines[matched_idx + len(search_lines) :])
+                target.write_text(updated, encoding="utf-8")
+                patched.append(norm)
+            else:
+                failed.append(f"{norm}: không tìm thấy đoạn SEARCH khớp")
+
+        if violations:
+            raise ValueError(
+                f"Scope Guard chặn vá file ngoài phạm vi allowed_files ({', '.join(effective_allowed)}): {', '.join(violations)}"
+            )
+        return {"patched": patched, "failed": failed}
+
+    @staticmethod
+    def count_test_cases(worktree_dir: Path) -> dict[str, int]:
+        """Count Python/JS test definitions in tests/ to detect reward-hacking test deletion during autofix."""
+        total_funcs = 0
+        total_asserts = 0
+        tests_dir = worktree_dir / "tests"
+        if not tests_dir.exists():
+            return {"test_funcs": 0, "asserts": 0}
+        for p in sorted(tests_dir.rglob("*")):
+            if not p.is_file() or p.suffix not in (".py", ".js", ".ts"):
+                continue
+            try:
+                txt = p.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            total_funcs += len(re.findall(r"^\s*(?:async\s+)?def\s+test_\w+\s*\(", txt, re.MULTILINE))
+            total_funcs += len(re.findall(r"\b(?:it|test)\s*\(", txt))
+            total_asserts += len(re.findall(r"\b(?:assert|expect)\b", txt))
+        return {"test_funcs": total_funcs, "asserts": total_asserts}
 
     def commit_and_merge_worktree(
         self,

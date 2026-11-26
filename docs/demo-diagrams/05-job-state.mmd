@@ -1,0 +1,20 @@
+---
+title: Vòng đời job
+config: {"theme": "base", "themeVariables": {"fontFamily": "Arial", "fontSize": "17px", "lineColor": "#64748b"}, "flowchart": {"nodeSpacing": 28, "rankSpacing": 28, "wrappingWidth": 180, "htmlLabels": true, "curve": "basis"}, "sequence": {"actorMargin": 25, "diagramMarginX": 15, "messageMargin": 20, "noteMargin": 8}, "er": {"fontSize": 16, "entityPadding": 12, "layoutDirection": "LR"}}
+---
+stateDiagram-v2
+ direction LR
+ [*] --> pending
+ pending --> running: Claim + lease
+ running --> completed: Thành công
+ running --> pending: Retry / hết lease
+ running --> failed: Hết lượt thử
+ running --> blocked: Quota / thiếu role / hủy
+ pending --> blocked: Người dùng hủy
+ blocked --> pending: Người dùng thử lại
+ failed --> pending: Người dùng thử lại
+ completed --> [*]
+ note right of running
+ Mặc định max_attempts = 2
+ Lease mặc định 360 giây
+ end note

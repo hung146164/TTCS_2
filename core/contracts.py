@@ -264,7 +264,7 @@ def parse_model_json(output_type: type[BaseModel], raw: str) -> Any:
 
 
 def parse_coding_response(raw: str) -> CodingTaskResponseEnvelope:
-    """Parse Coding AI output in either raw `<<<FILE:path>>>` block format (preferred) or JSON fallback."""
+    """Parse Coding AI output in `<<<FILE:path>>>` / `<<<PATCH:path>>>` block format (preferred) or JSON fallback."""
     text = (raw or "").replace("\r\n", "\n").strip()
     if not text:
         raise ValueError("Model trả về nội dung rỗng")
@@ -276,9 +276,20 @@ def parse_coding_response(raw: str) -> CodingTaskResponseEnvelope:
             re.DOTALL,
         )
     )
-    if file_matches:
+    patch_matches = list(
+        re.finditer(
+            r"<<<PATCH:\s*([^\n>]+?)\s*>>>\s*\n<<<SEARCH>>>\s*\n(.*?)\n?<<<REPLACE>>>\s*\n(.*?)\n?<<<END_PATCH>>>",
+            text,
+            re.DOTALL,
+        )
+    )
+    if file_matches or patch_matches:
         sum_match = re.search(r"<<<SUMMARY>>>\s*\n?(.*?)\n?<<<END_SUMMARY>>>", text, re.DOTALL)
-        summary = sum_match.group(1).strip() if sum_match else f"Đã cập nhật {len(file_matches)} tệp mã nguồn"
+        summary = (
+            sum_match.group(1).strip()
+            if sum_match
+            else f"Đã cập nhật {len(file_matches)} tệp và {len(patch_matches)} bản vá cục bộ"
+        )
 
         files_to_write: list[FileChangeItem] = []
         for m in file_matches:
@@ -290,6 +301,14 @@ def parse_coding_response(raw: str) -> CodingTaskResponseEnvelope:
                 content = fenced.group(1)
             if path:
                 files_to_write.append(FileChangeItem(path=path, content=content))
+
+        patches: list[FilePatchItem] = []
+        for m in patch_matches:
+            path = m.group(1).strip().strip("`\"'")
+            search_block = m.group(2)
+            replace_block = m.group(3)
+            if path and search_block.strip():
+                patches.append(FilePatchItem(path=path, search=search_block, replace=replace_block))
 
         files_to_delete: list[str] = []
         del_match = re.search(r"<<<DELETE>>>\s*\n?(.*?)\n?<<<END_DELETE>>>", text, re.DOTALL)
@@ -312,6 +331,7 @@ def parse_coding_response(raw: str) -> CodingTaskResponseEnvelope:
         return CodingTaskResponseEnvelope(
             summary=summary,
             files_to_write=files_to_write,
+            patches=patches,
             files_to_delete=files_to_delete,
             verify_commands_override=verify_override,
         )
@@ -495,15 +515,50 @@ class FileChangeItem(BaseModel):
     description: str = Field(default="", description="Tóm tắt ngắn vai trò tệp tin")
 
 
+class FilePatchItem(BaseModel):
+    path: str = Field(..., description="Đường dẫn tương đối tệp cần vá cục bộ")
+    search: str = Field(..., description="Đoạn code gốc cần thay thế (khớp chính xác trong tệp hiện tại)")
+    replace: str = Field(..., description="Đoạn code mới thay thế")
+
+
 class CodingTaskResponseEnvelope(BaseModel):
     summary: str = Field(..., description="Tóm tắt tiếng Việt ngắn gọn những gì đã lập trình cho Task này")
     files_to_write: list[FileChangeItem] = Field(default_factory=list)
+    patches: list[FilePatchItem] = Field(default_factory=list)
     files_to_delete: list[str] = Field(default_factory=list)
     verify_commands_override: list[str] = Field(
         default_factory=list,
         description="Chỉ điền nếu lệnh verify gốc cần điều chỉnh nhỏ để chạy được trong sandbox (VD: pytest -q)",
     )
     notes: str = Field(default="")
+
+
+class BrowserCheckSpec(BaseModel):
+    """Optional Playwright E2E check emitted by Adversarial QA."""
+
+    name: str = Field(..., max_length=120)
+    path: str = Field(default="/", max_length=240)
+    expect_status: int = Field(default=200)
+    expect_selector: str = Field(default="", max_length=240)
+    expect_text: str = Field(default="", max_length=240)
+    forbid_text: str = Field(default="", max_length=240)
+    require_form: bool = Field(default=False)
+
+
+class AdversarialQAPlanEnvelope(BaseModel):
+    """Output of Phase 4 Adversarial QA Verifier before running independent tests & Playwright."""
+
+    summary: str = Field(default="", max_length=1200)
+    test_file_content: str = Field(
+        default="",
+        description="Nội dung file pytest phản biện độc lập (tests_qa_adversarial/test_adversarial_qa.py)",
+    )
+    start_command: str = Field(
+        default="",
+        description="Lệnh khởi chạy web app trên 0.0.0.0:8000 cho Playwright BrowserEnv (VD: uvicorn app.main:app --host 0.0.0.0 --port 8000)",
+    )
+    routes_to_audit: list[str] = Field(default_factory=list, max_length=20)
+    browser_checks: list[BrowserCheckSpec] = Field(default_factory=list, max_length=16)
 
 
 class FRCheckItem(BaseModel):

@@ -32,14 +32,17 @@ from sqlalchemy import (
 )
 from sqlalchemy.engine import Engine
 
+from .runtime_stacks import DEFAULT_RUNTIME_STACK, normalize_runtime_stack
+
 VALID_OVERSIGHT_MODES = ("steer", "semi_auto", "autonomous")
 
 DEFAULT_PROJECT_POLICY: dict[str, Any] = {
-    "network_install": "block",       # allow | require_approval | block
-    "auto_merge_main": "allow",       # allow | require_approval
-    "max_coding_autofix_rounds": 2,   # 0..3
-    "max_qa_bugfix_cycles": 1,        # 0..2
-    "allow_browser_qa": "allow",      # allow | block
+    "network_install": "block",         # allow | require_approval | block
+    "auto_merge_main": "allow",         # allow | require_approval
+    "max_coding_autofix_rounds": 2,     # 0..3
+    "max_qa_bugfix_cycles": 1,          # 0..2
+    "allow_browser_qa": "allow",        # allow | block
+    "runtime_stack": DEFAULT_RUNTIME_STACK,  # python-fastapi | node-react-vite | fullstack-py-node
 }
 
 
@@ -57,6 +60,8 @@ def normalize_policy(raw: dict[str, Any] | None) -> dict[str, Any]:
             merged["auto_merge_main"] = raw["auto_merge_main"]
         if raw.get("allow_browser_qa") in ("allow", "block"):
             merged["allow_browser_qa"] = raw["allow_browser_qa"]
+        if "runtime_stack" in raw:
+            merged["runtime_stack"] = normalize_runtime_stack(raw.get("runtime_stack"))
         if "max_coding_autofix_rounds" in raw:
             try:
                 merged["max_coding_autofix_rounds"] = max(0, min(3, int(raw["max_coding_autofix_rounds"])))
@@ -855,6 +860,8 @@ class CoreStore:
                 "completed": 0,
                 "failed": 0,
                 "first_pass": 0,
+                "autofix_jobs": 0,
+                "autofix_rounds": 0,
                 "input_tokens": 0,
                 "output_tokens": 0,
                 "thinking_tokens": 0,
@@ -868,6 +875,8 @@ class CoreStore:
             "completed": 0,
             "failed": 0,
             "first_pass": 0,
+            "autofix_jobs": 0,
+            "autofix_rounds": 0,
             "input_tokens": 0,
             "output_tokens": 0,
             "thinking_tokens": 0,
@@ -888,13 +897,17 @@ class CoreStore:
             out_tok = int(m.get("output_tokens") or 0)
             think_tok = int(m.get("thinking_tokens") or 0)
             tot_tok = int(m.get("total_tokens") or (in_tok + out_tok))
+            autofix_r = int(m.get("autofix_rounds") or 0)
 
             for target in (bucket, totals):
                 target["jobs"] += 1
                 if r["status"] == "completed":
                     target["completed"] += 1
-                    if int(r["attempt"] or 1) == 1:
+                    if int(r["attempt"] or 1) == 1 and autofix_r == 0:
                         target["first_pass"] += 1
+                    if autofix_r > 0:
+                        target["autofix_jobs"] += 1
+                        target["autofix_rounds"] += autofix_r
                 elif r["status"] in ("failed", "blocked"):
                     target["failed"] += 1
                 target["input_tokens"] += in_tok

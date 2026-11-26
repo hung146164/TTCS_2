@@ -1,0 +1,31 @@
+---
+title: Quét job và phân CLI
+config: {"theme": "base", "themeVariables": {"fontFamily": "Arial", "fontSize": "17px", "lineColor": "#64748b"}, "flowchart": {"nodeSpacing": 28, "rankSpacing": 28, "wrappingWidth": 180, "htmlLabels": true, "curve": "basis"}, "sequence": {"actorMargin": 25, "diagramMarginX": 15, "messageMargin": 20, "noteMargin": 8}, "er": {"fontSize": 16, "entityPadding": 12, "layoutDirection": "LR"}}
+---
+flowchart LR
+ U("<span style='font-size:38px'>👤</span><br/>Người dùng") --> Q[("<span style='font-size:38px'>📥</span><br/>Job Queue")]
+ Q --> D("<span style='font-size:38px'>⚙️</span><br/>Dispatcher<br/>⏱ 2 giây")
+ D --> R("<span style='font-size:38px'>🧭</span><br/>Role → Worker")
+ R --> M("<span style='font-size:38px'>🗂️</span><br/>Manager")
+ subgraph P["🐳 CLI Workers"]
+ direction TB
+ C("<span style='font-size:38px'>💻</span><br/>Codex")
+ A("<span style='font-size:38px'>💻</span><br/>Antigravity")
+ end
+ M -->|HTTP| C
+ M -->|HTTP| A
+ C --> L("<span style='font-size:38px'>☁️</span><br/>LLM")
+ A --> L
+ L --> O("<span style='font-size:38px'>📄</span><br/>Kết quả")
+classDef ui fill:#f1f5f9,stroke:#94a3b8,color:#0f172a,stroke-width:2px
+classDef engine fill:#f5f3ff,stroke:#a78bfa,color:#4c1d95,stroke-width:2px
+classDef store fill:#eff6ff,stroke:#60a5fa,color:#1e3a8a,stroke-width:2px
+classDef worker fill:#ecfdf5,stroke:#34d399,color:#065f46,stroke-width:2px
+classDef external fill:#fff7ed,stroke:#fdba74,color:#9a3412,stroke-width:2px
+
+ class U,O ui
+ class Q store
+ class D,R,M engine
+ class C,A worker
+ class L external
+ style P fill:#f8fafc,stroke:#cbd5e1,stroke-dasharray:5 5

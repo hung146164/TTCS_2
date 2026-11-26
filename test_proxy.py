@@ -100,3 +100,28 @@ def test_sandbox_verify_and_preview_policy(policy):
     bad_port = deepcopy(preview_req)
     bad_port['HostConfig']['PortBindings'] = {'8000/tcp': [{'HostIp': '127.0.0.1', 'HostPort': '22'}]}
     assert not policy('POST', '/containers/create', bad_port)
+
+    # Phase 3: Node stack & controlled network install mode (no PortBindings)
+    install_req = deepcopy(verify_req)
+    install_req['Image'] = 'ai-orchestrator-sandbox-node:latest'
+    install_req['Labels']['ai-orchestrator.sandbox.mode'] = 'install'
+    install_req['HostConfig']['NetworkMode'] = 'bridge'
+    assert policy('POST', '/containers/create', install_req)
+    bad_install_port = deepcopy(install_req)
+    bad_install_port['HostConfig']['PortBindings'] = {'8000/tcp': [{'HostIp': '127.0.0.1', 'HostPort': '8120'}]}
+    assert not policy('POST', '/containers/create', bad_install_port)
+
+    # Phase 4: Air-gapped Playwright QA BrowserEnv (strictly qa image + NetworkMode=none + up to 2GB/512 pids)
+    qa_req = deepcopy(verify_req)
+    qa_req['Image'] = 'ai-orchestrator-sandbox-qa:latest'
+    qa_req['Labels']['ai-orchestrator.sandbox.mode'] = 'qa_browser'
+    qa_req['HostConfig']['NetworkMode'] = 'none'
+    qa_req['HostConfig']['Memory'] = 2147483648
+    qa_req['HostConfig']['PidsLimit'] = 512
+    assert policy('POST', '/containers/create', qa_req)
+    bad_qa_net = deepcopy(qa_req)
+    bad_qa_net['HostConfig']['NetworkMode'] = 'bridge'
+    assert not policy('POST', '/containers/create', bad_qa_net)
+    bad_qa_img = deepcopy(qa_req)
+    bad_qa_img['Image'] = 'ai-orchestrator-sandbox:latest'
+    assert not policy('POST', '/containers/create', bad_qa_img)

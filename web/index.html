@@ -174,6 +174,13 @@
                   <button class="btn sm ghost" id="savePolicyBtn" type="button">Lưu</button>
                 </div>
                 <div class="policy-grid">
+                  <label><span>Môi trường Sandbox</span>
+                    <select id="polRuntimeStack">
+                      <option value="python-fastapi">Python 3.12 · FastAPI + Excel/Pillow</option>
+                      <option value="node-react-vite">Node 22 · React / Vite / Express</option>
+                      <option value="fullstack-py-node">Fullstack · Python + Node</option>
+                    </select>
+                  </label>
                   <label><span>Cài gói mạng (install)</span>
                     <select id="polNetworkInstall">
                       <option value="block">Chặn (block)</option>
@@ -439,6 +446,13 @@
           <option value="autonomous">Autonomous · Tự chạy 1 mạch ra bản chạy thử Docker</option>
         </select>
       </label>
+      <label class="field">Môi trường Sandbox (Runtime Stack)
+        <select id="newProjRuntimeStack">
+          <option value="python-fastapi">Python 3.12 · FastAPI + SQLite + Jinja2 + openpyxl/Pillow</option>
+          <option value="node-react-vite">Node 22 · React / Vite / Express (JS/TS)</option>
+          <option value="fullstack-py-node">Fullstack · FastAPI API + Frontend JS/Node</option>
+        </select>
+      </label>
       <label class="field">Thư mục Workspace
         <input id="newProjPath" placeholder="./workspaces/my-project">
       </label>
@@ -521,6 +535,6 @@
   <div id="toast" role="status"></div>
 
   <script src="/static/vendor/mermaid.min.js"></script>
-  <script src="/static/app.js?v=11"></script>
+  <script src="/static/app.js?v=12"></script>
 </body>
 </html>

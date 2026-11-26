@@ -52,9 +52,18 @@ class RunTask(BaseModel):
     model: str = Field(default='', max_length=200)
     timeout_seconds: int = Field(default=150, ge=15, le=600)
 
+WORKER_PROTOCOL_VERSION = '2.2'
+
+
 @app.get('/health')
 def health():
-    return {'ready': True, 'provider': os.environ['CLI_PROVIDER']}
+    provider = os.environ['CLI_PROVIDER']
+    return {
+        'ready': True,
+        'provider': provider,
+        'worker_version': WORKER_PROTOCOL_VERSION,
+        'supports_usage': provider in ('antigravity', 'claude_code'),
+    }
 
 @app.post('/probe')
 async def probe(body: Probe):

@@ -9,6 +9,7 @@ from typing import Any, Callable, TypeVar
 import httpx
 from pydantic import BaseModel
 
+from .cli_adapters import normalize_usage_dict
 from .contracts import compact_schema, parse_model_json
 
 T = TypeVar("T", bound=BaseModel)
@@ -43,18 +44,7 @@ def _build_structured_prompt(system_prompt: str, user_prompt: str, output_type: 
 
 
 def _normalize_usage(raw: dict[str, Any] | None) -> dict[str, int]:
-    if not isinstance(raw, dict):
-        return {"input_tokens": 0, "output_tokens": 0, "thinking_tokens": 0, "total_tokens": 0}
-    in_tok = int(raw.get("input_tokens") or raw.get("prompt_tokens") or raw.get("promptTokenCount") or 0)
-    out_tok = int(raw.get("output_tokens") or raw.get("completion_tokens") or raw.get("candidatesTokenCount") or 0)
-    think_tok = int(raw.get("thinking_tokens") or raw.get("thoughtsTokenCount") or 0)
-    tot_tok = int(raw.get("total_tokens") or raw.get("totalTokenCount") or (in_tok + out_tok + think_tok))
-    return {
-        "input_tokens": max(0, in_tok),
-        "output_tokens": max(0, out_tok),
-        "thinking_tokens": max(0, think_tok),
-        "total_tokens": max(0, tot_tok),
-    }
+    return normalize_usage_dict(raw)
 
 
 def _merge_usage(a: dict[str, int], b: dict[str, int]) -> dict[str, int]:

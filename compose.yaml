@@ -110,6 +110,20 @@ services:
       dockerfile: docker/sandbox.Dockerfile
     image: ai-orchestrator-sandbox:latest
 
+  sandbox-node:
+    profiles: [images]
+    build:
+      context: .
+      dockerfile: docker/sandbox-node.Dockerfile
+    image: ai-orchestrator-sandbox-node:latest
+
+  sandbox-qa:
+    profiles: [images]
+    build:
+      context: .
+      dockerfile: docker/sandbox-qa.Dockerfile
+    image: ai-orchestrator-sandbox-qa:latest
+
 volumes:
   pg-data:
   manager-data:

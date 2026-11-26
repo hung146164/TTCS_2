@@ -1,0 +1,37 @@
+---
+title: ERD cấu hình AI - hai SQLite
+config: {"theme": "base", "themeVariables": {"fontFamily": "Arial", "fontSize": "17px", "lineColor": "#64748b"}, "flowchart": {"nodeSpacing": 28, "rankSpacing": 28, "wrappingWidth": 180, "htmlLabels": true, "curve": "basis"}, "sequence": {"actorMargin": 25, "diagramMarginX": 15, "messageMargin": 20, "noteMargin": 8}, "er": {"fontSize": 16, "entityPadding": 12, "layoutDirection": "LR"}}
+---
+erDiagram
+ direction LR
+ connections ||..o{ roles : logical_ref
+ workers ||..o| worker_accounts : snapshot
+ workers ||..o| worker_models : preferences
+ workers ||..o{ connections : managed_only
+ connections {
+ string id PK
+ string provider
+ string model
+ text endpoint
+ text secret
+ }
+ roles {
+ string role PK
+ string connection_id
+ }
+ workers {
+ string id PK
+ string provider
+ string container_id
+ string volume
+ }
+ worker_accounts {
+ string worker_id PK
+ text payload
+ float checked
+ }
+ worker_models {
+ string worker_id PK
+ text catalog
+ string selected_model
+ }

@@ -30,12 +30,16 @@ def owned(kind, identifier):
 def allowed(method, target, body):
     path = unquote(urlsplit(target).path)
     path = re.sub(r'^/v[0-9.]+', '', path)
-    sandbox_image = 'ai-orchestrator-sandbox:latest'
+    sandbox_images = {
+        'ai-orchestrator-sandbox:latest',
+        'ai-orchestrator-sandbox-node:latest',
+        'ai-orchestrator-sandbox-qa:latest',
+    }
     if method == 'GET' and path in ('/version','/_ping'):
         return True
     if method == 'GET' and path.startswith('/images/') and path.endswith('/json'):
         img_name = path[len('/images/'):-len('/json')]
-        return img_name in IMAGES or img_name == sandbox_image
+        return img_name in IMAGES or img_name in sandbox_images
     if method == 'POST' and path == '/volumes/create':
         wid = (body.get('Labels') or {}).get(LABEL,'')
         return bool(re.fullmatch('[a-f0-9]{32}',wid)) and body.get('Name') == f'ai-worker-{wid}-auth' and not body.get('DriverOpts') and body.get('Driver','local') in ('','local')
@@ -46,13 +50,15 @@ def allowed(method, target, body):
         labels = body.get('Labels') or {}
         host = body.get('HostConfig') or {}
         image = body.get('Image')
-        # Branch A: Ephemeral Verify / Local Preview Sandbox container
+        # Branch A: Ephemeral Verify / Install / QA Browser / Local Preview Sandbox container
         sid = labels.get('ai-orchestrator.sandbox', '')
-        if sid and image == sandbox_image:
+        if sid and image in sandbox_images:
             mode = labels.get('ai-orchestrator.sandbox.mode', 'verify')
             workdir = body.get('WorkingDir', '')
             cmd = body.get('Cmd')
             binds = host.get('Binds') or []
+            max_mem = 2147483648 if mode == 'qa_browser' else 1073741824
+            max_pids = 512 if mode == 'qa_browser' else 256
             base_ok = (
                 bool(re.fullmatch('[a-f0-9]{32}', sid))
                 and not labels.get(LABEL)
@@ -65,12 +71,20 @@ def allowed(method, target, body):
                 and not host.get('CapAdd') and host.get('CapDrop') == ['ALL']
                 and host.get('SecurityOpt') == ['no-new-privileges:true']
                 and not host.get('PidMode') and not host.get('IpcMode')
-                and 0 < host.get('Memory', 0) <= 1073741824 and 0 < host.get('PidsLimit', 0) <= 256
+                and 0 < host.get('Memory', 0) <= max_mem and 0 < host.get('PidsLimit', 0) <= max_pids
             )
             if not base_ok:
                 return False
             if mode == 'verify':
                 return host.get('NetworkMode') == 'none' and not host.get('PortBindings')
+            if mode == 'install':
+                return host.get('NetworkMode') == 'bridge' and not host.get('PortBindings')
+            if mode == 'qa_browser':
+                return (
+                    image == 'ai-orchestrator-sandbox-qa:latest'
+                    and host.get('NetworkMode') == 'none'
+                    and not host.get('PortBindings')
+                )
             if mode == 'preview':
                 pb = host.get('PortBindings') or {}
                 if host.get('NetworkMode') != 'bridge' or set(pb.keys()) != {'8000/tcp'}:

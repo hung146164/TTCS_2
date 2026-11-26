@@ -1,0 +1,573 @@
+"""Air-gapped Playwright BrowserEnv QA Auditor (Phase 4).
+
+Runs inside `ai-orchestrator-sandbox-qa:latest` with `--network none`:
+1. Starts the generated web app on 127.0.0.1:8000 inside the container.
+2. Crawls `/` and all internal `<a href>` links + AI QA `routes_to_audit` & `browser_checks`.
+3. Detects HTTP 4xx/5xx, JS console/page errors, broken images, empty/stub interactive pages,
+   horizontal overflow, and SVG/IMG overlap against visible text.
+4. Captures PNG evidence screenshots into `.qa_evidence/` and emits structured JSON.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+REPORT_BEGIN = "QA_BROWSER_REPORT_BEGIN"
+REPORT_END = "QA_BROWSER_REPORT_END"
+
+INTERACTIVE_HINTS = ("login", "signin", "register", "signup", "checkout", "admin", "account")
+
+
+def _slugify(path: str) -> str:
+    clean = re.sub(r"[^a-zA-Z0-9]+", "_", path.strip("/")) or "home"
+    return clean[:48]
+
+
+def _auto_detect_start_command(cwd: Path) -> str:
+    if (cwd / "app" / "main.py").exists():
+        return "uvicorn app.main:app --host 127.0.0.1 --port 8000"
+    if (cwd / "backend" / "main.py").exists():
+        return "uvicorn backend.main:app --host 127.0.0.1 --port 8000"
+    if (cwd / "main.py").exists():
+        return "uvicorn main:app --host 127.0.0.1 --port 8000"
+    if (cwd / "package.json").exists():
+        return "PORT=8000 npm start"
+    return ""
+
+
+def _wait_for_server(base_url: str, proc: subprocess.Popen[str], timeout_s: float = 16.0) -> tuple[bool, str]:
+    deadline = time.monotonic() + timeout_s
+    last_err = ""
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            out = ""
+            try:
+                out = (proc.stdout.read() if proc.stdout else "")[-1500:]
+            except Exception:
+                pass
+            return False, f"Server thoát sớm với exit_code={proc.returncode}: {out}"
+        try:
+            with urllib.request.urlopen(base_url + "/", timeout=2) as resp:
+                if resp.status < 600:
+                    return True, ""
+        except urllib.error.HTTPError:
+            # Even HTTP 4xx/5xx means the HTTP server is listening!
+            return True, ""
+        except Exception as exc:
+            last_err = str(exc)
+            time.sleep(0.35)
+    return False, f"Server không mở cổng 8000 trong {timeout_s}s: {last_err}"
+
+
+def _inspect_dom(page: Any, route: str) -> dict[str, Any]:
+    return page.evaluate(
+        """(route) => {
+            const bodyText = (document.body ? document.body.innerText : '').trim();
+            const links = Array.from(document.querySelectorAll('a[href]'))
+                .map(a => a.getAttribute('href') || '')
+                .filter(h => h.startsWith('/') && !h.startsWith('//') && !h.startsWith('/static/') && !h.startsWith('/api/'));
+
+            const brokenImages = [];
+            for (const img of document.querySelectorAll('img')) {
+                const style = window.getComputedStyle(img);
+                if (style.display === 'none' || style.visibility === 'hidden') continue;
+                if (!img.complete || img.naturalWidth === 0) {
+                    brokenImages.push({src: (img.getAttribute('src') || '').slice(0, 140), alt: img.alt || ''});
+                }
+            }
+
+            const formsCount = document.querySelectorAll('form').length;
+            const inputsCount = document.querySelectorAll('input, textarea, select').length;
+            const buttonsCount = document.querySelectorAll('button, input[type="submit"]').length;
+            const horizontalOverflow = (document.documentElement.scrollWidth || 0) > (window.innerWidth + 8);
+
+            // Detect large SVG/IMG/Canvas overlapping visible sibling text blocks (e.g. QR overflowing labels)
+            const overlaps = [];
+            const mediaEls = Array.from(document.querySelectorAll('svg, img, canvas')).filter(el => {
+                const r = el.getBoundingClientRect();
+                const s = window.getComputedStyle(el);
+                return s.display !== 'none' && s.visibility !== 'hidden' && r.width >= 80 && r.height >= 80;
+            });
+            const textEls = Array.from(document.querySelectorAll('p, li, td, th, label, span, dt, dd, h1, h2, h3, h4, div')).filter(el => {
+                if (el.children.length > 2) return false;
+                const txt = (el.innerText || '').trim();
+                if (txt.length < 4) return false;
+                const s = window.getComputedStyle(el);
+                if (s.display === 'none' || s.visibility === 'hidden' || s.opacity === '0') return false;
+                // Ignore intentional overlaid badges/tags (position: absolute/fixed short labels over images)
+                if ((s.position === 'absolute' || s.position === 'fixed') && txt.length <= 24) return false;
+                const r = el.getBoundingClientRect();
+                return r.width > 12 && r.height > 8;
+            });
+            for (const m of mediaEls.slice(0, 16)) {
+                const mr = m.getBoundingClientRect();
+                for (const t of textEls.slice(0, 120)) {
+                    if (m.contains(t) || t.contains(m)) continue;
+                    const tr = t.getBoundingClientRect();
+                    const ix = Math.max(0, Math.min(mr.right, tr.right) - Math.max(mr.left, tr.left));
+                    const iy = Math.max(0, Math.min(mr.bottom, tr.bottom) - Math.max(mr.top, tr.top));
+                    const inter = ix * iy;
+                    const tArea = tr.width * tr.height;
+                    if (tArea > 0 && inter / tArea > 0.25 && ix > 10 && iy > 6) {
+                        overlaps.push({
+                            media: m.tagName.toLowerCase() + (m.id ? '#' + m.id : ''),
+                            text: (t.innerText || '').trim().slice(0, 80),
+                            ratio: Math.round((inter / tArea) * 100) / 100
+                        });
+                        if (overlaps.length >= 5) break;
+                    }
+                }
+                if (overlaps.length >= 5) break;
+            }
+
+            // Detect suspicious zero-count category tabs when products are visibly rendered
+            const zeroCountTabs = [];
+            const cardsCount = document.querySelectorAll('[class*="product"], article, .card').length;
+            if (route === '/' && cardsCount > 0) {
+                for (const el of document.querySelectorAll('a, button')) {
+                    const txt = (el.innerText || '').trim();
+                    if (/\\(0\\)/.test(txt) && /(tất cả|all)/i.test(txt)) {
+                        zeroCountTabs.push(txt.slice(0, 60));
+                    }
+                }
+            }
+
+            return {
+                title: document.title || '',
+                text_length: bodyText.length,
+                text_preview: bodyText.slice(0, 220),
+                links: Array.from(new Set(links)).slice(0, 25),
+                broken_images: brokenImages.slice(0, 10),
+                forms_count: formsCount,
+                inputs_count: inputsCount,
+                buttons_count: buttonsCount,
+                horizontal_overflow: horizontalOverflow,
+                overlaps: overlaps,
+                zero_count_tabs: zeroCountTabs,
+            };
+        }""",
+        route,
+    )
+
+
+def run_audit(config: dict[str, Any]) -> dict[str, Any]:
+    cwd = Path(os.getcwd())
+    evidence_dir = Path(config.get("evidence_dir") or (cwd / ".qa_evidence"))
+    evidence_dir.mkdir(parents=True, exist_ok=True)
+    # Clean old screenshots from prior runs
+    for old in evidence_dir.glob("*.png"):
+        try:
+            old.unlink()
+        except OSError:
+            pass
+
+    start_cmd = (config.get("start_command") or "").strip() or _auto_detect_start_command(cwd)
+    if not start_cmd:
+        return {
+            "ok": True,
+            "skipped": True,
+            "reason": "Không tìm thấy entrypoint web để khởi chạy BrowserEnv Playwright.",
+            "issues": [],
+            "pages": [],
+            "screenshots": [],
+        }
+
+    base_url = "http://127.0.0.1:8000"
+    env = {
+        **os.environ,
+        "PORT": "8000",
+        "HOST": "127.0.0.1",
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONUNBUFFERED": "1",
+    }
+    proc = subprocess.Popen(
+        ["/bin/sh", "-lc", start_cmd],
+        cwd=str(cwd),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        start_new_session=True,
+    )
+
+    issues: list[dict[str, Any]] = []
+    pages_report: list[dict[str, Any]] = []
+    screenshots: list[dict[str, str]] = []
+    console_errors: list[dict[str, str]] = []
+    failed_requests: list[dict[str, Any]] = []
+
+    try:
+        ready, err = _wait_for_server(base_url, proc, timeout_s=18.0)
+        if not ready:
+            return {
+                "ok": False,
+                "skipped": False,
+                "start_command": start_cmd,
+                "issues": [
+                    {
+                        "severity": "critical",
+                        "kind": "server_boot",
+                        "route": "/",
+                        "title": "Ứng dụng không khởi động được trong BrowserEnv",
+                        "detail": err,
+                    }
+                ],
+                "pages": [],
+                "screenshots": [],
+                "console_errors": [],
+                "failed_requests": [],
+            }
+
+        from playwright.sync_api import sync_playwright
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True, args=["--no-sandbox", "--disable-dev-shm-usage"])
+            context = browser.new_context(viewport={"width": 1280, "height": 800})
+            page = context.new_page()
+
+            current_route = "/"
+
+            def _on_console(msg: Any) -> None:
+                if msg.type == "error":
+                    console_errors.append({"route": current_route, "text": str(msg.text)[:300]})
+
+            def _on_pageerror(exc: Any) -> None:
+                console_errors.append({"route": current_route, "text": f"Uncaught: {str(exc)[:300]}"})
+
+            def _on_response(resp: Any) -> None:
+                if resp.status >= 400:
+                    failed_requests.append(
+                        {
+                            "route": current_route,
+                            "url": resp.url.replace(base_url, "") or "/",
+                            "status": resp.status,
+                        }
+                    )
+
+            page.on("console", _on_console)
+            page.on("pageerror", _on_pageerror)
+            page.on("response", _on_response)
+
+            queue: list[str] = ["/"]
+            for extra in config.get("routes_to_audit") or []:
+                r = str(extra or "").strip()
+                if r.startswith("/") and r not in queue:
+                    queue.append(r)
+
+            visited: set[str] = set()
+            max_pages = 12
+
+            while queue and len(visited) < max_pages:
+                route = queue.pop(0)
+                clean_route = route.split("#")[0] or "/"
+                if clean_route in visited:
+                    continue
+                visited.add(clean_route)
+                current_route = clean_route
+
+                page_console_start = len(console_errors)
+                page_req_start = len(failed_requests)
+                try:
+                    resp = page.goto(base_url + clean_route, wait_until="networkidle", timeout=15000)
+                except Exception:
+                    try:
+                        resp = page.goto(base_url + clean_route, wait_until="domcontentloaded", timeout=10000)
+                    except Exception as nav_exc:
+                        issues.append(
+                            {
+                                "severity": "critical",
+                                "kind": "navigation_error",
+                                "route": clean_route,
+                                "title": f"Không tải được trang {clean_route}",
+                                "detail": str(nav_exc)[:300],
+                            }
+                        )
+                        continue
+
+                status_code = resp.status if resp else 0
+                final_path = urllib.parse.urlsplit(page.url).path or "/"
+                dom = _inspect_dom(page, clean_route)
+
+                # Discover internal links from homepage & primary pages
+                if len(visited) <= 4:
+                    for lnk in dom["links"]:
+                        base_lnk = lnk.split("#")[0]
+                        if base_lnk and base_lnk not in visited and base_lnk not in queue and len(queue) < 20:
+                            queue.append(base_lnk)
+
+                page_issues: list[str] = []
+                if status_code >= 400:
+                    msg = f"Trang `{clean_route}` trả về HTTP {status_code} (preview: {dom['text_preview'][:120]})"
+                    page_issues.append(msg)
+                    issues.append(
+                        {
+                            "severity": "critical",
+                            "kind": "http_error",
+                            "route": clean_route,
+                            "title": f"Route {clean_route} trả về HTTP {status_code}",
+                            "detail": msg,
+                        }
+                    )
+                else:
+                    # Detect stub/placeholder interactive pages (e.g. /admin/login with 0 inputs)
+                    lower_final = final_path.lower()
+                    is_auth_or_checkout = any(h in lower_final for h in ("login", "signin", "register", "signup", "checkout"))
+                    is_admin_or_account = any(h in lower_final for h in ("/admin", "/account"))
+                    if is_auth_or_checkout and dom["inputs_count"] == 0:
+                        msg = (
+                            f"Trang tương tác `{final_path}` là trang stub rỗng "
+                            f"(0 ô nhập liệu, {dom['text_length']} ký tự: {dom['text_preview'][:100]})"
+                        )
+                        page_issues.append(msg)
+                        issues.append(
+                            {
+                                "severity": "critical",
+                                "kind": "stub_page",
+                                "route": final_path,
+                                "title": f"Trang {final_path} bị stub/thiếu form nhập liệu",
+                                "detail": msg,
+                            }
+                        )
+                    elif is_admin_or_account and dom["text_length"] < 60 and dom["buttons_count"] == 0:
+                        msg = f"Trang `{final_path}` gần như trống ({dom['text_length']} ký tự, 0 nút tương tác)"
+                        page_issues.append(msg)
+                        issues.append(
+                            {
+                                "severity": "high",
+                                "kind": "stub_page",
+                                "route": final_path,
+                                "title": f"Trang {final_path} thiếu nội dung thực tế",
+                                "detail": msg,
+                            }
+                        )
+
+                    if dom["broken_images"]:
+                        msg = f"{len(dom['broken_images'])} ảnh bị vỡ trên `{clean_route}`: {dom['broken_images'][0]}"
+                        page_issues.append(msg)
+                        issues.append(
+                            {
+                                "severity": "high",
+                                "kind": "broken_image",
+                                "route": clean_route,
+                                "title": f"Ảnh lỗi trên {clean_route}",
+                                "detail": msg,
+                            }
+                        )
+
+                    if dom["overlaps"]:
+                        ov = dom["overlaps"][0]
+                        msg = f"Phần tử `{ov['media']}` tràn/đè lên chữ \"{ov['text']}\" (tỷ lệ đè {int(ov['ratio']*100)}%)"
+                        page_issues.append(msg)
+                        issues.append(
+                            {
+                                "severity": "high",
+                                "kind": "layout_overlap",
+                                "route": clean_route,
+                                "title": f"Lỗi layout đè chữ trên {clean_route}",
+                                "detail": msg,
+                            }
+                        )
+
+                    if dom["zero_count_tabs"]:
+                        msg = f"Tab bộ lọc hiện bộ đếm 0 sai lệch ngay khi có sản phẩm: {', '.join(dom['zero_count_tabs'])}"
+                        page_issues.append(msg)
+                        issues.append(
+                            {
+                                "severity": "high",
+                                "kind": "ui_state_mismatch",
+                                "route": clean_route,
+                                "title": f"Bộ đếm danh mục trang {clean_route} hiển thị (0) sai lệch",
+                                "detail": msg,
+                            }
+                        )
+
+                    if dom["horizontal_overflow"]:
+                        msg = f"Trang `{clean_route}` bị tràn ngang ở viewport 1280px"
+                        page_issues.append(msg)
+                        issues.append(
+                            {
+                                "severity": "medium",
+                                "kind": "horizontal_overflow",
+                                "route": clean_route,
+                                "title": f"Tràn ngang layout trên {clean_route}",
+                                "detail": msg,
+                            }
+                        )
+
+                new_console = console_errors[page_console_start:]
+                if new_console:
+                    issues.append(
+                        {
+                            "severity": "high",
+                            "kind": "console_error",
+                            "route": clean_route,
+                            "title": f"{len(new_console)} lỗi JavaScript Console trên {clean_route}",
+                            "detail": "; ".join(c["text"] for c in new_console[:3]),
+                        }
+                    )
+
+                # Capture evidence screenshots for homepage, error pages, and first 6 key pages
+                shot_name = ""
+                if clean_route == "/" or page_issues or len(screenshots) < 6:
+                    shot_name = f"{len(screenshots)+1:02d}_{_slugify(clean_route)}.png"
+                    try:
+                        page.screenshot(path=str(evidence_dir / shot_name), full_page=False)
+                        screenshots.append({"filename": shot_name, "route": clean_route, "status": str(status_code)})
+                    except Exception:
+                        shot_name = ""
+
+                pages_report.append(
+                    {
+                        "route": clean_route,
+                        "final_path": final_path,
+                        "status": status_code,
+                        "title": dom["title"],
+                        "text_length": dom["text_length"],
+                        "forms": dom["forms_count"],
+                        "inputs": dom["inputs_count"],
+                        "buttons": dom["buttons_count"],
+                        "broken_images": len(dom["broken_images"]),
+                        "overlaps": len(dom["overlaps"]),
+                        "console_errors": len(new_console),
+                        "failed_requests": len(failed_requests) - page_req_start,
+                        "screenshot": shot_name,
+                        "issues": page_issues,
+                    }
+                )
+
+            # Execute explicit AI QA browser checks
+            for chk in config.get("browser_checks") or []:
+                cpath = str(chk.get("path") or "/").strip()
+                if not cpath.startswith("/"):
+                    cpath = "/" + cpath
+                cname = str(chk.get("name") or cpath)
+                try:
+                    resp = page.goto(base_url + cpath, wait_until="networkidle", timeout=12000)
+                    sc = resp.status if resp else 0
+                    exp_sc = int(chk.get("expect_status") or 200)
+                    if sc != exp_sc:
+                        issues.append(
+                            {
+                                "severity": "critical",
+                                "kind": "browser_check_failed",
+                                "route": cpath,
+                                "title": f"Kiểm tra '{cname}' thất bại: HTTP {sc} (kỳ vọng {exp_sc})",
+                                "detail": f"GET {cpath} trả {sc} thay vì {exp_sc}",
+                            }
+                        )
+                        continue
+                    body_txt = page.inner_text("body")
+                    exp_sel = str(chk.get("expect_selector") or "").strip()
+                    if exp_sel and page.locator(exp_sel).count() == 0:
+                        issues.append(
+                            {
+                                "severity": "high",
+                                "kind": "browser_check_failed",
+                                "route": cpath,
+                                "title": f"Kiểm tra '{cname}' thiếu selector `{exp_sel}` trên {cpath}",
+                                "detail": f"Không tìm thấy phần tử `{exp_sel}` trong DOM.",
+                            }
+                        )
+                    exp_txt = str(chk.get("expect_text") or "").strip()
+                    if exp_txt and exp_txt.lower() not in body_txt.lower():
+                        issues.append(
+                            {
+                                "severity": "high",
+                                "kind": "browser_check_failed",
+                                "route": cpath,
+                                "title": f"Kiểm tra '{cname}' thiếu nội dung '{exp_txt}' trên {cpath}",
+                                "detail": f"Không tìm thấy văn bản kỳ vọng '{exp_txt}'.",
+                            }
+                        )
+                    forbid_txt = str(chk.get("forbid_text") or "").strip()
+                    if forbid_txt and forbid_txt.lower() in body_txt.lower():
+                        issues.append(
+                            {
+                                "severity": "high",
+                                "kind": "browser_check_failed",
+                                "route": cpath,
+                                "title": f"Kiểm tra '{cname}' phát hiện nội dung cấm '{forbid_txt}' trên {cpath}",
+                                "detail": f"Trang vẫn chứa '{forbid_txt}'.",
+                            }
+                        )
+                    if chk.get("require_form") and page.locator("form, input").count() == 0:
+                        issues.append(
+                            {
+                                "severity": "critical",
+                                "kind": "browser_check_failed",
+                                "route": cpath,
+                                "title": f"Kiểm tra '{cname}': trang {cpath} thiếu form/input thực tế",
+                                "detail": "Trang không có thẻ <form> hoặc <input> nào.",
+                            }
+                        )
+                except Exception as chk_exc:
+                    issues.append(
+                        {
+                            "severity": "high",
+                            "kind": "browser_check_error",
+                            "route": cpath,
+                            "title": f"Lỗi chạy browser_check '{cname}'",
+                            "detail": str(chk_exc)[:300],
+                        }
+                    )
+
+            browser.close()
+    finally:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+            proc.wait(timeout=3)
+        except Exception:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except Exception:
+                pass
+
+    # Deduplicate issues by (kind, route, title)
+    seen: set[tuple[str, str, str]] = set()
+    unique_issues: list[dict[str, Any]] = []
+    for iss in issues:
+        key = (iss.get("kind", ""), iss.get("route", ""), iss.get("title", ""))
+        if key not in seen:
+            seen.add(key)
+            unique_issues.append(iss)
+
+    blocking = [i for i in unique_issues if i.get("severity") in ("critical", "high")]
+    return {
+        "ok": len(blocking) == 0,
+        "skipped": False,
+        "start_command": start_cmd,
+        "pages_checked": len(pages_report),
+        "blocking_issues": len(blocking),
+        "issues": unique_issues,
+        "pages": pages_report,
+        "screenshots": screenshots,
+        "console_errors": console_errors[:20],
+        "failed_requests": failed_requests[:20],
+    }
+
+
+def main() -> None:
+    cfg_raw = os.environ.get("QA_BROWSER_CONFIG_JSON", "{}")
+    try:
+        cfg = json.loads(cfg_raw) if cfg_raw.strip() else {}
+    except json.JSONDecodeError:
+        cfg = {}
+    report = run_audit(cfg if isinstance(cfg, dict) else {})
+    print(REPORT_BEGIN)
+    print(json.dumps(report, ensure_ascii=False))
+    print(REPORT_END)
+    sys.exit(0 if report.get("ok") else 1)
+
+
+if __name__ == "__main__":
+    main()

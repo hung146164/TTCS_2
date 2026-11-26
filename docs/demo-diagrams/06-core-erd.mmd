@@ -1,0 +1,55 @@
+---
+title: ERD workspace - PostgreSQL
+config: {"theme": "base", "themeVariables": {"fontFamily": "Arial", "fontSize": "17px", "lineColor": "#64748b"}, "flowchart": {"nodeSpacing": 28, "rankSpacing": 28, "wrappingWidth": 180, "htmlLabels": true, "curve": "basis"}, "sequence": {"actorMargin": 25, "diagramMarginX": 15, "messageMargin": 20, "noteMargin": 8}, "er": {"fontSize": 16, "entityPadding": 12, "layoutDirection": "LR"}}
+---
+erDiagram
+ projects ||--o{ evidence_items : owns
+ projects ||--o{ messages : contains
+ projects ||--o{ artifacts : versions
+ projects ||--o{ objections : reviews
+ projects ||--o{ execution_jobs : schedules
+ projects ||--o{ domain_events : records
+ projects {
+ string id PK
+ string name
+ int stage
+ boolean paused
+ }
+ evidence_items {
+ string id PK
+ string project_id FK
+ string code
+ text content
+ }
+ messages {
+ string id PK
+ string project_id FK
+ string role
+ text content
+ }
+ artifacts {
+ string id PK
+ string project_id FK
+ string kind
+ int version
+ json data_json
+ }
+ objections {
+ string id PK
+ string project_id FK
+ string target_ref
+ string status
+ }
+ execution_jobs {
+ string id PK
+ string project_id FK
+ string role
+ string status
+ int attempt
+ }
+ domain_events {
+ int seq PK
+ string project_id FK
+ string event_type
+ json payload_json
+ }

@@ -3,14 +3,17 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import PlainTextResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
+from core.cli_adapters import list_cli_adapters
 from core.db import CoreStore
 from core.engine import OrchestrationEngine
+from core.runtime_stacks import get_runtime_stack, list_runtime_stacks
 
 
 class ProjectCreate(BaseModel):
@@ -138,6 +141,13 @@ def create_workspace_router(store: CoreStore, engine: OrchestrationEngine) -> AP
         if not proj:
             raise HTTPException(404, "Không tìm thấy dự án")
         return proj
+
+    @router.get("/system/capabilities")
+    def system_capabilities():
+        return {
+            "cli_adapters": list_cli_adapters(),
+            "runtime_stacks": list_runtime_stacks(),
+        }
 
     @router.get("/projects")
     def list_projects():
@@ -509,15 +519,21 @@ def create_workspace_router(store: CoreStore, engine: OrchestrationEngine) -> AP
 
     @router.post("/projects/{project_id}/preview/start")
     def preview_start(project_id: str):
-        require_project(project_id)
+        proj = require_project(project_id)
         dep = store.get_latest_artifact(project_id, "deployment_manifest")
         if not dep:
             raise HTTPException(404, "Chưa có Deployment Manifest để chạy thử")
         data = dep.get("data_json") or {}
         start_cmd = data.get("start_command") or ""
         port = (data.get("preview") or {}).get("port")
+        stack_spec = get_runtime_stack((proj.get("policy_json") or {}).get("runtime_stack"))
         try:
-            info = engine.sandbox.start_preview(project_id=project_id, start_command=start_cmd, port=port)
+            info = engine.sandbox.start_preview(
+                project_id=project_id,
+                start_command=start_cmd,
+                port=port,
+                image=stack_spec.sandbox_image,
+            )
         except Exception as exc:
             raise HTTPException(500, f"Không thể khởi chạy Docker Preview: {exc}") from exc
         store.add_event(
@@ -528,6 +544,17 @@ def create_workspace_router(store: CoreStore, engine: OrchestrationEngine) -> AP
             info,
         )
         return info
+
+    @router.get("/projects/{project_id}/qa-evidence/{filename}")
+    def get_qa_evidence(project_id: str, filename: str):
+        require_project(project_id)
+        if not re.fullmatch(r"[A-Za-z0-9._-]+\.png", filename):
+            raise HTTPException(400, "Tên tệp ảnh bằng chứng QA không hợp lệ")
+        ev_dir = (engine.workspace_mgr.project_dir(project_id) / ".qa_evidence").resolve()
+        target = (ev_dir / filename).resolve()
+        if not str(target).startswith(str(ev_dir)) or not target.exists() or not target.is_file():
+            raise HTTPException(404, "Không tìm thấy ảnh bằng chứng QA")
+        return Response(content=target.read_bytes(), media_type="image/png")
 
     @router.post("/projects/{project_id}/preview/stop")
     def preview_stop(project_id: str):

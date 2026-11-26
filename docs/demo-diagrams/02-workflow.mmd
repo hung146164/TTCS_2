@@ -1,0 +1,25 @@
+---
+title: Quy trình phát triển sản phẩm
+config: {"theme": "base", "themeVariables": {"fontFamily": "Arial", "fontSize": "17px", "lineColor": "#64748b"}, "flowchart": {"nodeSpacing": 28, "rankSpacing": 28, "wrappingWidth": 180, "htmlLabels": true, "curve": "basis"}, "sequence": {"actorMargin": 25, "diagramMarginX": 15, "messageMargin": 20, "noteMargin": 8}, "er": {"fontSize": 16, "entityPadding": 12, "layoutDirection": "LR"}}
+---
+flowchart LR
+ IN("<span style='font-size:38px'>💬</span><br/>Yêu cầu") --> BA("<span style='font-size:38px'>📝</span><br/>BA")
+ BA --> G1{"Duyệt 1"}
+ G1 --> AR("<span style='font-size:38px'>📐</span><br/>Architect")
+ AR --> G2{"Duyệt 2"}
+ G2 --> CO("<span style='font-size:38px'>💻</span><br/>Coding")
+ CO --> QA("<span style='font-size:38px'>🧪</span><br/>QA")
+ QA --> G3{"Review 3"}
+ G3 --> DE("<span style='font-size:38px'>📦</span><br/>Deploy")
+ DE --> OUT("<span style='font-size:38px'>🌐</span><br/>Preview + ZIP")
+ QA -. "Sửa lỗi" .-> CO
+ BA -. "Làm rõ" .-> IN
+classDef ui fill:#f1f5f9,stroke:#94a3b8,color:#0f172a,stroke-width:2px
+classDef engine fill:#f5f3ff,stroke:#a78bfa,color:#4c1d95,stroke-width:2px
+classDef store fill:#eff6ff,stroke:#60a5fa,color:#1e3a8a,stroke-width:2px
+classDef worker fill:#ecfdf5,stroke:#34d399,color:#065f46,stroke-width:2px
+classDef external fill:#fff7ed,stroke:#fdba74,color:#9a3412,stroke-width:2px
+
+ class IN,OUT ui
+ class BA,AR,CO,QA,DE engine
+ class G1,G2,G3 worker
