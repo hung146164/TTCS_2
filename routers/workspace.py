@@ -19,6 +19,8 @@ class ProjectCreate(BaseModel):
     workspace_path: str = Field(default="", max_length=500)
     verify_command: str = Field(default="", max_length=500)
     description: str = Field(min_length=1, max_length=6000)
+    oversight_mode: str = Field(default="steer", max_length=24)
+    policy_json: dict[str, Any] | None = None
 
 
 class ProjectUpdate(BaseModel):
@@ -26,6 +28,8 @@ class ProjectUpdate(BaseModel):
     workspace_path: str | None = Field(default=None, max_length=500)
     verify_command: str | None = Field(default=None, max_length=500)
     description: str | None = Field(default=None, max_length=6000)
+    oversight_mode: str | None = Field(default=None, max_length=24)
+    policy_json: dict[str, Any] | None = None
 
 
 class EvidenceCreate(BaseModel):
@@ -148,6 +152,8 @@ def create_workspace_router(store: CoreStore, engine: OrchestrationEngine) -> AP
             workspace_path=ws,
             verify_command=body.verify_command,
             description=body.description,
+            oversight_mode=body.oversight_mode,
+            policy_json=body.policy_json,
         )
         store.add_evidence(proj["id"], kind="User Brief", title="Mô tả mục tiêu ban đầu", content=body.description)
         store.add_message(proj["id"], sender="user", role="User", content=body.description)
@@ -164,10 +170,22 @@ def create_workspace_router(store: CoreStore, engine: OrchestrationEngine) -> AP
     @router.patch("/projects/{project_id}")
     def update_project(project_id: str, body: ProjectUpdate):
         require_project(project_id)
-        updates = {k: v.strip() for k, v in body.model_dump(exclude_none=True).items()}
+        raw = body.model_dump(exclude_none=True)
+        updates: dict[str, Any] = {}
+        for k, v in raw.items():
+            updates[k] = v.strip() if isinstance(v, str) else v
         if not updates:
             return require_project(project_id)
-        return store.update_project(project_id, **updates)
+        updated = store.update_project(project_id, **updates)
+        if "oversight_mode" in updates or "policy_json" in updates:
+            store.add_event(
+                project_id,
+                "User",
+                "project.policy_updated",
+                f"Cập nhật chế độ tự chủ ({updated['oversight_mode']}) & chính sách vận hành",
+                {"oversight_mode": updated["oversight_mode"], "policy_json": updated["policy_json"]},
+            )
+        return updated
 
     @router.get("/projects/{project_id}")
     def get_project_snapshot(project_id: str):
@@ -180,6 +198,7 @@ def create_workspace_router(store: CoreStore, engine: OrchestrationEngine) -> AP
             "objections": store.list_objections(project_id),
             "jobs": store.list_jobs(project_id),
             "events": store.list_events(project_id, limit=150),
+            "telemetry": store.get_project_telemetry(project_id),
         }
 
     @router.delete("/projects/{project_id}")

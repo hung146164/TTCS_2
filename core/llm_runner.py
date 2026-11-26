@@ -42,6 +42,30 @@ def _build_structured_prompt(system_prompt: str, user_prompt: str, output_type: 
     return "\n".join(parts)
 
 
+def _normalize_usage(raw: dict[str, Any] | None) -> dict[str, int]:
+    if not isinstance(raw, dict):
+        return {"input_tokens": 0, "output_tokens": 0, "thinking_tokens": 0, "total_tokens": 0}
+    in_tok = int(raw.get("input_tokens") or raw.get("prompt_tokens") or raw.get("promptTokenCount") or 0)
+    out_tok = int(raw.get("output_tokens") or raw.get("completion_tokens") or raw.get("candidatesTokenCount") or 0)
+    think_tok = int(raw.get("thinking_tokens") or raw.get("thoughtsTokenCount") or 0)
+    tot_tok = int(raw.get("total_tokens") or raw.get("totalTokenCount") or (in_tok + out_tok + think_tok))
+    return {
+        "input_tokens": max(0, in_tok),
+        "output_tokens": max(0, out_tok),
+        "thinking_tokens": max(0, think_tok),
+        "total_tokens": max(0, tot_tok),
+    }
+
+
+def _merge_usage(a: dict[str, int], b: dict[str, int]) -> dict[str, int]:
+    return {
+        "input_tokens": int(a.get("input_tokens", 0)) + int(b.get("input_tokens", 0)),
+        "output_tokens": int(a.get("output_tokens", 0)) + int(b.get("output_tokens", 0)),
+        "thinking_tokens": int(a.get("thinking_tokens", 0)) + int(b.get("thinking_tokens", 0)),
+        "total_tokens": int(a.get("total_tokens", 0)) + int(b.get("total_tokens", 0)),
+    }
+
+
 async def _call_api_provider(
     *,
     provider: str,
@@ -52,7 +76,7 @@ async def _call_api_provider(
     user_prompt: str,
     timeout_seconds: int,
     json_mode: bool = True,
-) -> str:
+) -> tuple[str, dict[str, int]]:
     headers: dict[str, str] = {}
     url = endpoint.rstrip("/") + "/chat/completions"
     payload: dict[str, Any] = {
@@ -106,28 +130,32 @@ async def _call_api_provider(
         data = response.json()
 
     if provider == "openai":
+        usage = _normalize_usage(data.get("usage"))
         if isinstance(data.get("output_text"), str) and data["output_text"].strip():
-            return data["output_text"]
+            return data["output_text"], usage
         chunks: list[str] = []
         for item in data.get("output") or []:
             for part in item.get("content") or []:
                 if isinstance(part.get("text"), str):
                     chunks.append(part["text"])
-        return "\n".join(chunks)
+        return "\n".join(chunks), usage
     if provider == "anthropic":
+        usage = _normalize_usage(data.get("usage"))
         return "\n".join(
             part.get("text", "") for part in (data.get("content") or []) if part.get("type") == "text"
-        )
+        ), usage
     if provider == "gemini":
+        usage = _normalize_usage(data.get("usageMetadata"))
         candidates = data.get("candidates") or []
         if not candidates:
             raise RuntimeError("Gemini không trả về candidate nào")
         parts = (candidates[0].get("content") or {}).get("parts") or []
-        return "\n".join(p.get("text", "") for p in parts if isinstance(p.get("text"), str))
+        return "\n".join(p.get("text", "") for p in parts if isinstance(p.get("text"), str)), usage
+    usage = _normalize_usage(data.get("usage"))
     choices = data.get("choices") or []
     if not choices:
         raise RuntimeError("Provider không trả về choices nào")
-    return str((choices[0].get("message") or {}).get("content") or "")
+    return str((choices[0].get("message") or {}).get("content") or ""), usage
 
 
 class RoleLLMRunner:
@@ -199,6 +227,7 @@ class RoleLLMRunner:
 
         repair_note = ""
         last_error: Exception | None = None
+        acc_usage = _normalize_usage(None)
         for attempt in range(2):
             full_prompt = _build_structured_prompt(system_prompt, user_prompt, output_type, repair_note)
             try:
@@ -218,13 +247,14 @@ class RoleLLMRunner:
                         body = res.json()
                     raw_text = str(body.get("text") or "")
                     used_model = str(body.get("model") or model or "CLI default")
+                    acc_usage = _merge_usage(acc_usage, _normalize_usage(body.get("usage")))
                 elif provider in ("openai", "gemini", "anthropic", "groq", "compatible"):
                     schema_user = (
                         f"{user_prompt}\n\nTrả về DUY NHẤT 1 đối tượng JSON hợp lệ khớp JSON Schema:\n"
                         f"{compact_schema(output_type)}"
                         + (f"\n\nLần trước lỗi schema, hãy sửa lại toàn bộ JSON:\n{repair_note}" if repair_note else "")
                     )
-                    raw_text = await _call_api_provider(
+                    raw_text, call_usage = await _call_api_provider(
                         provider=provider,
                         endpoint=endpoint,
                         model=model,
@@ -234,13 +264,14 @@ class RoleLLMRunner:
                         timeout_seconds=timeout_seconds,
                     )
                     used_model = model
+                    acc_usage = _merge_usage(acc_usage, call_usage)
                 else:
                     raise RuntimeError(
                         f"Kết nối {conn_name} dùng loại {provider} không hỗ trợ chạy trong Docker. Hãy dùng Worker được quản lý hoặc API."
                     )
 
                 parsed = parse_model_json(output_type, raw_text)
-                return parsed, {"connection_name": conn_name, "provider": provider, "model": used_model}
+                return parsed, {"connection_name": conn_name, "provider": provider, "model": used_model, "usage": acc_usage, "llm_calls": attempt + 1}
             except Exception as exc:
                 last_error = exc
                 err_str = str(exc)
@@ -297,8 +328,9 @@ class RoleLLMRunner:
                     body = res.json()
                 raw_text = str(body.get("text") or "")
                 used_model = str(body.get("model") or model or "CLI default")
+                usage = _normalize_usage(body.get("usage"))
             elif provider in ("openai", "gemini", "anthropic", "groq", "compatible"):
-                raw_text = await _call_api_provider(
+                raw_text, usage = await _call_api_provider(
                     provider=provider,
                     endpoint=endpoint,
                     model=model,
@@ -315,4 +347,4 @@ class RoleLLMRunner:
                 )
             if not raw_text.strip():
                 raise ValueError("Model trả về nội dung rỗng")
-            return raw_text, {"connection_name": conn_name, "provider": provider, "model": used_model}
+            return raw_text, {"connection_name": conn_name, "provider": provider, "model": used_model, "usage": usage, "llm_calls": 1}

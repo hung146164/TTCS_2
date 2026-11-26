@@ -473,7 +473,14 @@ async def run_prompt(body: RunTask):
             if process.returncode != 0 or not isinstance(parsed, dict) or parsed.get('status') != 'SUCCESS':
                 err_msg = str(parsed.get('error') or parsed.get('response') or stderr.decode(errors='replace')) if isinstance(parsed, dict) else raw
                 raise HTTPException(502, 'Antigravity lỗi thực thi: ' + safe_cli_text(err_msg))
-            return {'status': 'ok', 'text': str(parsed.get('response') or ''), 'model': body.model, 'provider': provider, 'duration_s': elapsed}
+            raw_usage = parsed.get('usage') if isinstance(parsed.get('usage'), dict) else {}
+            usage = {
+                'input_tokens': int(raw_usage.get('input_tokens') or 0),
+                'output_tokens': int(raw_usage.get('output_tokens') or 0),
+                'thinking_tokens': int(raw_usage.get('thinking_tokens') or 0),
+                'total_tokens': int(raw_usage.get('total_tokens') or 0),
+            }
+            return {'status': 'ok', 'text': str(parsed.get('response') or ''), 'model': body.model, 'provider': provider, 'duration_s': elapsed, 'usage': usage}
 
         text = captured_last.strip() or stdout.decode(errors='replace').strip()
         if process.returncode != 0 or not text:

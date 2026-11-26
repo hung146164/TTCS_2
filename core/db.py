@@ -25,10 +25,49 @@ from sqlalchemy import (
     delete,
     desc,
     insert,
+    inspect,
     select,
+    text,
     update,
 )
 from sqlalchemy.engine import Engine
+
+VALID_OVERSIGHT_MODES = ("steer", "semi_auto", "autonomous")
+
+DEFAULT_PROJECT_POLICY: dict[str, Any] = {
+    "network_install": "block",       # allow | require_approval | block
+    "auto_merge_main": "allow",       # allow | require_approval
+    "max_coding_autofix_rounds": 2,   # 0..3
+    "max_qa_bugfix_cycles": 1,        # 0..2
+    "allow_browser_qa": "allow",      # allow | block
+}
+
+
+def normalize_oversight_mode(mode: str | None) -> str:
+    val = (mode or "steer").strip().lower()
+    return val if val in VALID_OVERSIGHT_MODES else "steer"
+
+
+def normalize_policy(raw: dict[str, Any] | None) -> dict[str, Any]:
+    merged = dict(DEFAULT_PROJECT_POLICY)
+    if isinstance(raw, dict):
+        if raw.get("network_install") in ("allow", "require_approval", "block"):
+            merged["network_install"] = raw["network_install"]
+        if raw.get("auto_merge_main") in ("allow", "require_approval"):
+            merged["auto_merge_main"] = raw["auto_merge_main"]
+        if raw.get("allow_browser_qa") in ("allow", "block"):
+            merged["allow_browser_qa"] = raw["allow_browser_qa"]
+        if "max_coding_autofix_rounds" in raw:
+            try:
+                merged["max_coding_autofix_rounds"] = max(0, min(3, int(raw["max_coding_autofix_rounds"])))
+            except (TypeError, ValueError):
+                pass
+        if "max_qa_bugfix_cycles" in raw:
+            try:
+                merged["max_qa_bugfix_cycles"] = max(0, min(2, int(raw["max_qa_bugfix_cycles"])))
+            except (TypeError, ValueError):
+                pass
+    return merged
 
 
 def utc_now() -> datetime:
@@ -54,6 +93,8 @@ projects = Table(
     Column("status", String(40), nullable=False, default="active"),
     Column("paused", Boolean, nullable=False, default=False),
     Column("tech_constraints", Text, nullable=False, default=""),
+    Column("oversight_mode", String(24), nullable=False, default="steer"),
+    Column("policy_json", JSON, nullable=False, default=dict),
     Column("created_at", DateTime(timezone=True), nullable=False),
     Column("updated_at", DateTime(timezone=True), nullable=False),
 )
@@ -135,6 +176,7 @@ execution_jobs = Table(
     Column("status", String(24), nullable=False, default="pending", index=True),  # pending|running|blocked|completed|failed
     Column("payload_json", JSON, nullable=False, default=dict),
     Column("result_json", JSON, nullable=True),
+    Column("metrics_json", JSON, nullable=False, default=dict),
     Column("worker_name", String(120), nullable=False, default=""),
     Column("model_used", String(160), nullable=False, default=""),
     Column("attempt", Integer, nullable=False, default=0),
@@ -162,6 +204,24 @@ domain_events = Table(
 )
 
 
+def _ensure_schema_migrations(engine: Engine) -> None:
+    """Safely add new v2 columns to existing PostgreSQL / SQLite databases without losing data."""
+    insp = inspect(engine)
+    is_pg = engine.dialect.name == "postgresql"
+    json_default = "'{}'::json" if is_pg else "'{}'"
+    with engine.begin() as conn:
+        if insp.has_table("projects"):
+            p_cols = {c["name"] for c in insp.get_columns("projects")}
+            if "oversight_mode" not in p_cols:
+                conn.execute(text("ALTER TABLE projects ADD COLUMN oversight_mode VARCHAR(24) NOT NULL DEFAULT 'steer'"))
+            if "policy_json" not in p_cols:
+                conn.execute(text(f"ALTER TABLE projects ADD COLUMN policy_json JSON NOT NULL DEFAULT {json_default}"))
+        if insp.has_table("execution_jobs"):
+            j_cols = {c["name"] for c in insp.get_columns("execution_jobs")}
+            if "metrics_json" not in j_cols:
+                conn.execute(text(f"ALTER TABLE execution_jobs ADD COLUMN metrics_json JSON NOT NULL DEFAULT {json_default}"))
+
+
 def build_engine(default_sqlite_path: Path) -> Engine:
     url = os.environ.get("DATABASE_URL", "").strip()
     if not url:
@@ -175,6 +235,7 @@ def build_engine(default_sqlite_path: Path) -> Engine:
         while True:
             try:
                 metadata.create_all(engine)
+                _ensure_schema_migrations(engine)
                 break
             except Exception:
                 if time.monotonic() >= deadline:
@@ -182,6 +243,7 @@ def build_engine(default_sqlite_path: Path) -> Engine:
                 time.sleep(0.6)
     else:
         metadata.create_all(engine)
+        _ensure_schema_migrations(engine)
     return engine
 
 
@@ -219,9 +281,13 @@ class CoreStore:
         workspace_path: str,
         verify_command: str,
         description: str,
+        oversight_mode: str = "steer",
+        policy_json: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         now = utc_now()
         pid = new_id()
+        mode = normalize_oversight_mode(oversight_mode)
+        policy = normalize_policy(policy_json)
         with self.engine.begin() as conn:
             conn.execute(
                 insert(projects).values(
@@ -235,6 +301,8 @@ class CoreStore:
                     status="active",
                     paused=False,
                     tech_constraints="",
+                    oversight_mode=mode,
+                    policy_json=policy,
                     created_at=now,
                     updated_at=now,
                 )
@@ -244,12 +312,20 @@ class CoreStore:
                 pid,
                 "User",
                 "project.created",
-                f"Khởi tạo dự án: {name.strip()}",
-                {"product_type": product_type, "workspace_path": workspace_path},
+                f"Khởi tạo dự án: {name.strip()} (chế độ {mode})",
+                {"product_type": product_type, "workspace_path": workspace_path, "oversight_mode": mode},
             )
         return self.get_project(pid)  # type: ignore[return-value]
 
     def update_project(self, project_id: str, **fields: Any) -> dict[str, Any] | None:
+        if "oversight_mode" in fields:
+            fields["oversight_mode"] = normalize_oversight_mode(fields["oversight_mode"])
+        if "policy_json" in fields:
+            existing = self.get_project(project_id)
+            base = dict((existing or {}).get("policy_json") or DEFAULT_PROJECT_POLICY)
+            if isinstance(fields["policy_json"], dict):
+                base.update(fields["policy_json"])
+            fields["policy_json"] = normalize_policy(base)
         fields["updated_at"] = utc_now()
         with self.engine.begin() as conn:
             conn.execute(update(projects).where(projects.c.id == project_id).values(**fields))
@@ -728,8 +804,12 @@ class CoreStore:
         worker_name: str,
         model_used: str,
         result: dict[str, Any],
+        metrics: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         now = utc_now()
+        clean_metrics = dict(metrics or {})
+        if "duration_s" not in clean_metrics and isinstance(result, dict) and "duration_s" in result:
+            clean_metrics["duration_s"] = result["duration_s"]
         with self.engine.begin() as conn:
             row = conn.execute(select(execution_jobs).where(execution_jobs.c.id == job_id)).mappings().first()
             if not row:
@@ -742,6 +822,7 @@ class CoreStore:
                     worker_name=worker_name,
                     model_used=model_used,
                     result_json=result,
+                    metrics_json=clean_metrics,
                     lease_token=None,
                     lease_expires_at=None,
                     finished_at=now,
@@ -754,10 +835,84 @@ class CoreStore:
                 row["role"],
                 "job.completed",
                 f"Hoàn tất {row['task_id']} ({worker_name or row['role']})",
-                {"job_id": job_id, "task_id": row["task_id"], "worker": worker_name, "model": model_used},
+                {
+                    "job_id": job_id,
+                    "task_id": row["task_id"],
+                    "worker": worker_name,
+                    "model": model_used,
+                    "metrics": clean_metrics,
+                },
             )
             updated = conn.execute(select(execution_jobs).where(execution_jobs.c.id == job_id)).mappings().first()
             return self._ser_row(updated)
+
+    def get_project_telemetry(self, project_id: str) -> dict[str, Any]:
+        """Aggregate token, latency, and first-pass metrics overall and per role."""
+        roles_order = ("PM", "BA", "Architect", "Coding", "QA", "Deploy")
+        by_role: dict[str, dict[str, Any]] = {
+            r: {
+                "role": r,
+                "jobs": 0,
+                "completed": 0,
+                "failed": 0,
+                "first_pass": 0,
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "thinking_tokens": 0,
+                "total_tokens": 0,
+                "duration_s": 0.0,
+            }
+            for r in roles_order
+        }
+        totals = {
+            "jobs": 0,
+            "completed": 0,
+            "failed": 0,
+            "first_pass": 0,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "thinking_tokens": 0,
+            "total_tokens": 0,
+            "duration_s": 0.0,
+        }
+        with self.engine.begin() as conn:
+            rows = conn.execute(
+                select(execution_jobs).where(execution_jobs.c.project_id == project_id)
+            ).mappings().all()
+        for r in rows:
+            role = r["role"] if r["role"] in by_role else "PM"
+            bucket = by_role[role]
+            m = r["metrics_json"] or {}
+            res = r["result_json"] or {}
+            dur = float(m.get("duration_s") or res.get("duration_s") or 0.0)
+            in_tok = int(m.get("input_tokens") or 0)
+            out_tok = int(m.get("output_tokens") or 0)
+            think_tok = int(m.get("thinking_tokens") or 0)
+            tot_tok = int(m.get("total_tokens") or (in_tok + out_tok))
+
+            for target in (bucket, totals):
+                target["jobs"] += 1
+                if r["status"] == "completed":
+                    target["completed"] += 1
+                    if int(r["attempt"] or 1) == 1:
+                        target["first_pass"] += 1
+                elif r["status"] in ("failed", "blocked"):
+                    target["failed"] += 1
+                target["input_tokens"] += in_tok
+                target["output_tokens"] += out_tok
+                target["thinking_tokens"] += think_tok
+                target["total_tokens"] += tot_tok
+                target["duration_s"] = round(target["duration_s"] + dur, 1)
+
+        role_rows = []
+        for r in roles_order:
+            b = by_role[r]
+            b["avg_duration_s"] = round(b["duration_s"] / b["completed"], 1) if b["completed"] else 0.0
+            b["first_pass_rate"] = round(100.0 * b["first_pass"] / b["completed"], 1) if b["completed"] else 0.0
+            role_rows.append(b)
+        totals["avg_duration_s"] = round(totals["duration_s"] / totals["completed"], 1) if totals["completed"] else 0.0
+        totals["first_pass_rate"] = round(100.0 * totals["first_pass"] / totals["completed"], 1) if totals["completed"] else 0.0
+        return {"totals": totals, "by_role": role_rows}
 
     def fail_job(self, job_id: str, *, error: str, worker_name: str = "", block: bool = False) -> dict[str, Any] | None:
         now = utc_now()
@@ -858,7 +1013,10 @@ class CoreStore:
 
     @staticmethod
     def _ser_project(row: Any) -> dict[str, Any]:
-        return CoreStore._ser_row(row)
+        out = CoreStore._ser_row(row)
+        out["oversight_mode"] = normalize_oversight_mode(out.get("oversight_mode"))
+        out["policy_json"] = normalize_policy(out.get("policy_json"))
+        return out
 
     @staticmethod
     def _ser_row(row: Any) -> dict[str, Any]:

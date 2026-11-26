@@ -292,6 +292,7 @@ $('#newProjectForm').onsubmit = async (e) => {
       body: JSON.stringify({
         name: $('#newProjName').value.trim(),
         product_type: $('#newProjType').value,
+        oversight_mode: $('#newProjOversight')?.value || 'steer',
         workspace_path: $('#newProjPath').value.trim(),
         description: $('#newProjBrief').value.trim(),
       })
@@ -331,6 +332,55 @@ function renderStageBar() {
     </div>`;
   }).join('');
 }
+
+function syncGovernanceControls(proj) {
+  const mode = proj?.oversight_mode || 'steer';
+  const pol = proj?.policy_json || {};
+  const sel = $('#oversightQuickSelect');
+  if (sel) {
+    sel.disabled = !proj;
+    sel.value = mode;
+    sel.className = 'mode-select mode-' + mode;
+  }
+  if ($('#polNetworkInstall')) $('#polNetworkInstall').value = pol.network_install || 'block';
+  if ($('#polAutoMerge')) $('#polAutoMerge').value = pol.auto_merge_main || 'allow';
+  if ($('#polCodingAutofix')) $('#polCodingAutofix').value = String(pol.max_coding_autofix_rounds ?? 2);
+  if ($('#polQaCycles')) $('#polQaCycles').value = String(pol.max_qa_bugfix_cycles ?? 1);
+  if ($('#polBrowserQa')) $('#polBrowserQa').value = pol.allow_browser_qa || 'allow';
+  if ($('#savePolicyBtn')) $('#savePolicyBtn').disabled = !proj;
+}
+
+$('#oversightQuickSelect')?.addEventListener('change', async () => {
+  if (!snapshot) return;
+  const mode = $('#oversightQuickSelect').value;
+  try {
+    await api(`projects/${snapshot.project.id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ oversight_mode: mode })
+    });
+    await loadProjectSnapshot(snapshot.project.id, false);
+    toast(`Đã chuyển chế độ tự chủ sang ${mode}`);
+  } catch (err) { toast(err.message); }
+});
+
+$('#savePolicyBtn')?.addEventListener('click', async () => {
+  if (!snapshot) return;
+  try {
+    const policy_json = {
+      network_install: $('#polNetworkInstall').value,
+      auto_merge_main: $('#polAutoMerge').value,
+      max_coding_autofix_rounds: Number($('#polCodingAutofix').value),
+      max_qa_bugfix_cycles: Number($('#polQaCycles').value),
+      allow_browser_qa: $('#polBrowserQa').value,
+    };
+    await api(`projects/${snapshot.project.id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ policy_json })
+    });
+    await loadProjectSnapshot(snapshot.project.id, false);
+    toast('Đã lưu chính sách vận hành');
+  } catch (err) { toast(err.message); }
+});
 
 function renderEvidenceList() {
   const list = snapshot?.evidence || [];
@@ -606,6 +656,7 @@ function renderWorkspace(opts = {}) {
   $('#projectDesc').textContent = proj.description;
   $('#projectWorkspace').textContent = proj.workspace_path || '—';
   $('#projectVerify').textContent = proj.verify_command || 'Chưa cấu hình';
+  syncGovernanceControls(proj);
   renderEvidenceList();
 
   feed.innerHTML = snapshot.messages.map((m) => {
@@ -1608,7 +1659,71 @@ function openJobModal(job) {
 
 $('#jobDialog')?.addEventListener('close', () => { openJobModalId = null; });
 
+function fmtTokens(n) {
+  const num = Number(n || 0);
+  if (!num) return '0';
+  if (num >= 1_000_000) return (num / 1_000_000).toFixed(2) + 'M';
+  if (num >= 1_000) return (num / 1_000).toFixed(1) + 'k';
+  return String(num);
+}
+
+function renderTelemetryPanel() {
+  const host = $('#telemetryPanel');
+  if (!host) return;
+  const tel = snapshot?.telemetry;
+  if (!tel || !tel.totals || !tel.totals.jobs) {
+    host.innerHTML = '';
+    return;
+  }
+  const t = tel.totals;
+  const activeRoles = (tel.by_role || []).filter((r) => r.jobs > 0);
+  host.innerHTML = `
+    <div class="telemetry-panel">
+      <div class="kpi-strip">
+        <div class="kpi-card">
+          <small>Tổng Token đã dùng</small>
+          <strong>${esc(fmtTokens(t.total_tokens))}</strong>
+          <span>In ${esc(fmtTokens(t.input_tokens))} · Out ${esc(fmtTokens(t.output_tokens))}${t.thinking_tokens ? ' · Think ' + esc(fmtTokens(t.thinking_tokens)) : ''}</span>
+        </div>
+        <div class="kpi-card">
+          <small>Tổng thời gian xử lý AI</small>
+          <strong>${esc(t.duration_s)}s</strong>
+          <span>Trung bình ${esc(t.avg_duration_s)}s / ticket</span>
+        </div>
+        <div class="kpi-card">
+          <small>Tỉ lệ đạt lần đầu (First-Pass)</small>
+          <strong>${esc(t.first_pass_rate)}%</strong>
+          <span>${t.first_pass}/${t.completed} ticket hoàn tất ngay lần 1</span>
+        </div>
+        <div class="kpi-card">
+          <small>Chế độ tự chủ hiện tại</small>
+          <strong>${esc(snapshot.project.oversight_mode || 'steer')}</strong>
+          <span>Hoàn tất ${t.completed}/${t.jobs} · Lỗi ${t.failed}</span>
+        </div>
+      </div>
+      ${activeRoles.length ? `
+        <details class="card-surface" style="padding:10px 14px">
+          <summary style="cursor:pointer;font-size:12.5px;font-weight:600">Chi tiết Token &amp; Hiệu suất theo 6 vai trò (${activeRoles.length} phòng ban đã chạy)</summary>
+          <table class="clean-table" style="margin-top:10px">
+            <thead><tr><th>Vai trò</th><th>Ticket (Pass/Lỗi)</th><th>Tokens (In / Out / Think)</th><th>Tổng thời gian</th><th>TB / ticket</th><th>First-Pass</th></tr></thead>
+            <tbody>${activeRoles.map((r) => `
+              <tr>
+                <td><strong>${esc(r.role)}</strong></td>
+                <td>${r.completed}/${r.jobs}${r.failed ? ` <span class="tag danger">${r.failed} lỗi</span>` : ''}</td>
+                <td><code>${esc(fmtTokens(r.total_tokens))}</code> <span class="muted">(${esc(fmtTokens(r.input_tokens))} / ${esc(fmtTokens(r.output_tokens))}${r.thinking_tokens ? ' / ' + esc(fmtTokens(r.thinking_tokens)) : ''})</span></td>
+                <td>${esc(r.duration_s)}s</td>
+                <td class="muted">${esc(r.avg_duration_s)}s</td>
+                <td><span class="tag ${r.first_pass_rate >= 80 ? 'ok' : 'warn'}">${esc(r.first_pass_rate)}%</span></td>
+              </tr>`).join('')}
+            </tbody>
+          </table>
+        </details>` : ''}
+    </div>
+  `;
+}
+
 function renderBoard() {
+  renderTelemetryPanel();
   const paused = Boolean(snapshot?.project?.paused);
   const jobs = snapshot?.jobs || [];
   $('#togglePauseJobsBtn').textContent = paused ? 'Tiếp tục' : 'Tạm dừng';
@@ -1631,9 +1746,13 @@ function renderBoard() {
     container.innerHTML = `
       <div class="job-list">
         <div class="job-row head">
-          <span>ID</span><span>Vai trò</span><span>Công việc</span><span class="hide-md">Worker / Model</span><span>Trạng thái</span><span></span>
+          <span>ID</span><span>Vai trò</span><span>Công việc</span><span class="hide-md">Worker / Model / Token</span><span>Trạng thái</span><span></span>
         </div>
-        ${jobs.map((j) => `
+        ${jobs.map((j) => {
+          const m = j.metrics_json || {};
+          const tok = m.total_tokens ? ` · ${fmtTokens(m.total_tokens)} tok` : '';
+          const dur = (m.duration_s || j.result_json?.duration_s) ? ` · ${m.duration_s || j.result_json?.duration_s}s` : '';
+          return `
           <div class="job-row">
             <code>${esc(j.task_id)}</code>
             <span class="muted">${esc(j.role)}</span>
@@ -1641,15 +1760,15 @@ function renderBoard() {
               <strong style="display:block;font-weight:550">${esc(j.title)}</strong>
               ${j.last_error ? `<div class="error-detail" style="margin-top:2px">${esc(j.last_error.slice(0, 180))}</div>` : ''}
             </div>
-            <span class="muted hide-md">${esc(j.worker_name || '—')}${j.model_used ? ' · ' + esc(j.model_used) : ''}</span>
+            <span class="muted hide-md">${esc(j.worker_name || '—')}${j.model_used ? ' · ' + esc(j.model_used) : ''}${esc(tok)}${esc(dur)}</span>
             <span class="status-indicator">${statusDot(j.status)}<span>${esc(j.status)}${j.status === 'running' ? ' · ' + elapsedSince(j.started_at) : ''}</span></span>
             <div style="display:flex;gap:4px;justify-content:flex-end">
               ${['pending', 'running'].includes(j.status) ? `<button class="btn sm ghost-danger" type="button" data-job-cancel="${esc(j.id)}">Hủy</button>` : ''}
               ${['failed', 'blocked'].includes(j.status) ? `<button class="btn sm" type="button" data-job-retry="${esc(j.id)}">Thử lại</button>` : ''}
               <button class="btn sm ghost" type="button" data-job-view="${esc(j.id)}">Chi tiết</button>
             </div>
-          </div>
-        `).join('')}
+          </div>`;
+        }).join('')}
       </div>`;
   } else {
     const cols = [

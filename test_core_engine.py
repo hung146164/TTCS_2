@@ -703,3 +703,129 @@ def test_end_to_end_stage3_coding_stage4_qa_stage5_deploy_preview(tmp_path):
     dl = client.get(f"/api/projects/{pid}/workspace/download")
     assert dl.status_code == 200 and dl.content[:2] == b"PK"
     assert client.post(f"/api/projects/{pid}/preview/stop").json()["running"] is False
+
+
+def test_phase1_autonomous_oversight_policy_and_telemetry(tmp_path):
+    from core.contracts import (
+        CodingTaskResponseEnvelope,
+        DeployResponseEnvelope,
+        FRCheckItem,
+        FileChangeItem,
+        QAResponseEnvelope,
+    )
+
+    pm_reply = PMTurnResult(intent="dispatch_ba", reply_to_user="Giao BA ngay.")
+    ba_reply = BAResponseEnvelope(
+        summary="Requirement v1 sạch 100%",
+        requirement=RequirementArtifact(
+            product_type="web_app",
+            problem_statement="App Todo local",
+            requirements=[RequirementItem(id="FR-01", priority="P0", title="Thêm task", acceptance_criteria=["AC-01: POST /tasks 200"])],
+            diagrams=[MermaidDiagram(id="f1", title="Flow", kind="flowchart", source="flowchart TD\n  A[Start] --> B[End]")],
+        ),
+    )
+    arch_reply = ArchitectResponseEnvelope(
+        summary="Thiết kế FastAPI + SQLite",
+        adr=ADRArtifact(
+            stack_summary="FastAPI + SQLite",
+            architecture_style="Modular",
+            decisions=[ArchitectureDecisionItem(id="ADR-01", title="FastAPI", decision="Use FastAPI", rationale="Fast")],
+            diagrams=[
+                MermaidDiagram(
+                    id="system-architecture",
+                    title="Arch",
+                    kind="flowchart",
+                    source='flowchart TD\n  subgraph L1["1. UI"]\n    UI["Web"]\n  end\n  subgraph L2["2. API"]\n    API["FastAPI"]\n  end\n  UI --> API',
+                ),
+            ],
+        ),
+        interface_contract=InterfaceContractArtifact(),
+        task_plan=TaskPlanArtifact(
+            tasks=[TaskContractItem(id="T-01", title="Core", objective="Init", requirement_ids=["FR-01"], allowed_files=["app.py"], verify_commands=["pytest"])]
+        ),
+    )
+    code_reply = CodingTaskResponseEnvelope(
+        summary="Đã viết app.py",
+        files_to_write=[FileChangeItem(path="app.py", content="from fastapi import FastAPI\napp = FastAPI()\n")],
+    )
+    qa_reply = QAResponseEnvelope(summary="QA PASS", passed=True, fr_checks=[FRCheckItem(fr_id="FR-01", status="pass", evidence="OK")])
+    deploy_reply = DeployResponseEnvelope(
+        summary="Chạy local port 8000",
+        stack_runtime="Python 3.12",
+        start_command="uvicorn app:app --host 0.0.0.0 --port 8000",
+        dockerfile="FROM python:3.12-slim\n",
+        compose_yaml="services:\n  app:\n    build: .\n",
+    )
+
+    class TelemetryRunner(FakeRunner):
+        async def invoke_json(self, *, role, system_prompt, user_prompt, output_type, timeout_seconds=150):
+            meta = {
+                "connection_name": f"Mock-{role}",
+                "provider": "managed",
+                "model": f"model-{role.lower()}",
+                "usage": {"input_tokens": 1000, "output_tokens": 400, "thinking_tokens": 100, "total_tokens": 1500},
+                "llm_calls": 1,
+            }
+            if role == "PM":
+                return pm_reply, meta
+            if role == "BA":
+                return ba_reply, meta
+            if role == "Architect":
+                return arch_reply, meta
+            if role == "Coding":
+                return code_reply, meta
+            if role == "QA":
+                return qa_reply, meta
+            if role == "Deploy":
+                return deploy_reply, meta
+            raise RoleNotAssignedError(role)
+
+    # Sandbox fails first 2 verify calls with DIFFERENT error messages, passes on 3rd (verifies max_coding_autofix_rounds=2!)
+    class MultiFailSandbox(FakeSandbox):
+        def run_verify(self, *, project_id, workdir_rel, commands, timeout_seconds=90):
+            self.verify_calls.append({"n": len(self.verify_calls) + 1})
+            if len(self.verify_calls) == 1:
+                return {"ok": False, "exit_code": 1, "logs": "ImportError: foo", "duration_s": 0.1, "mode": "docker_sandbox"}
+            if len(self.verify_calls) == 2:
+                return {"ok": False, "exit_code": 1, "logs": "AssertionError: bar", "duration_s": 0.1, "mode": "docker_sandbox"}
+            return {"ok": True, "exit_code": 0, "logs": "1 passed", "duration_s": 0.1, "mode": "docker_sandbox"}
+
+    sandbox = MultiFailSandbox()
+    client, store, engine = _make_app(tmp_path, TelemetryRunner(pm_reply, ba_reply), sandbox=sandbox)
+    created = client.post(
+        "/api/projects",
+        json={
+            "name": "Auto App",
+            "description": "App chạy chế độ autonomous",
+            "oversight_mode": "autonomous",
+            "policy_json": {"max_coding_autofix_rounds": 2, "network_install": "allow"},
+        },
+    ).json()
+    pid = created["project"]["id"]
+    assert created["project"]["oversight_mode"] == "autonomous"
+    assert created["project"]["policy_json"]["network_install"] == "allow"
+    assert created["project"]["policy_json"]["max_coding_autofix_rounds"] == 2
+
+    # Run all 6 roles end-to-end with ZERO manual gate clicks!
+    for _ in range(10):
+        ran = asyncio.run(engine.process_one_now())
+        if not ran:
+            break
+
+    snap = client.get(f"/api/projects/{pid}").json()
+    assert snap["project"]["stage"] == 5
+    # 3 verify calls during Coding (initial + 2 autofix rounds) + 1 verify call during QA = 4
+    assert len(sandbox.verify_calls) == 4
+    tel = snap["telemetry"]
+    assert tel["totals"]["completed"] == 6  # PM, BA, Architect, Coding, QA, Deploy
+    # PM(1500) + BA(1500) + Arch(1500) + Coding(3*1500=4500) + QA(1500) + Deploy(1500) = 12000 tokens!
+    assert tel["totals"]["total_tokens"] == 12000
+    assert tel["totals"]["first_pass_rate"] == 100.0
+    coding_stats = next(r for r in tel["by_role"] if r["role"] == "Coding")
+    assert coding_stats["total_tokens"] == 4500
+
+    # Verify PATCH policy update persists & logs event
+    upd = client.patch(f"/api/projects/{pid}", json={"oversight_mode": "steer", "policy_json": {"max_coding_autofix_rounds": 3}}).json()
+    assert upd["oversight_mode"] == "steer"
+    assert upd["policy_json"]["max_coding_autofix_rounds"] == 3
+    assert upd["policy_json"]["network_install"] == "allow"  # preserved existing policy key!

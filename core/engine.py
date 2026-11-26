@@ -144,6 +144,29 @@ def _is_quota_error(message: str) -> bool:
     return any(k in low for k in ("usage limit", "rate limit", "quota", "http 429", "too many requests", "insufficient_quota"))
 
 
+def _merge_usage(a: dict[str, Any] | None, b: dict[str, Any] | None) -> dict[str, int]:
+    aa = a if isinstance(a, dict) else {}
+    bb = b if isinstance(b, dict) else {}
+    return {
+        "input_tokens": int(aa.get("input_tokens") or 0) + int(bb.get("input_tokens") or 0),
+        "output_tokens": int(aa.get("output_tokens") or 0) + int(bb.get("output_tokens") or 0),
+        "thinking_tokens": int(aa.get("thinking_tokens") or 0) + int(bb.get("thinking_tokens") or 0),
+        "total_tokens": int(aa.get("total_tokens") or 0) + int(bb.get("total_tokens") or 0),
+    }
+
+
+def _build_metrics(meta: dict[str, Any], duration_s: float, *, extra: dict[str, Any] | None = None, usage_override: dict[str, int] | None = None) -> dict[str, Any]:
+    usage = usage_override if usage_override is not None else _merge_usage(meta.get("usage"), None)
+    out: dict[str, Any] = {
+        "duration_s": round(float(duration_s), 1),
+        "llm_calls": int(meta.get("llm_calls") or 1),
+        **usage,
+    }
+    if extra:
+        out.update(extra)
+    return out
+
+
 class OrchestrationEngine:
     """Consumes `execution_jobs` asynchronously and advances the PM/BA/Architect/Coding/QA/Deploy state machine."""
 
@@ -490,6 +513,7 @@ class OrchestrationEngine:
             worker_name=meta["connection_name"],
             model_used=meta["model"],
             result={**pm_result.model_dump(mode="json"), "duration_s": elapsed},
+            metrics=_build_metrics(meta, elapsed),
         )
 
     async def _run_ba_job(self, job: dict[str, Any]) -> None:
@@ -567,6 +591,10 @@ class OrchestrationEngine:
             actions.append(f"objection.escalated({obj['code']})")
 
         blocking_q = validation["blocking_questions"]
+        has_blocking_obj = bool(envelope.objection and envelope.objection.severity == "blocking")
+        mode = proj.get("oversight_mode", "steer")
+        auto_gate1 = mode in ("semi_auto", "autonomous") and not blocking_q and not has_blocking_obj
+
         summary_lines = [
             f"Phòng **BA** ({meta['connection_name']} · `{meta['model']}` · {elapsed}s) đã hoàn tất **Requirement v{saved['version']}**.",
             "",
@@ -581,6 +609,27 @@ class OrchestrationEngine:
                 hint = f" *(gợi ý: {q['suggested_default']})*" if q.get("suggested_default") else ""
                 summary_lines.append(f"- `{q['id']}`: {q['question']}{hint}")
             actions.append("clarify_blocking_questions()")
+        elif auto_gate1:
+            self.store.approve_artifact(project_id, "requirement")
+            default_tech = proj["tech_constraints"] or "Python FastAPI + SQLite + Web UI nhẹ (chạy mượt trong Docker Sandbox)"
+            self.store.update_project(project_id, stage=max(2, proj["stage"]), tech_constraints=default_tech)
+            actions.append(f"gate.auto_approved(GATE-1, mode={mode})")
+            if not self.store.has_active_job(project_id, "Architect"):
+                seq_num = len(self.store.list_jobs(project_id)) + 1
+                prev_adr = self.store.get_latest_artifact(project_id, "adr")
+                adr_ver = (prev_adr["version"] + 1) if prev_adr else 1
+                arch_job = self.store.enqueue_job(
+                    project_id,
+                    task_id=f"ARCH-{seq_num:02d}",
+                    role="Architect",
+                    title=f"Thiết kế ADR + Interface Contract + Task DAG v{adr_ver}",
+                    payload={"kind": "design_architecture", "focus_points": []},
+                )
+                actions.append(f"dispatch.architect({arch_job['task_id']})")
+                self.notify()
+            summary_lines.append(
+                f"- Chế độ **`{mode}`**: Validator đạt 100%, không còn câu hỏi chặn → **Tự động duyệt Cổng #1** và chuyển ngay sang phòng **Architect**."
+            )
         else:
             summary_lines.append("- Validator đạt 100%, không còn câu hỏi chặn. Mời bạn xem hồ sơ và bấm **Duyệt Nghiệp vụ (Cổng #1)**.")
             actions.append("gate.opened(GATE-1)")
@@ -597,6 +646,7 @@ class OrchestrationEngine:
             worker_name=meta["connection_name"],
             model_used=meta["model"],
             result={"artifact_id": saved["id"], "version": saved["version"], "validation": validation, "duration_s": elapsed},
+            metrics=_build_metrics(meta, elapsed),
         )
 
     async def _run_architect_job(self, job: dict[str, Any]) -> None:
@@ -776,7 +826,32 @@ class OrchestrationEngine:
                 actions.append(f"objection.escalated({obj['code']})")
                 objection_note = f"\n\n⚠️ **Architect có gửi kèm phiếu phản biện `{obj['code']}` (`{obj['target_ref']}`)** — mời bạn chọn Option A/B ở thẻ bên dưới trước khi chốt Cổng #2."
 
-        actions.append("gate.opened(GATE-2)")
+        has_new_blocking_obj = bool(
+            envelope.objection
+            and envelope.objection.severity == "blocking"
+            and not any(o["target_ref"] == envelope.objection.target_ref for o in resolved_objs)
+        )
+        mode = proj.get("oversight_mode", "steer")
+        auto_gate2 = mode == "autonomous" and not has_new_blocking_obj
+
+        if auto_gate2:
+            for k in ("adr", "api_contract", "task_contract"):
+                self.store.approve_artifact(project_id, k)
+            self.store.update_project(project_id, stage=3)
+            self.workspace_mgr.ensure_repo(project_id, proj["name"])
+            actions.append("gate.auto_approved(GATE-2, mode=autonomous)")
+            first_code_job = self.enqueue_next_coding_task(project_id)
+            if first_code_job:
+                actions.append(f"dispatch.coding({first_code_job['task_id']})")
+            gate_line = (
+                f"Chế độ **`autonomous`**: Thiết kế đạt chuẩn → **Tự động chốt Cổng #2**, khởi tạo Git Workspace và giao gói đầu tiên **`{first_code_job['task_id']}`** cho phòng **Coding**."
+                if first_code_job
+                else "Chế độ **`autonomous`**: Đã tự động chốt Cổng #2 sang Giai đoạn 3."
+            )
+        else:
+            actions.append("gate.opened(GATE-2)")
+            gate_line = "Mời bạn xem sơ đồ kiến trúc, ERD & Wave DAG ở Tab **Hồ sơ & Sơ đồ**, rồi bấm **Chốt Thiết kế & Bắt đầu Code (Cổng #2)**."
+
         summary_lines = [
             f"Phòng **Architect** ({meta['connection_name']} · `{meta['model']}` · {elapsed}s) đã hoàn tất trọn bộ thiết kế **Giai đoạn 2**:",
             "",
@@ -787,7 +862,7 @@ class OrchestrationEngine:
             f"- **Độ phủ Requirement**: **{validation['fr_coverage_percent']}% FR**" + (f" *(cảnh báo: {', '.join(validation['uncovered_frs'])})*" if validation["uncovered_frs"] else " (đầy đủ 100%)."),
             objection_note,
             "",
-            "Mời bạn xem sơ đồ kiến trúc, ERD & Wave DAG ở Tab **Hồ sơ & Sơ đồ**, rồi bấm **Chốt Thiết kế & Bắt đầu Code (Cổng #2)**.",
+            gate_line,
         ]
 
         self.store.add_message(
@@ -808,6 +883,7 @@ class OrchestrationEngine:
                 "validation": validation,
                 "duration_s": elapsed,
             },
+            metrics=_build_metrics(meta, elapsed),
         )
 
     # ---------- Stage 3: Coding (Git Worktree + Scope Guard + Docker Sandbox) ----------
@@ -991,12 +1067,20 @@ class OrchestrationEngine:
         else:
             context["current_task"] = task_info
 
+        policy = proj.get("policy_json") or {}
+        max_autofix = max(0, min(3, int(policy.get("max_coding_autofix_rounds", 2))))
+        acc_usage = _merge_usage(None, None)
+        llm_calls = 0
+        autofix_rounds_used = 0
+
         try:
             self._emit_progress(project_id, job, f"1/5 Đã tạo Git Worktree cô lập (.worktrees/{task_id}) · Đang gọi AI Coding sinh mã nguồn…")
             code_res, meta = await self._invoke_coding(
                 user_prompt=json.dumps(context, ensure_ascii=False, indent=2),
                 timeout_seconds=240,
             )
+            acc_usage = _merge_usage(acc_usage, meta.get("usage"))
+            llm_calls += int(meta.get("llm_calls") or 1)
 
             files_payload = [f.model_dump(mode="json") for f in code_res.files_to_write]
             if not files_payload and not code_res.files_to_delete:
@@ -1032,36 +1116,53 @@ class OrchestrationEngine:
                 timeout_seconds=90,
             )
 
-            # Bounded 1-pass auto-fix right inside the same worktree if Docker Sandbox verification fails
-            if not sandbox_res["ok"]:
+            # Policy-bounded multi-round auto-fix inside the same worktree + Stagnation Guard
+            prev_err_sig = ""
+            for fix_round in range(1, max_autofix + 1):
+                if sandbox_res["ok"]:
+                    break
+                cur_err_sig = (sandbox_res["logs"] or "").strip()[-400:]
+                if fix_round > 1 and cur_err_sig and cur_err_sig == prev_err_sig:
+                    self._emit_progress(
+                        project_id,
+                        job,
+                        f"4/5 Stagnation Guard: lỗi lặp lại y hệt ở vòng tự sửa {fix_round}/{max_autofix} — dừng sớm tránh tốn quota.",
+                    )
+                    break
+                prev_err_sig = cur_err_sig
+                autofix_rounds_used = fix_round
+
                 self._emit_progress(
                     project_id,
                     job,
-                    f"4/5 Docker Sandbox báo lỗi (exit {sandbox_res['exit_code']}) — đang gửi traceback cho AI Coding tự sửa 1 lượt…",
+                    f"4/5 Docker Sandbox báo lỗi (exit {sandbox_res['exit_code']}) — tự sửa vòng {fix_round}/{max_autofix}…",
                     sandbox_res["logs"][-4000:],
                 )
                 self.store.add_event(
                     project_id,
                     "Coding",
                     "coding.sandbox_retry",
-                    f"Docker Sandbox báo lỗi ở {task_id} (exit {sandbox_res['exit_code']}) — yêu cầu Coding tự sửa 1 lượt",
-                    {"job_id": job["id"], "task_id": job["task_id"], "exit_code": sandbox_res["exit_code"], "logs": sandbox_res["logs"][-2000:]},
+                    f"Docker Sandbox báo lỗi ở {task_id} (exit {sandbox_res['exit_code']}) — Coding tự sửa vòng {fix_round}/{max_autofix}",
+                    {"job_id": job["id"], "task_id": job["task_id"], "round": fix_round, "exit_code": sandbox_res["exit_code"], "logs": sandbox_res["logs"][-2000:]},
                 )
                 fix_context = {
                     **context,
                     "previous_summary": code_res.summary,
                     "previous_written_files": [f.path for f in code_res.files_to_write],
+                    "autofix_round": fix_round,
                     "sandbox_failure": {
                         "commands": verify_cmds,
                         "exit_code": sandbox_res["exit_code"],
                         "logs": sandbox_res["logs"][-5000:],
                     },
-                    "instruction": "Hãy sửa lỗi dựa trên log Docker Sandbox ở trên và trả lại toàn bộ tệp tin cần cập nhật để verify đạt 100%.",
+                    "instruction": "Hãy sửa lỗi dựa trên log Docker Sandbox ở trên và chỉ cần trả lại các tệp tin cần cập nhật để verify đạt 100%.",
                 }
                 fix_res, meta = await self._invoke_coding(
                     user_prompt=json.dumps(fix_context, ensure_ascii=False, indent=2),
                     timeout_seconds=240,
                 )
+                acc_usage = _merge_usage(acc_usage, meta.get("usage"))
+                llm_calls += int(meta.get("llm_calls") or 1)
                 if fix_res.files_to_write or fix_res.files_to_delete:
                     await asyncio.to_thread(
                         self.workspace_mgr.apply_changes,
@@ -1076,7 +1177,7 @@ class OrchestrationEngine:
                     self._emit_progress(
                         project_id,
                         job,
-                        f"4.5/5 Đã áp dụng bản sửa ({len(fix_res.files_to_write)} tệp) — chạy lại Docker Sandbox verify…",
+                        f"4.5/5 Đã áp dụng bản sửa vòng {fix_round}/{max_autofix} ({len(fix_res.files_to_write)} tệp) — chạy lại Docker Sandbox verify…",
                     )
                     sandbox_res = await asyncio.to_thread(
                         self.sandbox.run_verify,
@@ -1085,6 +1186,8 @@ class OrchestrationEngine:
                         commands=verify_cmds,
                         timeout_seconds=90,
                     )
+                else:
+                    break
 
             if not sandbox_res["ok"]:
                 self._emit_progress(project_id, job, f"Verify thất bại (exit {sandbox_res['exit_code']})", sandbox_res["logs"][-4000:])
@@ -1240,6 +1343,12 @@ class OrchestrationEngine:
                 "sandbox": sandbox_res,
                 "duration_s": elapsed,
             },
+            metrics=_build_metrics(
+                meta,
+                elapsed,
+                usage_override=acc_usage,
+                extra={"llm_calls": llm_calls, "autofix_rounds": autofix_rounds_used},
+            ),
         )
 
     # ---------- Stage 4: QA (Independent Docker Sandbox Verification + Bug Tickets) ----------
@@ -1377,7 +1486,51 @@ class OrchestrationEngine:
             actions.append(f"artifact.created(bug_ticket@v{saved_bugs['version']})")
 
         self.store.update_project(project_id, stage=max(4, proj["stage"]))
-        actions.append("gate.opened(GATE-3)")
+        mode = proj.get("oversight_mode", "steer")
+        policy = proj.get("policy_json") or {}
+        max_qa_cycles = max(0, min(2, int(policy.get("max_qa_bugfix_cycles", 1))))
+        prior_bugfixes = sum(1 for j in self.store.list_jobs(project_id) if j["task_id"].startswith("BUGFIX-"))
+
+        gate3_note = ""
+        if effective_passed and mode in ("semi_auto", "autonomous"):
+            self.store.approve_artifact(project_id, "test_result")
+            self.store.update_project(project_id, stage=5)
+            actions.append(f"gate.auto_approved(GATE-3, mode={mode})")
+            if not self.store.has_active_job(project_id, "Deploy"):
+                seq_num = len(self.store.list_jobs(project_id)) + 1
+                dep_job = self.store.enqueue_job(
+                    project_id,
+                    task_id=f"DEPLOY-{seq_num:02d}",
+                    role="Deploy",
+                    title="Đóng gói Deployment Manifest & Khởi chạy ứng dụng trong Docker Local Preview",
+                    payload={"kind": "deploy_local"},
+                )
+                actions.append(f"dispatch.deploy({dep_job['task_id']})")
+                self.notify()
+            gate3_note = f"Chế độ **`{mode}`**: QA PASS → **Tự động duyệt Cổng #3** và chuyển ngay sang phòng **Deploy** bật bản chạy thử Docker!"
+        elif not effective_passed and mode == "autonomous" and prior_bugfixes < max_qa_cycles and not self.store.has_active_job(project_id, "Coding"):
+            seq_num = len(self.store.list_jobs(project_id)) + 1
+            bf_job = self.store.enqueue_job(
+                project_id,
+                task_id=f"BUGFIX-{seq_num:02d}",
+                role="Coding",
+                title=f"Tự động sửa {len(qa_res.bugs) or 1} lỗi từ QA (vòng {prior_bugfixes + 1}/{max_qa_cycles})",
+                payload={
+                    "kind": "fix_bugs",
+                    "bugs": [b.model_dump(mode="json") for b in qa_res.bugs],
+                    "qa_logs": sandbox_res["logs"][-4000:],
+                },
+            )
+            actions.append(f"auto_bugfix({bf_job['task_id']})")
+            self.notify()
+            gate3_note = f"Chế độ **`autonomous`**: Phát hiện lỗi QA → **Tự động giao Coding sửa Bug (`{bf_job['task_id']}`, vòng {prior_bugfixes + 1}/{max_qa_cycles})** rồi kiểm thử lại."
+        else:
+            actions.append("gate.opened(GATE-3)")
+            gate3_note = (
+                "Mời bạn xem chi tiết ở Tab **Hồ sơ & Sơ đồ → Test Result**, rồi bấm **Duyệt QA & Chạy thử trong Docker (Cổng #3)**."
+                if effective_passed
+                else "Bạn có thể bấm **Giao Coding sửa Bug** ở thẻ bên dưới để tự động vá lỗi và test lại, hoặc vẫn duyệt sang Bàn giao để chạy thử."
+            )
 
         verdict_txt = "✅ **ĐẠT (PASS)**" if effective_passed else f"⚠️ **CẦN SỬA ({len(qa_res.bugs)} lỗi / Sandbox {'PASS' if sandbox_res['ok'] else 'FAIL'})**"
         self.store.add_message(
@@ -1387,11 +1540,7 @@ class OrchestrationEngine:
             content=(
                 f"Phòng **QA** ({meta['connection_name']} · `{meta['model']}` · {elapsed}s) đã kiểm thử xong trong Docker Sandbox — Kết quả: {verdict_txt}\n\n"
                 f"{qa_res.summary}\n\n"
-                + (
-                    "Mời bạn xem chi tiết ở Tab **Hồ sơ & Sơ đồ → Test Result**, rồi bấm **Duyệt QA & Chạy thử trong Docker (Cổng #3)**."
-                    if effective_passed
-                    else "Bạn có thể bấm **Giao Coding sửa Bug** ở thẻ bên dưới để tự động vá lỗi và test lại, hoặc vẫn duyệt sang Bàn giao để chạy thử."
-                )
+                f"{gate3_note}"
             ),
             actions=actions,
         )
@@ -1400,6 +1549,7 @@ class OrchestrationEngine:
             worker_name=meta["connection_name"],
             model_used=meta["model"],
             result={"passed": effective_passed, "bug_count": len(qa_res.bugs), "sandbox": sandbox_res, "duration_s": elapsed},
+            metrics=_build_metrics(meta, elapsed),
         )
 
     # ---------- Stage 5: Deploy (Manifest + Live Local Docker Preview) ----------
@@ -1538,4 +1688,5 @@ class OrchestrationEngine:
             worker_name=meta["connection_name"],
             model_used=meta["model"],
             result={"deployment_version": saved_dep["version"], "preview": preview_info, "duration_s": elapsed},
+            metrics=_build_metrics(meta, elapsed),
         )
