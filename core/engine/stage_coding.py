@@ -1,0 +1,832 @@
+"""
+Domain: Stage 3 (Coding in isolated Git Worktree, Agentic CLI, Scope Guard, Autofix & Bugfix).
+Public: CodingStageMixin (_run_coding_job, enqueue_next_coding_task, _normalize_flutter_verify_commands)
+Depends: core.contracts, core.docker_sandbox, core.workspace_git, core.runtime_stacks, core.engine.prompts
+CalledBy: core.engine.dispatcher.OrchestrationEngine.process_job
+"""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import re
+import time
+from pathlib import Path
+from typing import Any
+
+from ..contracts import (
+    CodingTaskResponseEnvelope,
+    parse_coding_response,
+)
+from ..llm_runner import AgenticNotSupportedError, RoleLLMRunner
+from ..runtime_stacks import get_runtime_stack
+from .helpers import _build_metrics, _merge_usage
+from .prompts import CODING_AGENTIC_PROMPT, CODING_SYSTEM_PROMPT
+
+
+class CodingStageMixin:
+    @staticmethod
+    def _normalize_flutter_verify_commands(commands: list[str]) -> list[str]:
+        out: list[str] = []
+        for raw in commands or []:
+            c = (raw or "").strip()
+            if not c:
+                continue
+            if re.match(r"^flutter\s+analyze\b", c):
+                if "--no-pub" not in c:
+                    c += " --no-pub"
+                if "--no-fatal-infos" not in c:
+                    c += " --no-fatal-infos"
+            elif re.match(r"^flutter\s+test\b", c):
+                if "--no-pub" not in c:
+                    c += " --no-pub"
+            out.append(c)
+        return out or ["flutter analyze --no-pub --no-fatal-infos", "flutter test --no-pub"]
+
+    async def _invoke_coding(self, *, user_prompt: str, timeout_seconds: int = 240) -> tuple[CodingTaskResponseEnvelope, dict[str, str]]:
+        # Support test mocks that override invoke_json without overriding invoke_text
+        if type(self.runner).invoke_text is RoleLLMRunner.invoke_text and type(self.runner).invoke_json is not RoleLLMRunner.invoke_json:
+            return await self.runner.invoke_json(
+                role="Coding",
+                system_prompt=CODING_SYSTEM_PROMPT,
+                user_prompt=user_prompt,
+                output_type=CodingTaskResponseEnvelope,
+                timeout_seconds=timeout_seconds,
+            )
+        last_err: Exception | None = None
+        prompt = user_prompt
+        for attempt in range(2):
+            raw_text, meta = await self.runner.invoke_text(
+                role="Coding",
+                system_prompt=CODING_SYSTEM_PROMPT,
+                user_prompt=prompt,
+                timeout_seconds=timeout_seconds,
+            )
+            try:
+                return parse_coding_response(raw_text), meta
+            except Exception as exc:
+                last_err = exc
+                if attempt == 0:
+                    prompt = (
+                        f"{user_prompt}\n\n--- REPAIR ---\n"
+                        f"Định dạng trước không đọc được ({exc}). Hãy trả lời ĐÚNG các khối "
+                        "`<<<SUMMARY>>>...<<<END_SUMMARY>>>` và `<<<FILE:path>>>...<<<END_FILE>>>`, KHÔNG gọi tool ngoài."
+                    )
+                    continue
+                raise RuntimeError(f"Coding không trả về đúng định dạng khối tệp: {last_err}") from exc
+        raise RuntimeError(f"Coding thất bại: {last_err}")
+
+    def _completed_coding_task_ids(self, project_id: str) -> set[str]:
+        src_art = self.store.get_latest_artifact(project_id, "source_code")
+        done: set[str] = set()
+        if src_art:
+            for item in (src_art.get("data_json") or {}).get("completed_tasks") or []:
+                if item.get("task_id"):
+                    done.add(str(item["task_id"]))
+        return done
+
+    def enqueue_next_coding_task(self, project_id: str, *, exclude_job_id: str | None = None) -> dict[str, Any] | None:
+        """Schedule the next ready Coding task in Wave/dependency order (1 active coding job per project)."""
+        if self.store.has_active_job(project_id, "Coding", exclude_job_id=exclude_job_id):
+            return None
+        task_art = self.store.get_latest_artifact(project_id, "task_contract")
+        if not task_art:
+            return None
+        tasks = list((task_art.get("data_json") or {}).get("tasks") or [])
+        if not tasks:
+            return None
+
+        done = self._completed_coding_task_ids(project_id)
+        ordered = sorted(tasks, key=lambda t: (int(t.get("wave") or 1), str(t.get("id") or "")))
+        for t in ordered:
+            tid = str(t.get("id") or "")
+            if not tid or tid in done:
+                continue
+            deps = set(t.get("depends_on") or [])
+            if deps <= done:
+                job = self.store.enqueue_job(
+                    project_id,
+                    task_id=f"CODE-{tid}",
+                    role="Coding",
+                    title=f"Thi công {tid}: {t.get('title', '')}",
+                    wave=int(t.get("wave") or 1),
+                    payload={"kind": "code_task", "task_id": tid, "task": t},
+                )
+                self.notify()
+                return job
+        return None
+
+    def _extract_traceback_files(self, logs: str, project_files: list[str]) -> list[str]:
+        """Find existing project files referenced in pytest/Python/Node failure tracebacks for controlled patch escalation."""
+        if not logs or not project_files:
+            return []
+        found: list[str] = []
+        for f in project_files:
+            if f in logs and f not in found:
+                found.append(f)
+        return found[:6]
+
+    def _detect_web_start_command(self, project_id: str, file_tree: list[str], dep_art: dict[str, Any] | None = None) -> str:
+        if dep_art:
+            cmd = str((dep_art.get("data_json") or {}).get("start_command") or "").strip()
+            if cmd:
+                return cmd
+        if "app/main.py" in file_tree:
+            return "uvicorn app.main:app --host 127.0.0.1 --port 8000"
+        if "backend/main.py" in file_tree:
+            return "uvicorn backend.main:app --host 127.0.0.1 --port 8000"
+        if "main.py" in file_tree:
+            return "uvicorn main:app --host 127.0.0.1 --port 8000"
+        if "package.json" in file_tree:
+            return "PORT=8000 npm start"
+        return ""
+
+    def _extract_template_routes(self, project_id: str) -> list[str]:
+        """Deterministically extract internal `<a href="/...">` routes from HTML templates for QA audit."""
+        repo = self.workspace_mgr.project_dir(project_id)
+        routes: list[str] = ["/"]
+        if not repo.exists():
+            return routes
+        for p in sorted(repo.rglob("*.html")):
+            if any(part in (".git", ".worktrees", "node_modules", ".venv") for part in p.parts):
+                continue
+            try:
+                txt = p.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            for m in re.finditer(r'href=["\'](/[^"\'#?{]+)', txt):
+                href = m.group(1).strip()
+                if href.startswith("/static/") or href.startswith("/api/"):
+                    continue
+                if href not in routes and len(routes) < 15:
+                    routes.append(href)
+        return routes
+
+    async def _maybe_run_dependency_install(
+        self,
+        *,
+        project_id: str,
+        job: dict[str, Any],
+        worktree_dir: Path,
+        rel_workdir: str,
+        policy: dict[str, Any],
+        stack_image: str,
+    ) -> dict[str, Any] | None:
+        """Phase 3: Run 2-phase controlled network install if dependency manifests changed and policy allows."""
+        mode = str(policy.get("network_install") or "block")
+        req_file = worktree_dir / "requirements.txt"
+        pkg_file = worktree_dir / "package.json"
+        pub_file = worktree_dir / "pubspec.yaml"
+        if not req_file.exists() and not pkg_file.exists() and not pub_file.exists():
+            return None
+
+        hasher = hashlib.sha256()
+        install_cmds: list[str] = []
+        safe_pid = re.sub(r"[^A-Za-z0-9._-]", "_", project_id)
+        if req_file.exists():
+            raw_req = req_file.read_text(encoding="utf-8", errors="replace")
+            hasher.update(raw_req.encode("utf-8"))
+            if raw_req.strip():
+                install_cmds.append(
+                    f"mkdir -p /workspaces/{safe_pid}/.py_deps && pip install --no-cache-dir --upgrade --target /workspaces/{safe_pid}/.py_deps -r requirements.txt"
+                )
+        if pkg_file.exists():
+            raw_pkg = pkg_file.read_text(encoding="utf-8", errors="replace")
+            hasher.update(raw_pkg.encode("utf-8"))
+            if raw_pkg.strip():
+                install_cmds.append("npm install --no-audit --no-fund")
+        if pub_file.exists():
+            raw_pub = pub_file.read_text(encoding="utf-8", errors="replace")
+            hasher.update(raw_pub.encode("utf-8"))
+            if raw_pub.strip():
+                install_cmds.append("flutter pub get")
+
+        if not install_cmds:
+            return None
+
+        manifest_hash = hasher.hexdigest()[:16]
+        marker = self.workspace_mgr.project_dir(project_id) / ".deps_hash"
+        if marker.exists() and marker.read_text(encoding="utf-8", errors="replace").strip() == manifest_hash:
+            return None
+
+        if mode == "block":
+            return None
+        if mode == "require_approval":
+            self.store.add_event(
+                project_id,
+                "Coding",
+                "policy.network_install_blocked",
+                "Phát hiện requirements.txt/package.json mới nhưng Policy đang đặt `require_approval` — bỏ qua pha cài mạng và chạy thẳng offline.",
+                {"job_id": job["id"], "manifest_hash": manifest_hash},
+            )
+            return None
+
+        if not self.sandbox.enabled or not hasattr(self.sandbox, "run_install"):
+            return None
+
+        self._emit_progress(
+            project_id,
+            job,
+            f"2.5/5 Pha 1 (Network Install · {stack_image}): đang cài dependency trước khi khóa --network none…",
+        )
+        res = await asyncio.to_thread(
+            self.sandbox.run_install,
+            project_id=project_id,
+            workdir_rel=rel_workdir,
+            commands=install_cmds,
+            timeout_seconds=120,
+            image=stack_image,
+        )
+        self.store.add_event(
+            project_id,
+            "Coding",
+            "sandbox.network_install",
+            f"Pha cài gói mạng ({stack_image}): {'PASS' if res['ok'] else 'FAIL'} ({res['duration_s']}s)",
+            {"job_id": job["id"], "ok": res["ok"], "exit_code": res["exit_code"], "duration_s": res["duration_s"]},
+        )
+        if res["ok"]:
+            try:
+                marker.write_text(manifest_hash, encoding="utf-8")
+            except OSError:
+                pass
+        return res
+
+    async def _run_coding_job(self, job: dict[str, Any]) -> None:
+        started = time.monotonic()
+        project_id = job["project_id"]
+        proj = self.store.get_project(project_id)
+        if not proj:
+            self.store.fail_job(job["id"], error="Dự án không tồn tại", block=True)
+            return
+
+        payload = job.get("payload_json") or {}
+        is_bugfix = payload.get("kind") == "fix_bugs"
+        task_info = payload.get("task") or {}
+        task_id = str(payload.get("task_id") or job["task_id"])
+
+        req_art = self.store.get_latest_artifact(project_id, "requirement")
+        adr_art = self.store.get_latest_artifact(project_id, "adr")
+        api_art = self.store.get_latest_artifact(project_id, "api_contract")
+        task_art = self.store.get_latest_artifact(project_id, "task_contract")
+        bug_art = self.store.get_latest_artifact(project_id, "bug_ticket")
+        prev_src = self.store.get_latest_artifact(project_id, "source_code")
+
+        if not is_bugfix and (not task_art or not task_info):
+            self.store.fail_job(job["id"], error="Thiếu Task Contract để thi công", block=True)
+            return
+
+        policy = proj.get("policy_json") or {}
+        stack_spec = get_runtime_stack(policy.get("runtime_stack"))
+
+        # Phase Mobile: Auto-scaffold pre-warmed Flutter Android + Web skeleton once before Task 1
+        if stack_spec.supports_flutter and self.sandbox.enabled and hasattr(self.sandbox, "scaffold_flutter_project"):
+            repo_dir = self.workspace_mgr.ensure_repo(project_id, proj["name"])
+            if not (repo_dir / "pubspec.yaml").exists() or not (repo_dir / "android").exists():
+                self._emit_progress(project_id, job, "0.5/5 Khởi tạo khung Flutter 3 (Android + Web) chuẩn trong Sandbox Flutter…")
+                async with self._git_lock(project_id):
+                    scaf = await asyncio.to_thread(self.sandbox.scaffold_flutter_project, project_id=project_id)
+                    if scaf.get("ok"):
+                        await asyncio.to_thread(
+                            self.workspace_mgr.commit_direct,
+                            project_id,
+                            [],
+                            "chore: scaffold Flutter Android + Web project template",
+                        )
+
+        allowed_files = ["*"] if is_bugfix else list(task_info.get("allowed_files") or ["*"])
+        if stack_spec.supports_flutter:
+            default_verify = (
+                ["flutter analyze --no-pub", "flutter test --no-pub"]
+                if is_bugfix
+                else list(task_info.get("verify_commands") or ["flutter analyze --no-pub", "flutter test --no-pub"])
+            )
+        else:
+            default_verify = (
+                ["python3 -m compileall -q .", "pytest -q || true"]
+                if is_bugfix
+                else list(task_info.get("verify_commands") or ["python3 -m compileall -q ."])
+            )
+
+        async with self._git_lock(project_id):
+            wt_dir, rel_workdir = await asyncio.to_thread(
+                self.workspace_mgr.create_task_worktree,
+                project_id,
+                task_id,
+                proj["name"],
+            )
+            repo_snapshot = await asyncio.to_thread(self.workspace_mgr.get_repo_snapshot, project_id)
+
+        req_data = (req_art["data_json"] or {}) if req_art else {}
+        adr_data = (adr_art["data_json"] or {}) if adr_art else {}
+        api_data = (api_art["data_json"] or {}) if api_art else {}
+
+        # Scope-filter context strictly to this Task so prompts stay lean & reliable on all CLI/API models
+        task_fr_ids = set(task_info.get("requirement_ids") or [])
+        all_reqs = list(req_data.get("requirements") or [])
+        scoped_reqs = [r for r in all_reqs if r.get("id") in task_fr_ids] if (not is_bugfix and task_fr_ids) else all_reqs[:12]
+        all_eps = list(api_data.get("endpoints") or [])
+        scoped_eps = [
+            e for e in all_eps
+            if not task_fr_ids or not e.get("requirement_ids") or bool(set(e.get("requirement_ids") or []) & task_fr_ids)
+        ] if not is_bugfix else all_eps
+
+        compact_adr = {
+            "stack_summary": adr_data.get("stack_summary", ""),
+            "architecture_style": adr_data.get("architecture_style", ""),
+            "folder_structure": adr_data.get("folder_structure", []),
+            "security_rules": adr_data.get("security_rules", []),
+            "data_strategy": adr_data.get("data_strategy", ""),
+            "decisions": [
+                {"id": d.get("id"), "title": d.get("title"), "decision": d.get("decision")}
+                for d in (adr_data.get("decisions") or [])
+            ],
+        }
+        compact_api = {
+            "endpoints": scoped_eps[:25],
+            "data_entities": (api_data.get("data_entities") or [])[:20],
+            "events_or_jobs": (api_data.get("events_or_jobs") or [])[:12],
+        }
+
+        context: dict[str, Any] = {
+            "mode": "bugfix" if is_bugfix else "implement_task",
+            "project": {
+                "name": proj["name"],
+                "product_type": proj["product_type"],
+                "description": proj["description"][:1500],
+                "tech_constraints": proj["tech_constraints"],
+            },
+            "adr": compact_adr,
+            "interface_contract": compact_api,
+            "requirement_summary": {
+                "problem_statement": str(req_data.get("problem_statement", ""))[:1000],
+                "target_requirements": scoped_reqs,
+            },
+            "repo_snapshot": repo_snapshot,
+        }
+        if is_bugfix:
+            raw_bugs = (bug_art["data_json"] or {}).get("bugs", []) if bug_art else payload.get("bugs", [])
+            # Deduplicate & prioritize critical/high bugs so Bugfix prompts stay crisp and focused
+            dedup_bugs: list[dict[str, Any]] = []
+            seen_bug_titles: set[str] = set()
+            sev_rank = {"critical": 0, "high": 1, "medium": 2, "low": 3}
+            for b in sorted(raw_bugs, key=lambda x: sev_rank.get(str((x or {}).get("severity", "medium")).lower(), 2)):
+                if not isinstance(b, dict):
+                    continue
+                tkey = str(b.get("title") or "").strip().lower()
+                if not tkey or tkey in seen_bug_titles:
+                    continue
+                seen_bug_titles.add(tkey)
+                dedup_bugs.append(
+                    {
+                        "id": b.get("id"),
+                        "severity": b.get("severity"),
+                        "title": b.get("title"),
+                        "repro_steps": str(b.get("repro_steps") or "")[:300],
+                        "expected": str(b.get("expected") or "")[:240],
+                        "actual": str(b.get("actual") or "")[:400],
+                        "affected_files": b.get("affected_files") or [],
+                    }
+                )
+                if len(dedup_bugs) >= 10:
+                    break
+            context["bugs_to_fix"] = dedup_bugs
+            context["qa_logs"] = str(payload.get("qa_logs") or "")[-2500:]
+        else:
+            context["current_task"] = task_info
+
+        max_autofix = max(0, min(3, int(policy.get("max_coding_autofix_rounds", 2))))
+        acc_usage = _merge_usage(None, None)
+        llm_calls = 0
+        autofix_rounds_used = 0
+        patches_applied_total = 0
+        agentic_mode = False
+        agentic_turns = 0
+
+        if stack_spec.supports_flutter:
+            context["flutter_runtime_guidance"] = (
+                "Dự án đang dùng stack `flutter-mobile` (Flutter 3 + Material 3, Android APK + Web Preview). "
+                "Khung `android/`, `web/`, `pubspec.yaml` đã được scaffold sẵn — hãy tập trung viết mã Dart sạch đẹp trong `lib/` và widget test trong `test/`, "
+                "KHÔNG xóa thư mục `android/` hoặc `web/`, ưu tiên thư viện chuẩn Material 3 / Cupertino (không đòi tải gói mạng nếu `network_install=block`). "
+                "Lệnh `flutter analyze` và `flutter test` sẽ được Orchestrator chạy tự động ngay sau đó trong container `sandbox-flutter` chuyên biệt."
+            )
+
+        def _build_agentic_mission(extra_note: str = "") -> str:
+            brief_obj = {k: v for k, v in context.items() if k != "repo_snapshot"}
+            brief_obj["file_tree"] = repo_snapshot.get("file_tree") or []
+            brief_obj["verify_commands"] = default_verify
+            parts = [
+                CODING_AGENTIC_PROMPT.strip(),
+                "",
+                "--- NHIỆM VỤ CỤ THỂ TRONG WORKTREE NÀY ---",
+                json.dumps(brief_obj, ensure_ascii=False, indent=2),
+            ]
+            if extra_note:
+                parts.extend(["", "--- YÊU CẦU BỔ SUNG / LỖI CẦN VÁ NGAY ---", extra_note])
+            return "\n".join(parts)
+
+        try:
+            can_try_agentic = type(self.runner) is RoleLLMRunner or bool(getattr(self.runner, "supports_agentic", False))
+            if can_try_agentic:
+                self._emit_progress(
+                    project_id,
+                    job,
+                    f"1/5 Chế độ Agentic CLI thật trong Worktree (.worktrees/{task_id}) — AI tự đọc/sửa file & chạy test lặp nhiều bước…",
+                )
+                try:
+                    agentic_summary, meta = await self.runner.invoke_agentic_workspace(
+                        role="Coding",
+                        prompt=_build_agentic_mission(),
+                        workdir_rel=rel_workdir,
+                        timeout_seconds=360,
+                    )
+                    agentic_mode = True
+                    agentic_turns += int(meta.get("num_turns") or 1)
+                    acc_usage = _merge_usage(acc_usage, meta.get("usage"))
+                    llm_calls += int(meta.get("llm_calls") or 1)
+                    changed_now = await asyncio.to_thread(self.workspace_mgr.get_worktree_changed_files, wt_dir)
+                    code_res = CodingTaskResponseEnvelope(summary=agentic_summary[:1500])
+                    self._emit_progress(
+                        project_id,
+                        job,
+                        f"2/5 Agentic Coding ({meta['connection_name']} · {meta['model']} · {agentic_turns} lượt tool) đã chỉnh {len(changed_now)} tệp trong worktree",
+                        f"Files: {', '.join(changed_now[:12])}\nSummary: {agentic_summary[:1200]}",
+                    )
+                except AgenticNotSupportedError:
+                    agentic_mode = False
+
+            if not agentic_mode:
+                self._emit_progress(project_id, job, f"1/5 Đã tạo Git Worktree cô lập (.worktrees/{task_id}) · Đang gọi AI Coding sinh mã nguồn…")
+                code_res, meta = await self._invoke_coding(
+                    user_prompt=json.dumps(context, ensure_ascii=False, indent=2),
+                    timeout_seconds=240,
+                )
+                acc_usage = _merge_usage(acc_usage, meta.get("usage"))
+                llm_calls += int(meta.get("llm_calls") or 1)
+
+                files_payload = [f.model_dump(mode="json") for f in code_res.files_to_write]
+                patches_payload = [p.model_dump(mode="json") for p in code_res.patches]
+                if not files_payload and not patches_payload and not code_res.files_to_delete:
+                    raise RuntimeError("Coding AI không sinh tệp tin mã nguồn hay bản vá nào.")
+
+                file_names = ", ".join([f["path"] for f in files_payload[:6]] + [f"patch:{p['path']}" for p in patches_payload[:4]])
+                self._emit_progress(
+                    project_id,
+                    job,
+                    f"2/5 AI Coding ({meta['connection_name']} · {meta['model']}) trả về {len(files_payload)} tệp + {len(patches_payload)} bản vá — đang ghi vào worktree",
+                    f"Files: {file_names}\nSummary: {code_res.summary}",
+                )
+                if files_payload or code_res.files_to_delete:
+                    await asyncio.to_thread(
+                        self.workspace_mgr.apply_changes,
+                        wt_dir,
+                        allowed_files=allowed_files,
+                        files_to_write=files_payload,
+                        files_to_delete=code_res.files_to_delete,
+                        enforce_scope=not is_bugfix,
+                    )
+                if patches_payload:
+                    patch_out = await asyncio.to_thread(
+                        self.workspace_mgr.apply_patches,
+                        wt_dir,
+                        allowed_files=allowed_files,
+                        patches=patches_payload,
+                        enforce_scope=not is_bugfix,
+                    )
+                    patches_applied_total += len(patch_out["patched"])
+
+            # Phase 3: Optional 2-phase network dependency install before air-gapped verify
+            await self._maybe_run_dependency_install(
+                project_id=project_id,
+                job=job,
+                worktree_dir=wt_dir,
+                rel_workdir=rel_workdir,
+                policy=policy,
+                stack_image=stack_spec.sandbox_image,
+            )
+
+            verify_cmds = code_res.verify_commands_override or default_verify
+            if stack_spec.supports_flutter:
+                verify_cmds = self._normalize_flutter_verify_commands(verify_cmds)
+            verify_timeout = 180 if stack_spec.supports_flutter else 90
+            self._emit_progress(
+                project_id,
+                job,
+                f"3/5 Đang chạy kiểm thử chính thức trong Docker Sandbox (--network none · {stack_spec.id}): {' && '.join(verify_cmds)[:120]}",
+            )
+            sandbox_res = await asyncio.to_thread(
+                self.sandbox.run_verify,
+                project_id=project_id,
+                workdir_rel=rel_workdir,
+                commands=verify_cmds,
+                timeout_seconds=verify_timeout,
+                image=stack_spec.sandbox_image,
+            )
+
+            # Policy-bounded multi-round auto-fix (Agentic OR Targeted Patch) + Stagnation Guard + Anti-Test-Weakening Guard
+            baseline_tests = await asyncio.to_thread(self.workspace_mgr.count_test_cases, wt_dir)
+            prev_err_sig = ""
+            weakening_warning = ""
+            for fix_round in range(1, max_autofix + 1):
+                if sandbox_res["ok"]:
+                    break
+                cur_err_sig = (sandbox_res["logs"] or "").strip()[-400:]
+                if fix_round > 1 and cur_err_sig and cur_err_sig == prev_err_sig:
+                    self._emit_progress(
+                        project_id,
+                        job,
+                        f"4/5 Stagnation Guard: lỗi lặp lại y hệt ở vòng tự sửa {fix_round}/{max_autofix} — dừng sớm tránh tốn quota.",
+                    )
+                    break
+                prev_err_sig = cur_err_sig
+                autofix_rounds_used = fix_round
+
+                self._emit_progress(
+                    project_id,
+                    job,
+                    f"4/5 Docker Sandbox báo lỗi (exit {sandbox_res['exit_code']}) — tự sửa {'Agentic CLI' if agentic_mode else 'Targeted Patch'} vòng {fix_round}/{max_autofix}…",
+                    sandbox_res["logs"][-4000:],
+                )
+                self.store.add_event(
+                    project_id,
+                    "Coding",
+                    "coding.sandbox_retry",
+                    f"Docker Sandbox báo lỗi ở {task_id} (exit {sandbox_res['exit_code']}) — Coding tự sửa vòng {fix_round}/{max_autofix}",
+                    {"job_id": job["id"], "task_id": job["task_id"], "round": fix_round, "exit_code": sandbox_res["exit_code"], "logs": sandbox_res["logs"][-2000:]},
+                )
+
+                if agentic_mode:
+                    fix_note = (
+                        f"Lệnh verify chính thức (`{' && '.join(verify_cmds)}`) bị FAIL với exit_code={sandbox_res['exit_code']}.\n"
+                        f"Log lỗi:\n{sandbox_res['logs'][-4000:]}\n\n"
+                        "Hãy đọc file lỗi trong thư mục hiện tại, sửa tận gốc nguyên nhân và tự chạy lại lệnh verify cho tới khi PASS 100%. "
+                        "NGHIÊM CẤM xóa test hoặc làm yếu assertion!"
+                        + (f"\nCẢNH BÁO: {weakening_warning}" if weakening_warning else "")
+                    )
+                    fix_summary, meta = await self.runner.invoke_agentic_workspace(
+                        role="Coding",
+                        prompt=_build_agentic_mission(fix_note),
+                        workdir_rel=rel_workdir,
+                        timeout_seconds=300,
+                    )
+                    agentic_turns += int(meta.get("num_turns") or 1)
+                    acc_usage = _merge_usage(acc_usage, meta.get("usage"))
+                    llm_calls += int(meta.get("llm_calls") or 1)
+                    code_res = CodingTaskResponseEnvelope(summary=fix_summary[:1500])
+                    applied_any = True
+                else:
+                    existing_tree = await asyncio.to_thread(self.workspace_mgr.list_files, project_id)
+                    extra_patch_files = self._extract_traceback_files(sandbox_res["logs"], existing_tree)
+                    if extra_patch_files and not is_bugfix:
+                        self.store.add_event(
+                            project_id,
+                            "Coding",
+                            "coding.scope_escalation",
+                            f"Cho phép vá cục bộ (<<<PATCH>>>) các tệp xuất hiện trong traceback: {', '.join(extra_patch_files)}",
+                            {"job_id": job["id"], "files": extra_patch_files},
+                        )
+                    fix_context = {
+                        **context,
+                        "previous_summary": code_res.summary,
+                        "previous_written_files": [f.path for f in code_res.files_to_write],
+                        "autofix_round": fix_round,
+                        "extra_patchable_files_from_traceback": extra_patch_files,
+                        "sandbox_failure": {
+                            "commands": verify_cmds,
+                            "exit_code": sandbox_res["exit_code"],
+                            "logs": sandbox_res["logs"][-5000:],
+                        },
+                        "instruction": (
+                            "ƯU TIÊN dùng khối `<<<PATCH:duong/dan>>>` (`<<<SEARCH>>>` / `<<<REPLACE>>>` / `<<<END_PATCH>>>`) "
+                            "để vá đúng đoạn lỗi thay vì in lại cả tệp lớn. "
+                            "NGHIÊM CẤM xóa test case hoặc làm yếu assertion trong `tests/` để ép pass — hãy sửa lỗi thật trong mã nguồn ứng dụng!"
+                            + (f"\nCẢNH BÁO: {weakening_warning}" if weakening_warning else "")
+                        ),
+                    }
+                    fix_res, meta = await self._invoke_coding(
+                        user_prompt=json.dumps(fix_context, ensure_ascii=False, indent=2),
+                        timeout_seconds=240,
+                    )
+                    acc_usage = _merge_usage(acc_usage, meta.get("usage"))
+                    llm_calls += int(meta.get("llm_calls") or 1)
+                    applied_any = False
+                    if fix_res.patches:
+                        patch_out = await asyncio.to_thread(
+                            self.workspace_mgr.apply_patches,
+                            wt_dir,
+                            allowed_files=allowed_files,
+                            patches=[p.model_dump(mode="json") for p in fix_res.patches],
+                            enforce_scope=not is_bugfix,
+                            extra_allowed_files=extra_patch_files,
+                        )
+                        if patch_out["patched"]:
+                            applied_any = True
+                            patches_applied_total += len(patch_out["patched"])
+                    if fix_res.files_to_write or fix_res.files_to_delete:
+                        await asyncio.to_thread(
+                            self.workspace_mgr.apply_changes,
+                            wt_dir,
+                            allowed_files=allowed_files,
+                            files_to_write=[f.model_dump(mode="json") for f in fix_res.files_to_write],
+                            files_to_delete=fix_res.files_to_delete,
+                            enforce_scope=not is_bugfix,
+                        )
+                        applied_any = True
+                    if applied_any:
+                        code_res = fix_res
+                        verify_cmds = fix_res.verify_commands_override or verify_cmds
+
+                if applied_any:
+                    after_tests = await asyncio.to_thread(self.workspace_mgr.count_test_cases, wt_dir)
+                    if baseline_tests["test_funcs"] > 0 and after_tests["test_funcs"] < baseline_tests["test_funcs"]:
+                        weakening_warning = (
+                            f"Phát hiện số lượng test giảm từ {baseline_tests['test_funcs']} xuống {after_tests['test_funcs']}! "
+                            "Không được xóa test để né lỗi."
+                        )
+                        self.store.add_event(
+                            project_id,
+                            "Coding",
+                            "coding.test_weakening_detected",
+                            weakening_warning,
+                            {"job_id": job["id"], "before": baseline_tests, "after": after_tests},
+                        )
+
+                    if stack_spec.supports_flutter:
+                        verify_cmds = self._normalize_flutter_verify_commands(verify_cmds)
+                    self._emit_progress(
+                        project_id,
+                        job,
+                        f"4.5/5 Đã áp dụng bản sửa vòng {fix_round}/{max_autofix} — chạy lại Docker Sandbox verify…",
+                    )
+                    sandbox_res = await asyncio.to_thread(
+                        self.sandbox.run_verify,
+                        project_id=project_id,
+                        workdir_rel=rel_workdir,
+                        commands=verify_cmds,
+                        timeout_seconds=verify_timeout,
+                        image=stack_spec.sandbox_image,
+                    )
+                else:
+                    break
+
+            if not sandbox_res["ok"]:
+                self._emit_progress(project_id, job, f"Verify thất bại (exit {sandbox_res['exit_code']})", sandbox_res["logs"][-4000:])
+                raise RuntimeError(
+                    f"Docker Sandbox verify thất bại cho {task_id} (exit {sandbox_res['exit_code']}):\n{sandbox_res['logs'][-1500:]}"
+                )
+
+            self._emit_progress(
+                project_id,
+                job,
+                f"5/5 Docker Sandbox PASS ({sandbox_res['duration_s']}s) — đang commit & merge vào nhánh main",
+                sandbox_res["logs"][-2000:],
+            )
+            async with self._git_lock(project_id):
+                merged = await asyncio.to_thread(
+                    self.workspace_mgr.commit_and_merge_worktree,
+                    project_id,
+                    task_id,
+                    f"{task_id}: {code_res.summary[:90]}",
+                )
+        except Exception:
+            await asyncio.to_thread(self.workspace_mgr.cleanup_worktree, project_id, task_id)
+            raise
+
+        elapsed = round(time.monotonic() - started, 1)
+        prev_data = (prev_src.get("data_json") or {}) if prev_src else {}
+        completed_list = list(prev_data.get("completed_tasks") or [])
+        if not is_bugfix:
+            completed_list = [c for c in completed_list if c.get("task_id") != task_id]
+            completed_list.append(
+                {
+                    "task_id": task_id,
+                    "title": task_info.get("title", task_id),
+                    "wave": int(task_info.get("wave") or 1),
+                    "commit_sha": merged["commit_sha"],
+                    "changed_files": merged["changed_files"],
+                    "verify_ok": True,
+                    "verify_logs": sandbox_res["logs"][-2000:],
+                    "summary": code_res.summary,
+                    "duration_s": elapsed,
+                }
+            )
+        commits = list(prev_data.get("commits") or [])
+        commits.append(
+            {
+                "task_id": task_id,
+                "sha": merged["commit_sha"],
+                "message": code_res.summary[:140],
+                "files": merged["changed_files"],
+            }
+        )
+
+        total_tasks = len((task_art.get("data_json") or {}).get("tasks") or []) if task_art else len(completed_list)
+        all_done = (not is_bugfix) and total_tasks > 0 and len(completed_list) >= total_tasks
+
+        creator = f"Coding ({meta['connection_name']} · {meta['model']} · {elapsed}s)"
+        saved_src = self.store.save_artifact(
+            project_id,
+            kind="source_code",
+            title="Source Code · Worktree Diff",
+            stage_label="Giai đoạn 3",
+            owner_role="Coding",
+            status="approved" if all_done else "in_review",
+            data={
+                "completed_tasks": completed_list,
+                "total_tasks": total_tasks,
+                "commits": commits[-25:],
+                "file_tree": merged["file_tree"],
+                "latest_task_id": task_id,
+                "latest_diff": merged["diff_text"],
+                "latest_verify": sandbox_res,
+                "workspace_isolated": True,
+            },
+            diagrams=[],
+            validation={"valid": True, "completed": len(completed_list), "total": total_tasks, "sandbox_ok": True},
+            created_by=creator,
+        )
+
+        actions = [
+            f"{meta['connection_name']} · {meta['model']} · {elapsed}s",
+            f"worktree.merged({task_id}@{merged['commit_sha']})",
+            "sandbox.verify=PASS",
+            f"artifact.created(source_code@v{saved_src['version']})",
+        ]
+
+        next_note = ""
+        if is_bugfix:
+            dep_art = self.store.get_latest_artifact(project_id, "deployment_manifest")
+            if proj["stage"] >= 5 and dep_art and self.sandbox.enabled:
+                dep_data = dep_art.get("data_json") or {}
+                start_cmd = dep_data.get("start_command") or ""
+                prev_port = (dep_data.get("preview") or {}).get("port")
+                if start_cmd:
+                    try:
+                        refreshed = await asyncio.to_thread(
+                            self.sandbox.start_preview,
+                            project_id=project_id,
+                            start_command=start_cmd,
+                            port=prev_port,
+                            image=stack_spec.sandbox_image,
+                        )
+                        actions.append(f"preview.restarted({refreshed.get('port')})")
+                        next_note = f"\n\n🚀 Đã tự động khởi động lại bản chạy thử Docker tại `{refreshed.get('url')}` để bạn F5 kiểm tra ngay!"
+                    except Exception:
+                        pass
+            if not self.store.has_active_job(project_id, "QA"):
+                self.store.enqueue_job(
+                    project_id,
+                    task_id=f"QA-RETEST-{len(self.store.list_jobs(project_id)) + 1:02d}",
+                    role="QA",
+                    title="Kiểm thử lại toàn bộ hệ thống sau khi sửa Bug",
+                    payload={"kind": "qa_verify", "retest": True},
+                )
+                actions.append("dispatch.qa(retest)")
+                next_note += "\n\nĐã tự động chuyển sang phòng **QA** kiểm thử lại trong Docker Sandbox."
+        else:
+            next_job = self.enqueue_next_coding_task(project_id, exclude_job_id=job["id"])
+            if next_job:
+                actions.append(f"dispatch.coding({next_job['task_id']})")
+                next_note = f"\n\nTiếp tục tự động thi công gói tiếp theo: **`{next_job['task_id']}`** ({len(completed_list)}/{total_tasks} Task)."
+            elif all_done:
+                self.store.update_project(project_id, stage=max(4, proj["stage"]))
+                if not self.store.has_active_job(project_id, "QA"):
+                    self.store.enqueue_job(
+                        project_id,
+                        task_id=f"QA-{len(self.store.list_jobs(project_id)) + 1:02d}",
+                        role="QA",
+                        title="Kiểm thử độc lập toàn bộ ứng dụng trong Docker Sandbox",
+                        payload={"kind": "qa_verify"},
+                    )
+                    actions.append("dispatch.qa")
+                    next_note = f"\n\n🎉 **Đã hoàn tất 100% ({len(completed_list)}/{total_tasks}) Task thi công!** Hệ thống tự động chuyển sang **Giai đoạn 4 (QA)** để kiểm thử độc lập trong Docker Sandbox."
+
+        self.store.add_message(
+            project_id,
+            sender="pm",
+            role="PM",
+            content=(
+                f"Phòng **Coding** hoàn tất **`{task_id}`** (commit `{merged['commit_sha']}`, verify Docker Sandbox **PASS** trong {sandbox_res['duration_s']}s):\n\n"
+                f"{code_res.summary}\n"
+                f"- Tệp tin thay đổi ({len(merged['changed_files'])}): `{', '.join(merged['changed_files'][:8])}`"
+                f"{next_note}"
+            ),
+            actions=actions,
+        )
+        self.store.complete_job(
+            job["id"],
+            worker_name=meta["connection_name"],
+            model_used=meta["model"],
+            result={
+                "task_id": task_id,
+                "commit_sha": merged["commit_sha"],
+                "changed_files": merged["changed_files"],
+                "sandbox": sandbox_res,
+                "duration_s": elapsed,
+            },
+            metrics=_build_metrics(
+                meta,
+                elapsed,
+                usage_override=acc_usage,
+                extra={"llm_calls": llm_calls, "autofix_rounds": autofix_rounds_used, "patches_applied": patches_applied_total},
+            ),
+        )

@@ -1,0 +1,662 @@
+/**
+ * Domain: Tab 2 — Structured Artifact Viewers (Req, ADR, API, Task, Code, Test, Bug) & Deployment Manifest (Preview + APK/GitHub CI).
+ * Defines: renderRequirementView..renderDeploymentManifestView, refreshPreviewStatusUI, renderArtifacts
+ * LoadedBy: web/index.html (4/6)
+ */
+function renderRequirementView(data) {
+  const users = data.target_users || [];
+  const inScope = data.in_scope || [];
+  const outScope = data.out_of_scope || [];
+  const reqs = data.requirements || [];
+  const interfaces = data.interfaces || [];
+  const constraints = data.constraints || [];
+  const edgeCases = data.edge_cases || [];
+  const questions = data.open_questions || [];
+
+  return `
+    ${data.problem_statement ? `<p style="margin:0 0 14px;font-size:13.5px;color:var(--ink-secondary)">${esc(data.problem_statement)}</p>` : ''}
+    ${users.length ? `<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:16px"><span class="muted" style="align-self:center">Đối tượng:</span>${users.map((u) => `<span class="tag">${esc(u)}</span>`).join('')}</div>` : ''}
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-bottom:18px">
+      <div class="card-surface" style="padding:14px">
+        <div class="drawer-section-head"><h4>Trong phạm vi (In Scope)</h4></div>
+        <ul style="margin:0;padding-left:16px;font-size:12.5px;color:var(--ink-secondary)">${inScope.map((x) => `<li>${esc(x)}</li>`).join('') || '<li>—</li>'}</ul>
+      </div>
+      <div class="card-surface" style="padding:14px">
+        <div class="drawer-section-head"><h4>Ngoài phạm vi (Out of Scope)</h4></div>
+        <ul style="margin:0;padding-left:16px;font-size:12.5px;color:var(--ink-secondary)">${outScope.map((x) => `<li>${esc(x)}</li>`).join('') || '<li>—</li>'}</ul>
+      </div>
+    </div>
+
+    <div class="section-block">
+      <h4>Yêu cầu chức năng (${reqs.length} FR)</h4>
+      <table class="clean-table">
+        <thead><tr><th>ID</th><th>Ưu tiên</th><th>Yêu cầu chức năng</th><th>Tiêu chí nghiệm thu (AC)</th><th>Nguồn</th></tr></thead>
+        <tbody>${reqs.map((r) => `
+          <tr>
+            <td><code>${esc(r.id)}</code></td>
+            <td>${esc(r.priority || 'P0')}</td>
+            <td><strong>${esc(r.title)}</strong>${r.description ? `<div class="muted">${esc(r.description)}</div>` : ''}</td>
+            <td style="color:var(--ink-secondary)">${(r.acceptance_criteria || []).map((a) => `<div>• ${esc(a)}</div>`).join('')}</td>
+            <td><code>${esc((r.evidence_refs || []).join(', ') || '—')}</code></td>
+          </tr>`).join('')}
+        </tbody>
+      </table>
+    </div>
+
+    ${interfaces.length ? `
+      <div class="section-block">
+        <h4>Giao diện / Interfaces (${interfaces.length})</h4>
+        <table class="clean-table">
+          <thead><tr><th>Loại</th><th>Tên giao diện</th><th>Mô tả</th><th>FR</th></tr></thead>
+          <tbody>${interfaces.map((it) => `<tr><td><span class="tag">${esc(it.kind)}</span></td><td><strong>${esc(it.name)}</strong></td><td style="color:var(--ink-secondary)">${esc(it.summary)}</td><td><code>${esc((it.requirement_ids || []).join(', ') || '—')}</code></td></tr>`).join('')}</tbody>
+        </table>
+      </div>` : ''}
+
+    ${(constraints.length || edgeCases.length) ? `
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-top:18px">
+        <div class="card-surface" style="padding:14px">
+          <div class="drawer-section-head"><h4>Ràng buộc &amp; Phi chức năng (${constraints.length})</h4></div>
+          <ul style="margin:0;padding-left:16px;font-size:12.5px;color:var(--ink-secondary)">${constraints.map((x) => `<li>${esc(x)}</li>`).join('') || '<li>—</li>'}</ul>
+        </div>
+        <div class="card-surface" style="padding:14px">
+          <div class="drawer-section-head"><h4>Tình huống biên / Edge Cases (${edgeCases.length})</h4></div>
+          <ul style="margin:0;padding-left:16px;font-size:12.5px;color:var(--ink-secondary)">${edgeCases.map((x) => `<li>${esc(x)}</li>`).join('') || '<li>—</li>'}</ul>
+        </div>
+      </div>` : ''}
+
+    ${questions.length ? `
+      <div class="section-block">
+        <h4>Câu hỏi mở (${questions.length})</h4>
+        <div class="card-surface" style="padding:14px">
+          ${questions.map((q) => `
+            <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;padding:8px 0;border-top:1px solid var(--border);font-size:12.5px">
+              <div>
+                <code>${esc(q.id)}</code> ${q.blocking ? '<span class="tag warn">Blocking</span>' : ''} ${esc(q.question)}
+                ${q.suggested_default ? `<div class="muted" style="margin-top:2px">Gợi ý mặc định: ${esc(q.suggested_default)}</div>` : ''}
+              </div>
+              ${q.suggested_default ? `<button class="btn sm" type="button" data-accept-q="${esc(`Chốt câu hỏi ${q.id}: đồng ý phương án mặc định — ${q.suggested_default}`)}">Chọn gợi ý</button>` : ''}
+            </div>`).join('')}
+        </div>
+      </div>` : ''}
+  `;
+}
+
+function renderAdrView(data) {
+  const decisions = data.decisions || [];
+  const folders = data.folder_structure || [];
+  const sec = data.security_rules || [];
+  return `
+    <div class="card-surface" style="padding:16px;margin-bottom:16px">
+      <div style="display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap">
+        <div><strong>Stack:</strong> ${esc(data.stack_summary || '—')}</div>
+        <span class="tag">${esc(data.architecture_style || 'Modular')}</span>
+      </div>
+      ${data.data_strategy ? `<p class="muted" style="margin:8px 0 0;color:var(--ink-secondary)"><b>Chiến lược dữ liệu:</b> ${esc(data.data_strategy)}</p>` : ''}
+    </div>
+    <div class="section-block">
+      <h4>Quyết định kiến trúc (${decisions.length} ADR)</h4>
+      <div style="display:flex;flex-direction:column;gap:10px">
+        ${decisions.map((d) => `
+          <div class="card-surface" style="padding:15px">
+            <strong style="display:block;margin-bottom:5px">${esc(d.id)} · ${esc(d.title)}</strong>
+            <div style="font-size:13px;color:var(--ink)">${esc(d.decision)}</div>
+            <div style="font-size:12.5px;color:var(--ink-secondary);margin-top:5px"><b>Lý do:</b> ${esc(d.rationale)}</div>
+            ${d.tradeoffs ? `<div style="font-size:12px;color:var(--ink-muted);margin-top:4px"><b>Đánh đổi:</b> ${esc(d.tradeoffs)}</div>` : ''}
+          </div>`).join('')}
+      </div>
+    </div>
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-top:18px">
+      <div class="card-surface" style="padding:14px">
+        <div class="drawer-section-head"><h4>Cấu trúc thư mục</h4></div>
+        <pre class="code-view" style="max-height:240px">${esc(folders.join('\n') || '—')}</pre>
+      </div>
+      <div class="card-surface" style="padding:14px">
+        <div class="drawer-section-head"><h4>Quy tắc bảo mật</h4></div>
+        <ul style="margin:0;padding-left:16px;font-size:12.5px;color:var(--ink-secondary)">${sec.map((x) => `<li>${esc(x)}</li>`).join('') || '<li>—</li>'}</ul>
+      </div>
+    </div>
+  `;
+}
+
+function renderApiContractView(data) {
+  const endpoints = data.endpoints || [];
+  const entities = data.data_entities || [];
+  const events = data.events_or_jobs || [];
+  return `
+    <div class="section-block" style="margin-top:0">
+      <h4>Endpoints / Interfaces (${endpoints.length})</h4>
+      <table class="clean-table">
+        <thead><tr><th>Method</th><th>Path / Interface</th><th>Mục đích &amp; Auth</th><th>Request / Response</th><th>FR</th></tr></thead>
+        <tbody>${endpoints.map((e) => `
+          <tr>
+            <td><code>${esc(e.method)}</code></td>
+            <td><code>${esc(e.path)}</code></td>
+            <td><strong>${esc(e.purpose)}</strong><div class="muted">Auth: ${esc(e.auth || '—')}</div></td>
+            <td style="font-size:12px;color:var(--ink-secondary)"><div><b>In:</b> ${esc(e.request_summary || '—')}</div><div><b>Out:</b> ${esc(e.response_summary || '—')}</div></td>
+            <td><code>${esc((e.requirement_ids || []).join(', ') || '—')}</code></td>
+          </tr>`).join('') || '<tr><td colspan="5" class="muted">Chưa có endpoints</td></tr>'}
+        </tbody>
+      </table>
+    </div>
+    ${entities.length ? `
+      <div class="section-block">
+        <h4>Mô hình dữ liệu / Entities (${entities.length})</h4>
+        <table class="clean-table">
+          <thead><tr><th>Entity</th><th>Trường dữ liệu</th><th>Ràng buộc &amp; Index</th></tr></thead>
+          <tbody>${entities.map((en) => `
+            <tr>
+              <td><strong><code>${esc(en.name)}</code></strong><div class="muted">${esc(en.purpose)}</div></td>
+              <td><code style="font-size:11.5px">${esc((en.fields || []).join(', '))}</code></td>
+              <td style="font-size:12px;color:var(--ink-secondary)">${[...(en.constraints || []), ...(en.indexes || [])].map((x) => `<div>• ${esc(x)}</div>`).join('') || '—'}</td>
+            </tr>`).join('')}
+          </tbody>
+        </table>
+      </div>` : ''}
+    ${events.length ? `<div class="section-block"><h4>Events / Background Jobs</h4><div class="card-surface" style="padding:12px"><ul style="margin:0;padding-left:16px;font-size:12.5px">${events.map((x) => `<li><code>${esc(x)}</code></li>`).join('')}</ul></div></div>` : ''}
+  `;
+}
+
+function renderTaskContractView(data) {
+  const tasks = data.tasks || [];
+  const warnings = data.warnings || [];
+  return `
+    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px">
+      <span class="tag ok">Độ phủ FR: ${esc(data.fr_coverage_percent ?? 100)}%</span>
+      <span class="tag">${tasks.length} Task · ${(data.waves || []).length} Wave</span>
+      ${(data.uncovered_frs || []).length ? `<span class="tag warn">Chưa phủ: ${esc(data.uncovered_frs.join(', '))}</span>` : ''}
+    </div>
+    ${warnings.length ? `<div class="card-surface" style="padding:12px;margin-bottom:14px;font-size:12px;color:var(--warn)">${warnings.map((w) => `<div>• ${esc(w)}</div>`).join('')}</div>` : ''}
+    <table class="clean-table">
+      <thead><tr><th>Task</th><th>Wave</th><th>Mục tiêu &amp; Phụ thuộc</th><th>Phạm vi file (allowed_files)</th><th>Lệnh Verify</th></tr></thead>
+      <tbody>${tasks.map((t) => `
+        <tr>
+          <td><code>${esc(t.id)}</code><div class="muted">${esc(t.estimated_effort || 'M')}</div></td>
+          <td><span class="tag">Wave ${t.wave || 1}</span></td>
+          <td>
+            <strong>${esc(t.title)}</strong>
+            <div class="muted">${esc(t.objective)}</div>
+            <div class="muted" style="margin-top:2px">Phụ thuộc: <code>${esc((t.depends_on || []).join(', ') || '—')}</code> · FR: <code>${esc((t.requirement_ids || []).join(', ') || '—')}</code></div>
+          </td>
+          <td><code style="font-size:11.5px">${esc((t.allowed_files || []).join(', '))}</code></td>
+          <td><code style="font-size:11.5px">${esc((t.verify_commands || []).join(' && '))}</code></td>
+        </tr>`).join('')}
+      </tbody>
+    </table>
+  `;
+}
+
+function renderSourceCodeView(data, projId) {
+  const done = data.completed_tasks || [];
+  const total = data.total_tasks || done.length;
+  const files = data.file_tree || [];
+  const latestVerify = data.latest_verify || {};
+  return `
+    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:14px">
+      <span class="tag ok">Tiến độ: ${done.length}/${total} Task</span>
+      <span class="tag">Git Workspace cô lập trong Docker</span>
+      <span class="tag ${latestVerify.ok !== false ? 'ok' : 'danger'}">Sandbox Verify: ${latestVerify.ok !== false ? 'PASS' : 'FAIL'}</span>
+      <a class="btn sm" href="/api/projects/${esc(projId)}/workspace/download" style="margin-left:auto">Tải mã nguồn (.zip)</a>
+    </div>
+    ${done.length ? `
+      <div class="section-block">
+        <h4>Các Task đã hoàn tất &amp; Merge vào main (${done.length})</h4>
+        <table class="clean-table">
+          <thead><tr><th>Task</th><th>Wave</th><th>Commit</th><th>Tóm tắt &amp; Tệp tin</th><th>Thời gian</th></tr></thead>
+          <tbody>${done.map((t) => `
+            <tr>
+              <td><code>${esc(t.task_id)}</code></td>
+              <td><span class="tag">Wave ${t.wave || 1}</span></td>
+              <td><code>${esc(t.commit_sha || '—')}</code></td>
+              <td>
+                <strong>${esc(t.title || t.task_id)}</strong>
+                <div class="muted">${esc(t.summary || '')}</div>
+                <div style="margin-top:3px"><code style="font-size:11px">${esc((t.changed_files || []).join(', '))}</code></div>
+              </td>
+              <td class="muted">${esc(t.duration_s ?? '—')}s</td>
+            </tr>`).join('')}
+          </tbody>
+        </table>
+      </div>` : ''}
+    <div class="section-block">
+      <h4>Cây thư mục mã nguồn (${files.length} tệp — bấm vào tệp để xem nội dung)</h4>
+      <div style="display:grid;grid-template-columns:240px minmax(0,1fr);gap:12px">
+        <div class="card-surface" style="padding:8px;max-height:360px;overflow-y:auto;display:flex;flex-direction:column;gap:2px">
+          ${files.map((f) => `<button type="button" class="btn sm ghost" data-view-file="${esc(f)}" style="justify-content:flex-start;text-align:left;font-family:var(--font-mono);font-size:11.5px;overflow:hidden;text-overflow:ellipsis">${esc(f)}</button>`).join('') || '<span class="muted">Chưa có tệp nào</span>'}
+        </div>
+        <pre class="code-view" id="workspaceFileViewer" style="margin:0;min-height:220px;max-height:360px">Chọn một tệp bên trái để xem nội dung mã nguồn…</pre>
+      </div>
+    </div>
+    ${data.latest_diff ? `
+      <div class="section-block">
+        <h4>Diff gần nhất (${esc(data.latest_task_id || '')})</h4>
+        <pre class="code-view" style="max-height:320px">${esc(data.latest_diff)}</pre>
+      </div>` : ''}
+    ${latestVerify.logs ? `
+      <div class="section-block">
+        <h4>Log chạy Verify trong Docker Sandbox (<code>--network none</code>)</h4>
+        <pre class="code-view" style="max-height:240px">${esc(latestVerify.logs)}</pre>
+      </div>` : ''}
+  `;
+}
+
+function renderTestResultView(data, projId) {
+  const passed = Boolean(data.passed);
+  const checks = data.fr_checks || [];
+  const recs = data.recommendations || [];
+  const sb = data.sandbox_run || {};
+  const adv = data.adversarial_run || {};
+  const br = data.browser_qa || {};
+  const brIssues = br.issues || [];
+  const brPages = br.pages || [];
+  const brShots = br.screenshots || [];
+  return `
+    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:14px">
+      <span class="tag ${passed ? 'ok' : 'danger'}">Kết luận QA: ${passed ? 'PASS' : 'FAIL'}</span>
+      <span class="tag ${sb.ok ? 'ok' : 'danger'}">Coding Pytest: exit ${esc(sb.exit_code ?? 0)} (${esc(sb.duration_s ?? 0)}s)</span>
+      <span class="tag ${adv.skipped ? '' : (adv.ok ? 'ok' : 'danger')}">QA Cấp 2 (Phản biện): ${adv.skipped ? 'SKIP' : (adv.ok ? 'PASS' : 'FAIL')}${adv.duration_s ? ` (${esc(adv.duration_s)}s)` : ''}</span>
+      <span class="tag ${br.skipped ? '' : (br.ok ? 'ok' : 'danger')}">BrowserEnv (Playwright): ${br.skipped ? 'SKIP' : (br.ok ? 'PASS' : `${brIssues.length} lỗi`)}${br.pages_checked ? ` · ${br.pages_checked} trang` : ''}</span>
+      <span class="tag">${esc(data.bug_count ?? 0)} Bug</span>
+      <button class="btn sm" type="button" id="artRerunQaBtn" style="margin-left:auto">Chạy lại QA Cấp 2 &amp; BrowserEnv</button>
+    </div>
+    <p style="margin:0 0 14px;font-size:13.5px;color:var(--ink-secondary)">${esc(data.summary || '')}</p>
+    ${brIssues.length ? `
+      <div class="section-block">
+        <h4>Lỗi phát hiện bởi Trình duyệt thật · Playwright BrowserEnv (${brIssues.length})</h4>
+        <table class="clean-table">
+          <thead><tr><th>Mức độ</th><th>Loại</th><th>Route</th><th>Chi tiết lỗi</th></tr></thead>
+          <tbody>${brIssues.map((i) => `
+            <tr>
+              <td><span class="tag ${i.severity === 'critical' || i.severity === 'high' ? 'danger' : 'warn'}">${esc(i.severity || 'high')}</span></td>
+              <td><code>${esc(i.kind || 'browser')}</code></td>
+              <td><code>${esc(i.route || '/')}</code></td>
+              <td><strong>${esc(i.title || '')}</strong><div class="muted">${esc(i.detail || '')}</div></td>
+            </tr>`).join('')}
+          </tbody>
+        </table>
+      </div>` : ''}
+    ${brPages.length ? `
+      <div class="section-block">
+        <h4>Các trang Playwright đã kiểm định (${brPages.length})</h4>
+        <table class="clean-table">
+          <thead><tr><th>Route</th><th>HTTP</th><th>Form / Input / Nút</th><th>Ảnh vỡ / Đè chữ / Console</th></tr></thead>
+          <tbody>${brPages.map((p) => `
+            <tr>
+              <td><code>${esc(p.route)}</code>${p.final_path && p.final_path !== p.route ? ` <span class="muted">→ ${esc(p.final_path)}</span>` : ''}</td>
+              <td><span class="tag ${p.status < 400 ? 'ok' : 'danger'}">${esc(p.status)}</span></td>
+              <td class="muted">${p.forms || 0} form · ${p.inputs || 0} input · ${p.buttons || 0} nút</td>
+              <td>${p.broken_images || 0} ảnh vỡ · ${p.overlaps || 0} đè chữ · ${p.console_errors || 0} console</td>
+            </tr>`).join('')}
+          </tbody>
+        </table>
+      </div>` : (br.reason ? `<div class="muted" style="margin-bottom:12px">BrowserEnv: ${esc(br.reason)}</div>` : '')}
+    ${brShots.length && projId ? `
+      <div class="section-block">
+        <h4>Ảnh chụp bằng chứng từ Playwright (${brShots.length})</h4>
+        <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:12px">
+          ${brShots.map((s) => `
+            <a class="card-surface" href="/api/projects/${esc(projId)}/qa-evidence/${encodeURIComponent(s.filename)}" target="_blank" rel="noopener" style="padding:8px;text-decoration:none;color:inherit;display:block">
+              <img src="/api/projects/${esc(projId)}/qa-evidence/${encodeURIComponent(s.filename)}" alt="${esc(s.route)}" style="width:100%;height:130px;object-fit:cover;border-radius:6px;border:1px solid var(--border)">
+              <div style="margin-top:6px;display:flex;justify-content:space-between;font-size:11.5px">
+                <code>${esc(s.route)}</code>
+                <span class="tag ${Number(s.status) < 400 ? 'ok' : 'danger'}">${esc(s.status)}</span>
+              </div>
+            </a>`).join('')}
+        </div>
+      </div>` : ''}
+    ${checks.length ? `
+      <div class="section-block">
+        <h4>Đối chiếu từng yêu cầu chức năng (${checks.length} FR)</h4>
+        <table class="clean-table">
+          <thead><tr><th>FR</th><th>Kết quả</th><th>Bằng chứng từ code / test</th></tr></thead>
+          <tbody>${checks.map((c) => `
+            <tr>
+              <td><code>${esc(c.fr_id)}</code></td>
+              <td><span class="tag ${c.status === 'pass' ? 'ok' : (c.status === 'partial' ? 'warn' : 'danger')}">${esc(c.status)}</span></td>
+              <td style="color:var(--ink-secondary)">${esc(c.evidence)}</td>
+            </tr>`).join('')}
+          </tbody>
+        </table>
+      </div>` : ''}
+    ${adv.logs ? `
+      <div class="section-block">
+        <h4>Log bộ test phản biện độc lập QA Cấp 2 (<code>tests_qa_adversarial</code>)</h4>
+        <pre class="code-view" style="max-height:280px">${esc(adv.logs)}</pre>
+      </div>` : ''}
+    ${sb.logs ? `
+      <div class="section-block">
+        <h4>Kết quả chạy lệnh kiểm thử nền (<code>${esc((data.commands || []).join(' && '))}</code>)</h4>
+        <pre class="code-view" style="max-height:280px">${esc(sb.logs)}</pre>
+      </div>` : ''}
+    ${recs.length ? `<div class="section-block"><h4>Gợi ý cải thiện</h4><div class="card-surface" style="padding:12px"><ul style="margin:0;padding-left:16px;font-size:12.5px">${recs.map((x) => `<li>${esc(x)}</li>`).join('')}</ul></div></div>` : ''}
+  `;
+}
+
+function renderBugTicketView(data) {
+  const bugs = data.bugs || [];
+  return `
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:14px">
+      <span class="tag warn">${bugs.length} phiếu lỗi từ phòng QA</span>
+      <button class="btn sm primary" type="button" id="artDispatchBugfixBtn">Giao Coding sửa toàn bộ Bug</button>
+    </div>
+    ${bugs.map((b) => `
+      <div class="card-surface" style="padding:14px;margin-bottom:12px">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px">
+          <strong><code>${esc(b.id)}</code> · ${esc(b.title)}</strong>
+          <span class="tag ${b.severity === 'critical' || b.severity === 'high' ? 'danger' : 'warn'}">${esc(b.severity)}</span>
+        </div>
+        <div style="font-size:12.5px;color:var(--ink-secondary);margin-bottom:6px"><strong>Tái hiện:</strong> ${esc(b.repro_steps)}</div>
+        ${b.expected ? `<div style="font-size:12px;color:var(--ink-secondary)"><strong>Kỳ vọng:</strong> ${esc(b.expected)}</div>` : ''}
+        ${b.actual ? `<div style="font-size:12px;color:var(--danger);margin-top:2px"><strong>Thực tế:</strong> ${esc(b.actual)}</div>` : ''}
+        ${(b.affected_files || []).length ? `<div style="margin-top:6px"><code style="font-size:11.5px">${esc(b.affected_files.join(', '))}</code></div>` : ''}
+      </div>
+    `).join('') || '<div class="muted">Không có phiếu lỗi nào.</div>'}
+  `;
+}
+
+function renderDeploymentManifestView(data, projId) {
+  const prev = data.preview || {};
+  const apk = data.apk || {};
+  const ci = data.ci_build || null;
+  const ghCfg = aiState?.github_ci || {};
+  const ghReady = Boolean(ghCfg.configured);
+  const managerUrl = (aiState?.manager_url || 'http://127.0.0.1:8060/').replace(/\/+$/, '') + '/#github-ci';
+  const isFlutter = data.runtime_stack === 'flutter-mobile' || Boolean(apk.available) || Boolean(data.flutter_build) || Boolean(ci);
+  const url = prev.url || '';
+  const running = Boolean(prev.running);
+  const apkBadgeLabel = apk.source === 'github_ci'
+    ? `GitHub CI · ${apk.build_mode === 'release' ? 'Release' : 'Debug'} APK · ${esc(apk.size_mb)} MB`
+    : `Local APK · ${esc(apk.size_mb)} MB`;
+  return `
+    <div class="decision-card ${running ? 'done' : ''}" id="livePreviewCard" style="margin-bottom:18px">
+      <div class="decision-head">
+        <h3>Chạy thử cục bộ trong Docker cô lập (Local Preview)</h3>
+        <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+          ${apk.available ? `<span class="tag ok">${apkBadgeLabel}</span>` : ''}
+          <span class="tag ${running ? 'ok' : 'warn'}" id="previewStatusTag">${running ? 'Đang chạy' : esc(prev.status || 'Đã dừng')}</span>
+        </div>
+      </div>
+      <p style="margin-bottom:10px">
+        Runtime: <strong>${esc(data.stack_runtime || 'Docker Sandbox')}</strong> · Lệnh chạy: <code>${esc(data.start_command || '—')}</code>
+        ${apk.run_url ? ` · <a href="${esc(apk.run_url)}" target="_blank" rel="noopener">Xem GitHub Actions Run ↗</a>` : ''}
+      </p>
+      <div class="decision-actions">
+        <a class="btn sm primary" id="previewOpenLink" href="${esc(url || '#')}" target="_blank" rel="noopener" ${running ? '' : 'style="opacity:0.5;pointer-events:none"'}>Mở ứng dụng (${esc(url || '—')}) ↗</a>
+        ${apk.available ? `<a class="btn sm brand" href="/api/projects/${esc(projId)}/artifacts/apk/download">⬇ Tải file Android (.apk · ${esc(apk.size_mb)} MB)</a>` : ''}
+        ${isFlutter ? (ghReady
+          ? `<button class="btn sm primary" type="button" id="flutterCiApkBtn" title="Build Release APK ~20MB trên GitHub Actions (0% CPU máy bạn)">☁️ Build Release APK (GitHub CI)</button>`
+          : `<a class="btn sm" href="${esc(managerUrl)}" target="_blank" rel="noopener" title="Nhập GitHub PAT 1 lần tại Manager để build APK trên cloud">☁️ Cài GitHub CI Build APK ↗</a>`
+        ) : ''}
+        ${isFlutter ? `<button class="btn sm" type="button" id="flutterRebuildApkBtn">📱 Build APK (Local)</button>` : ''}
+        <button class="btn sm" type="button" id="previewStartBtn">Khởi động / Chạy lại</button>
+        <button class="btn sm ghost-danger" type="button" id="previewStopBtn">Dừng container</button>
+        <button class="btn sm ghost" type="button" id="previewRefreshBtn">Làm mới Logs</button>
+        <a class="btn sm" href="/api/projects/${esc(projId)}/workspace/download" style="margin-left:auto">Tải mã nguồn (.zip)</a>
+      </div>
+      <pre class="code-view" id="previewLogsBox" style="margin-top:12px;max-height:220px">${esc(prev.logs || 'Đang tải trạng thái container…')}</pre>
+      ${ci?.logs ? `<details style="margin-top:10px"><summary style="cursor:pointer;font-size:12px;color:var(--ink-secondary)">Xem log GitHub Actions CI (${ci.ok ? 'PASS' : 'FAIL'} · ${esc(ci.duration_s)}s)</summary><pre class="code-view" style="margin-top:6px;max-height:220px">${esc(ci.logs)}</pre></details>` : ''}
+      ${data.flutter_build?.logs ? `<details style="margin-top:10px"><summary style="cursor:pointer;font-size:12px;color:var(--ink-secondary)">Xem log biên dịch Flutter Local (${data.flutter_build.ok ? 'PASS' : 'FAIL'} · ${esc(data.flutter_build.duration_s)}s)</summary><pre class="code-view" style="margin-top:6px;max-height:220px">${esc(data.flutter_build.logs)}</pre></details>` : ''}
+    </div>
+    <p style="margin:0 0 14px;font-size:13.5px;color:var(--ink-secondary)">${esc(data.summary || '')}</p>
+    ${(data.run_instructions || []).length ? `
+      <div class="section-block">
+        <h4>Hướng dẫn chạy độc lập</h4>
+        <div class="card-surface" style="padding:12px"><ol style="margin:0;padding-left:18px;font-size:12.5px;line-height:1.7">${data.run_instructions.map((s) => `<li>${esc(s)}</li>`).join('')}</ol></div>
+      </div>` : ''}
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:14px">
+      <div class="section-block"><h4>Dockerfile</h4><pre class="code-view" style="max-height:320px">${esc(data.dockerfile || '')}</pre></div>
+      <div class="section-block"><h4>compose.yaml</h4><pre class="code-view" style="max-height:320px">${esc(data.compose_yaml || '')}</pre></div>
+    </div>
+  `;
+}
+
+async function refreshPreviewStatusUI(projId) {
+  try {
+    const info = await api(`projects/${projId}/preview/status`);
+    const tag = $('#previewStatusTag');
+    const link = $('#previewOpenLink');
+    const logs = $('#previewLogsBox');
+    if (tag) {
+      tag.textContent = info.running ? 'Đang chạy' : (info.status || 'Đã dừng');
+      tag.className = 'tag ' + (info.running ? 'ok' : 'warn');
+    }
+    if (link && info.url) {
+      link.href = info.url;
+      link.textContent = `Mở ứng dụng (${info.url}) ↗`;
+      link.style.opacity = info.running ? '1' : '0.5';
+      link.style.pointerEvents = info.running ? 'auto' : 'none';
+    }
+    if (logs) logs.textContent = info.logs || (info.running ? '(Container đang chạy — chưa có log mới)' : '(Container chưa chạy)');
+  } catch (err) {
+    const logs = $('#previewLogsBox');
+    if (logs) logs.textContent = 'Lỗi kiểm tra trạng thái Docker Preview: ' + err.message;
+  }
+}
+
+async function renderArtifacts() {
+  const byKind = new Map((snapshot?.artifacts || []).map((a) => [a.kind, a]));
+  $('#artifactNav').innerHTML = ARTIFACT_CATALOG.map((meta) => {
+    const real = byKind.get(meta.kind);
+    const status = meta.kind === 'evidence' ? (snapshot?.evidence?.length ? 'approved' : '') : (real?.status || '');
+    const ver = meta.kind === 'evidence' ? `${snapshot?.evidence?.length || 0} mục` : (real ? 'v' + real.version : 'chưa có');
+    return `
+      <button type="button" class="art-item ${meta.kind === selectedArtifactKind ? 'active' : ''}" data-art="${meta.kind}">
+        <div>
+          <strong>${esc(meta.title)}</strong>
+          <small>${esc(meta.stage)} · ${esc(ver)}</small>
+        </div>
+        ${statusDot(status)}
+      </button>`;
+  }).join('');
+
+  $$('[data-art]').forEach((btn) => {
+    btn.onclick = () => {
+      selectedArtifactKind = btn.dataset.art;
+      selectedArtifactVersion = null;
+      renderArtifacts();
+    };
+  });
+
+  const meta = ARTIFACT_CATALOG.find((m) => m.kind === selectedArtifactKind) || ARTIFACT_CATALOG[1];
+  const body = $('#artifactBody');
+
+  if (selectedArtifactKind === 'evidence') {
+    const items = snapshot?.evidence || [];
+    $('#artifactHeading').textContent = meta.title;
+    $('#artifactSub').textContent = `${meta.stage} · ${items.length} bằng chứng đã nạp`;
+    $('#artifactStatusWrap').innerHTML = statusTag(items.length ? 'approved' : '');
+    $('#artifactVersionSelect').hidden = true;
+    $('#exportArtifactBtn').hidden = true;
+    $('#approveArtifactBtn').hidden = true;
+    $('#editArtifactBtn').hidden = true;
+    $('#toggleJsonBtn').hidden = false;
+    $('#toggleJsonBtn').textContent = showRawJson ? 'Dạng bảng' : 'Raw JSON';
+    body.innerHTML = showRawJson
+      ? `<pre class="code-view">${esc(JSON.stringify(items, null, 2))}</pre>`
+      : (items.length
+        ? `<table class="clean-table"><thead><tr><th>Mã</th><th>Loại</th><th>Tiêu đề</th><th>Nội dung</th></tr></thead><tbody>${items.map((e) => `<tr><td><code>${esc(e.code)}</code></td><td>${esc(e.kind)}</td><td><strong>${esc(e.title)}</strong></td><td style="white-space:pre-wrap;color:var(--ink-secondary)">${esc(e.content)}</td></tr>`).join('')}</tbody></table>`
+        : '<div class="muted">Chưa có bằng chứng đầu vào nào.</div>');
+    return;
+  }
+
+  // Fetch version history for real artifact
+  let versions = [];
+  if (snapshot && byKind.has(selectedArtifactKind)) {
+    try {
+      versions = await api(`projects/${snapshot.project.id}/artifacts/${selectedArtifactKind}/versions`);
+    } catch { versions = [byKind.get(selectedArtifactKind)]; }
+  }
+  artifactVersionsCache = versions;
+  const real = (selectedArtifactVersion && versions.find((v) => v.version === selectedArtifactVersion)) || versions[0] || null;
+
+  $('#artifactHeading').textContent = meta.title;
+  $('#artifactSub').textContent = real ? `${meta.stage} · ${real.created_by} · Phiên bản v${real.version}` : `${meta.stage} · Phòng ${meta.role}`;
+  $('#artifactStatusWrap').innerHTML = statusTag(real?.status || '');
+
+  const verSel = $('#artifactVersionSelect');
+  if (versions.length > 1) {
+    verSel.hidden = false;
+    verSel.innerHTML = versions.map((v) => `<option value="${v.version}" ${v.version === real.version ? 'selected' : ''}>v${v.version} (${v.status})</option>`).join('');
+  } else {
+    verSel.hidden = true;
+  }
+
+  const isLatest = real && versions[0] && real.version === versions[0].version;
+  $('#exportArtifactBtn').hidden = !real;
+  $('#approveArtifactBtn').hidden = !real || !isLatest || real.status === 'approved';
+  $('#editArtifactBtn').hidden = !real || !isLatest;
+  $('#toggleJsonBtn').hidden = !real;
+  $('#toggleJsonBtn').textContent = showRawJson ? 'Dạng bảng' : 'Raw JSON';
+
+  if (!real) {
+    body.innerHTML = `<div class="card-surface"><p class="muted" style="margin:0">Hồ sơ <b>${esc(meta.title)}</b> chưa được sinh cho dự án hiện tại.</p></div>`;
+    return;
+  }
+
+  if (showRawJson) {
+    body.innerHTML = `<pre class="code-view">${esc(JSON.stringify({ data: real.data_json, diagrams: real.diagrams_json }, null, 2))}</pre>`;
+  } else {
+    if (selectedArtifactKind === 'requirement') body.innerHTML = renderRequirementView(real.data_json || {});
+    else if (selectedArtifactKind === 'adr') body.innerHTML = renderAdrView(real.data_json || {});
+    else if (selectedArtifactKind === 'api_contract') body.innerHTML = renderApiContractView(real.data_json || {});
+    else if (selectedArtifactKind === 'task_contract') body.innerHTML = renderTaskContractView(real.data_json || {});
+    else if (selectedArtifactKind === 'source_code') body.innerHTML = renderSourceCodeView(real.data_json || {}, snapshot.project.id);
+    else if (selectedArtifactKind === 'test_result') body.innerHTML = renderTestResultView(real.data_json || {}, snapshot.project.id);
+    else if (selectedArtifactKind === 'bug_ticket') body.innerHTML = renderBugTicketView(real.data_json || {});
+    else if (selectedArtifactKind === 'deployment_manifest') body.innerHTML = renderDeploymentManifestView(real.data_json || {}, snapshot.project.id);
+    else body.innerHTML = `<pre class="code-view">${esc(JSON.stringify(real.data_json, null, 2))}</pre>`;
+
+    $$('[data-view-file]').forEach((btn) => {
+      btn.onclick = async () => {
+        const viewer = $('#workspaceFileViewer');
+        if (!viewer || !snapshot) return;
+        viewer.textContent = 'Đang đọc tệp…';
+        try {
+          const res = await api(`projects/${snapshot.project.id}/workspace/files?path=${encodeURIComponent(btn.dataset.viewFile)}`);
+          viewer.textContent = res.content;
+        } catch (err) { viewer.textContent = 'Lỗi đọc tệp: ' + err.message; }
+      };
+    });
+
+    $('#artDispatchBugfixBtn')?.addEventListener('click', async () => {
+      if (!snapshot) return;
+      try {
+        await api(`projects/${snapshot.project.id}/dispatch-bugfix`, { method: 'POST' });
+        await loadProjectSnapshot(snapshot.project.id, false);
+        switchTab('workspace');
+        toast('Đã giao phòng Coding sửa Bug');
+      } catch (err) { toast(err.message); }
+    });
+
+    $('#artRerunQaBtn')?.addEventListener('click', async () => {
+      if (!snapshot) return;
+      try {
+        await api(`projects/${snapshot.project.id}/dispatch-qa`, { method: 'POST' });
+        await loadProjectSnapshot(snapshot.project.id, false);
+        switchTab('workspace');
+        toast('Đã giao phòng QA chạy lại kiểm thử 3 lớp (QA Cấp 2 + Playwright)');
+      } catch (err) { toast(err.message); }
+    });
+
+    if (selectedArtifactKind === 'deployment_manifest' && snapshot) {
+      refreshPreviewStatusUI(snapshot.project.id);
+      $('#flutterCiApkBtn')?.addEventListener('click', async () => {
+        const btn = $('#flutterCiApkBtn');
+        if (btn) { btn.disabled = true; btn.textContent = 'Đang đẩy lên GitHub CI…'; }
+        try {
+          const r = await api(`projects/${snapshot.project.id}/flutter/build-apk-ci`, { method: 'POST' });
+          await loadProjectSnapshot(snapshot.project.id, false);
+          toast(`☁️ Đã đẩy ticket ${r.job?.task_id || 'CI-APK'} lên GitHub Actions (${r.repo}) — theo dõi trực tiếp ở Workspace!`);
+          switchTab('workspace');
+        } catch (err) { toast(err.message); }
+        finally { if (btn) { btn.disabled = false; btn.textContent = '☁️ Build Release APK (GitHub CI)'; } }
+      });
+      $('#flutterRebuildApkBtn')?.addEventListener('click', async () => {
+        const btn = $('#flutterRebuildApkBtn');
+        if (btn) { btn.disabled = true; btn.textContent = 'Đang đưa vào hàng đợi…'; }
+        try {
+          const r = await api(`projects/${snapshot.project.id}/flutter/build-apk?async_job=true`, { method: 'POST' });
+          await loadProjectSnapshot(snapshot.project.id, false);
+          toast(`📱 Đã đưa ticket ${r.job?.task_id || 'LOCAL-APK'} vào chạy nền — bạn vẫn dùng Web Preview bình thường!`);
+          switchTab('workspace');
+        } catch (err) { toast(err.message); }
+        finally { if (btn) { btn.disabled = false; btn.textContent = '📱 Build APK (Local)'; } }
+      });
+      $('#previewStartBtn')?.addEventListener('click', async () => {
+        try {
+          toast('Đang khởi động Docker Preview…');
+          await api(`projects/${snapshot.project.id}/preview/start`, { method: 'POST' });
+          await refreshPreviewStatusUI(snapshot.project.id);
+          toast('Docker Preview đã khởi động');
+        } catch (err) { toast(err.message); }
+      });
+      $('#previewStopBtn')?.addEventListener('click', async () => {
+        try {
+          await api(`projects/${snapshot.project.id}/preview/stop`, { method: 'POST' });
+          await refreshPreviewStatusUI(snapshot.project.id);
+          toast('Đã dừng Docker Preview');
+        } catch (err) { toast(err.message); }
+      });
+      $('#previewRefreshBtn')?.addEventListener('click', () => refreshPreviewStatusUI(snapshot.project.id));
+    }
+
+    $$('[data-accept-q]').forEach((btn) => {
+      btn.onclick = async () => {
+        if (!snapshot) return;
+        try {
+          await api(`projects/${snapshot.project.id}/messages`, { method: 'POST', body: JSON.stringify({ content: btn.dataset.acceptQ }) });
+          await loadProjectSnapshot(snapshot.project.id, false);
+          switchTab('workspace');
+          toast('Đã gửi lựa chọn mặc định cho PM');
+        } catch (err) { toast(err.message); }
+      };
+    });
+
+    if (real.diagrams_json?.length) {
+      await renderMermaidBlocks(body, real.diagrams_json);
+    }
+  }
+}
+
+$('#artifactVersionSelect').onchange = () => {
+  selectedArtifactVersion = Number($('#artifactVersionSelect').value) || null;
+  renderArtifacts();
+};
+$('#exportArtifactBtn').onclick = () => {
+  if (!snapshot) return;
+  window.open(`/api/projects/${snapshot.project.id}/artifacts/${selectedArtifactKind}/export`, '_blank');
+};
+$('#toggleJsonBtn').onclick = () => { showRawJson = !showRawJson; renderArtifacts(); };
+$('#approveArtifactBtn').onclick = async () => {
+  if (!snapshot) return;
+  try {
+    await api(`projects/${snapshot.project.id}/artifacts/${selectedArtifactKind}/approve`, { method: 'POST' });
+    await loadProjectSnapshot(snapshot.project.id, false);
+    toast('Đã duyệt hồ sơ');
+  } catch (err) { toast(err.message); }
+};
+$('#editArtifactBtn').onclick = () => {
+  const real = (snapshot?.artifacts || []).find((a) => a.kind === selectedArtifactKind);
+  if (!real) return;
+  $('#editArtifactTitle').textContent = `Chỉnh sửa · ${real.title} (v${real.version})`;
+  $('#editArtifactTextarea').value = JSON.stringify(real.data_json, null, 2);
+  $('#editArtifactError').textContent = '';
+  $('#editArtifactDialog').showModal();
+};
+$('#cancelEditArtifact').onclick = () => $('#editArtifactDialog').close();
+$('#saveEditArtifact').onclick = async () => {
+  if (!snapshot) return;
+  try {
+    const data = JSON.parse($('#editArtifactTextarea').value);
+    const saved = await api(`projects/${snapshot.project.id}/artifacts/${selectedArtifactKind}`, {
+      method: 'PUT',
+      body: JSON.stringify({ data })
+    });
+    $('#editArtifactDialog').close();
+    selectedArtifactVersion = null;
+    await loadProjectSnapshot(snapshot.project.id, false);
+    toast(`Đã lưu phiên bản v${saved.version}`);
+  } catch (err) {
+    $('#editArtifactError').textContent = err.message;
+  }
+};
+

@@ -1,0 +1,399 @@
+/**
+ * Domain: Core UI State, DOM/API helpers, SSE Live Sync, Topbar Lamp & Project Switcher.
+ * Defines: $, $$, esc, toast, api, switchTab, openSSE, setSseStatus, loadProjects, loadProjectSnapshot, renderAllViews
+ * LoadedBy: web/index.html (1/6)
+ */
+const $ = (s) => document.querySelector(s);
+const $$ = (s) => [...document.querySelectorAll(s)];
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+const STAGES = [
+  { id: 0, label: 'Khởi tạo', role: 'PM', gate: 'Brief & Evidence' },
+  { id: 1, label: 'Nghiệp vụ', role: 'BA + PM', gate: 'Gate #1 · Requirement' },
+  { id: 2, label: 'Kiến trúc', role: 'Architect + PM', gate: 'Gate #2 · Chốt để Code' },
+  { id: 3, label: 'Thi công', role: 'Coding Pool', gate: 'Wave Song Song' },
+  { id: 4, label: 'Kiểm thử', role: 'QA', gate: 'Gate #3 · Chất lượng' },
+  { id: 5, label: 'Bàn giao', role: 'Deploy', gate: 'Release Manifest' },
+];
+
+const ARTIFACT_CATALOG = [
+  { kind: 'evidence', title: 'Evidence · Bằng chứng đầu vào', stage: 'Giai đoạn 0', role: 'User / PM' },
+  { kind: 'requirement', title: 'Requirement · Đặc tả Nghiệp vụ', stage: 'Giai đoạn 1', role: 'BA' },
+  { kind: 'adr', title: 'Architecture Decision (ADR)', stage: 'Giai đoạn 2', role: 'Architect' },
+  { kind: 'api_contract', title: 'API / Interface Contract', stage: 'Giai đoạn 2', role: 'Architect' },
+  { kind: 'task_contract', title: 'Task Contract · Wave DAG', stage: 'Giai đoạn 2', role: 'Architect' },
+  { kind: 'source_code', title: 'Source Code · Worktree Diff', stage: 'Giai đoạn 3', role: 'Coding' },
+  { kind: 'test_result', title: 'Test Result · Kiểm thử thật', stage: 'Giai đoạn 4', role: 'QA' },
+  { kind: 'bug_ticket', title: 'Bug Ticket · Phiếu lỗi', stage: 'Giai đoạn 4', role: 'QA' },
+  { kind: 'deployment_manifest', title: 'Deployment Manifest', stage: 'Giai đoạn 5', role: 'Deploy' },
+];
+
+const ROLE_DESC = {
+  PM: 'Điều phối, trao đổi người dùng & điều kiện dừng',
+  BA: 'Nghiệp vụ, Requirement, Evidence & User Flow',
+  Architect: 'Kiến trúc, ADR, Interface Contract & Task DAG',
+  Coding: 'Thi công song song trên Git Worktree',
+  QA: 'Kiểm thử độc lập (khác model Coding) & Bug Ticket',
+  Deploy: 'Đóng gói, cấu hình chạy & Deployment Manifest'
+};
+
+let projectList = [];
+let activeProjectId = localStorage.getItem('ai_orch_active_project') || '';
+let snapshot = null;
+let eventSource = null;
+let lastEventSeq = 0;
+
+let activeTab = 'workspace';
+let activeDrawer = 'context';
+let drawerOpen = true;
+let boardView = 'list';
+let selectedArtifactKind = 'requirement';
+let artifactVersionsCache = [];
+let selectedArtifactVersion = null;
+let selectedEventSeq = null;
+let showRawJson = false;
+let diagramRenderSeq = 0;
+let currentDiagram = null;
+let diagramZoom = 1;
+
+let aiState = null;
+let liveWorkers = [];
+const busyConnections = new Set();
+let removingId = null;
+let removingBusy = false;
+
+if (window.mermaid) {
+  mermaid.initialize({
+    startOnLoad: false,
+    securityLevel: 'strict',
+    theme: 'base',
+    themeVariables: {
+      primaryColor: '#f4f4f2',
+      primaryBorderColor: '#18181b',
+      primaryTextColor: '#18181b',
+      lineColor: '#71717a',
+      secondaryColor: '#fafaf9',
+      tertiaryColor: '#ffffff',
+      fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif',
+      fontSize: '12.5px'
+    }
+  });
+}
+
+function toast(text) {
+  const el = $('#toast');
+  el.textContent = text;
+  el.style.display = 'block';
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => { el.style.display = 'none'; }, 3400);
+}
+
+function fmtTime(isoStr) {
+  if (!isoStr) return '';
+  const d = new Date(isoStr);
+  return Number.isNaN(d.getTime()) ? '' : d.toLocaleTimeString('vi-VN', { hour12: false });
+}
+
+function elapsedSince(isoStr) {
+  if (!isoStr) return '';
+  const secs = Math.max(0, Math.floor((Date.now() - new Date(isoStr).getTime()) / 1000));
+  return secs < 60 ? `${secs}s` : `${Math.floor(secs / 60)}m ${secs % 60}s`;
+}
+
+async function api(path, options = {}) {
+  const r = await fetch('/api/' + path, { headers: { 'Content-Type': 'application/json' }, ...options });
+  const d = await r.json();
+  if (!r.ok) throw Error(typeof d.detail === 'string' ? d.detail : JSON.stringify(d.detail));
+  return d;
+}
+
+function statusDot(status) {
+  const cls = ['approved', 'completed', 'ok', 'resolved'].includes(status)
+    ? 'ok'
+    : ['in_review', 'blocked', 'escalated', 'running', 'pending'].includes(status)
+      ? 'warn'
+      : ['error', 'failed'].includes(status)
+        ? 'danger'
+        : '';
+  return `<span class="dot ${cls}"></span>`;
+}
+
+function statusTag(status) {
+  if (status === 'approved') return '<span class="tag ok">Đã duyệt</span>';
+  if (status === 'in_review') return '<span class="tag warn">Chờ duyệt</span>';
+  if (status === 'superseded') return '<span class="tag">Phiên bản cũ</span>';
+  if (status === 'draft') return '<span class="tag">Bản nháp</span>';
+  return '<span class="tag">Chưa tạo</span>';
+}
+
+/* ==================== NAVIGATION ==================== */
+let lastScrolledProjectId = '';
+
+function isChatNearBottom(threshold = 130) {
+  const sc = $('#chatScroll');
+  if (!sc) return true;
+  return sc.scrollHeight - sc.scrollTop - sc.clientHeight <= threshold;
+}
+
+function updateScrollBottomBtn() {
+  const btn = $('#scrollBottomBtn');
+  const sc = $('#chatScroll');
+  if (!btn || !sc) return;
+  const hasOverflow = sc.scrollHeight > sc.clientHeight + 80;
+  btn.classList.toggle('visible', hasOverflow && !isChatNearBottom(140));
+}
+
+function scrollChatToBottom(smooth = false) {
+  const sc = $('#chatScroll');
+  if (!sc) return;
+  requestAnimationFrame(() => {
+    sc.scrollTo({ top: sc.scrollHeight, behavior: smooth ? 'smooth' : 'auto' });
+    updateScrollBottomBtn();
+  });
+}
+
+$('#chatScroll')?.addEventListener('scroll', updateScrollBottomBtn, { passive: true });
+$('#scrollBottomBtn')?.addEventListener('click', () => scrollChatToBottom(true));
+
+function formatMessageHtml(text) {
+  return esc(text)
+    .replace(/`([^`\n]+)`/g, '<code>$1</code>')
+    .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
+}
+
+function switchTab(tab) {
+  activeTab = tab;
+  $$('.nav-item').forEach((btn) => btn.classList.toggle('active', btn.dataset.tab === tab));
+  $$('.tab-view').forEach((view) => { view.hidden = view.id !== 'tab-' + tab; });
+  if (tab === 'workspace') {
+    renderWorkspace({ forceScrollBottom: true });
+  }
+  if (tab === 'artifacts') renderArtifacts();
+  if (tab === 'board') renderBoard();
+  if (tab === 'events') renderEvents();
+  if (tab === 'ai') {
+    renderAI();
+    syncAndRefreshAI(false).catch(() => {});
+  }
+}
+
+$$('.nav-item').forEach((btn) => { btn.onclick = () => switchTab(btn.dataset.tab); });
+$$('[data-goto-tab]').forEach((btn) => { btn.onclick = () => switchTab(btn.dataset.gotoTab); });
+
+$('#toggleDrawerBtn').onclick = () => {
+  drawerOpen = !drawerOpen;
+  $('#workspaceShell').classList.toggle('drawer-closed', !drawerOpen);
+  $('#toggleDrawerBtn').textContent = drawerOpen ? 'Ẩn ngữ cảnh' : 'Ngữ cảnh';
+  $('#toggleDrawerBtn').setAttribute('aria-pressed', String(drawerOpen));
+};
+
+$$('.drawer-tab').forEach((btn) => {
+  btn.onclick = () => {
+    activeDrawer = btn.dataset.drawer;
+    $$('.drawer-tab').forEach((b) => b.classList.toggle('active', b.dataset.drawer === activeDrawer));
+    $('#drawer-context').hidden = activeDrawer !== 'context';
+    $('#drawer-team').hidden = activeDrawer !== 'team';
+  };
+});
+
+/* ==================== PROJECTS & SSE LIVE SYNC ==================== */
+function setSseStatus(state) {
+  const tag = $('#sseStatusTag');
+  if (!tag) return;
+  if (state === 'live') {
+    tag.className = 'tag ok';
+    tag.textContent = '● Live';
+  } else if (state === 'reconnecting') {
+    tag.className = 'tag warn';
+    tag.textContent = '● Đang nối lại…';
+  } else {
+    tag.className = 'tag danger';
+    tag.textContent = '● Mất kết nối';
+  }
+}
+
+function closeSSE() {
+  if (eventSource) { eventSource.close(); eventSource = null; }
+}
+
+function openSSE(projectId) {
+  closeSSE();
+  if (!projectId) {
+    setSseStatus('offline');
+    return;
+  }
+  setSseStatus('reconnecting');
+  const es = new EventSource(`/api/projects/${projectId}/events/stream?after_seq=${lastEventSeq}`);
+  let openedOnce = false;
+  es.onopen = () => {
+    setSseStatus('live');
+    if (openedOnce) {
+      loadProjectSnapshot(projectId, false).catch(() => {});
+    }
+    openedOnce = true;
+  };
+  es.addEventListener('ready', () => {
+    setSseStatus('live');
+  });
+  es.onerror = () => {
+    setSseStatus(es.readyState === EventSource.CLOSED ? 'offline' : 'reconnecting');
+  };
+  es.addEventListener('domain_event', async (e) => {
+    setSseStatus('live');
+    try {
+      const ev = JSON.parse(e.data);
+      if (ev.seq && ev.seq > lastEventSeq) lastEventSeq = ev.seq;
+      const nearBottom = isChatNearBottom(140);
+      await loadProjectSnapshot(projectId, false);
+      if (activeTab === 'workspace' && nearBottom) {
+        scrollChatToBottom(true);
+      } else {
+        updateScrollBottomBtn();
+      }
+    } catch { /* ignore */ }
+  });
+  eventSource = es;
+}
+
+$('#syncNowBtn')?.addEventListener('click', async () => {
+  const btn = $('#syncNowBtn');
+  if (btn) btn.disabled = true;
+  try {
+    if (activeProjectId) {
+      await loadProjectSnapshot(activeProjectId, false);
+      if (!eventSource || eventSource.readyState === EventSource.CLOSED) {
+        openSSE(activeProjectId);
+      }
+      toast('Đã đồng bộ trạng thái mới nhất');
+    } else {
+      await loadProjects();
+    }
+  } catch (err) {
+    toast(err.message);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+});
+
+// Safety-net sync every 5s whenever any ticket is still pending/running so UI never freezes if SSE drops
+setInterval(() => {
+  if (!snapshot || !activeProjectId) return;
+  const hasActive = (snapshot.jobs || []).some((j) => j.status === 'running' || j.status === 'pending');
+  if (hasActive) {
+    loadProjectSnapshot(activeProjectId, false).catch(() => {});
+  }
+}, 5000);
+
+async function loadProjects() {
+  projectList = await api('projects');
+  if (!projectList.length) {
+    activeProjectId = '';
+    snapshot = null;
+    closeSSE();
+    renderProjectSwitcher();
+    renderAllViews();
+    return;
+  }
+  if (!projectList.some((p) => p.id === activeProjectId)) {
+    activeProjectId = projectList[0].id;
+  }
+  localStorage.setItem('ai_orch_active_project', activeProjectId);
+  renderProjectSwitcher();
+  await loadProjectSnapshot(activeProjectId, true);
+}
+
+async function loadProjectSnapshot(projectId, reconnectSSE = false) {
+  snapshot = await api('projects/' + projectId);
+  const seqs = (snapshot.events || []).map((e) => Number(e.seq || 0));
+  lastEventSeq = seqs.length ? Math.max(...seqs) : 0;
+  if (reconnectSSE) {
+    selectedArtifactVersion = null;
+    openSSE(projectId);
+  }
+  updateNavBadges();
+  renderAllViews();
+}
+
+function renderProjectSwitcher() {
+  if (!projectList.length) {
+    $('#projectSelect').innerHTML = '<option value="">Chưa có dự án</option>';
+    return;
+  }
+  $('#projectSelect').innerHTML = projectList.map((p) =>
+    `<option value="${esc(p.id)}" ${p.id === activeProjectId ? 'selected' : ''}>${esc(p.name)}</option>`
+  ).join('');
+}
+
+$('#projectSelect').onchange = async () => {
+  activeProjectId = $('#projectSelect').value;
+  if (!activeProjectId) return;
+  localStorage.setItem('ai_orch_active_project', activeProjectId);
+  await loadProjectSnapshot(activeProjectId, true);
+};
+
+function updateNavBadges() {
+  $('#navArtifactCount').textContent = snapshot ? (snapshot.artifacts.length + (snapshot.evidence.length ? 1 : 0)) : 0;
+  $('#navJobCount').textContent = snapshot ? snapshot.jobs.length : 0;
+  $('#navEventCount').textContent = snapshot ? snapshot.events.length : 0;
+  $('#navAiCount').textContent = aiState ? aiState.connections.length : 0;
+}
+
+function renderAllViews() {
+  updateNavBadges();
+  if (activeTab === 'workspace') renderWorkspace();
+  if (activeTab === 'artifacts') renderArtifacts();
+  if (activeTab === 'board') renderBoard();
+  if (activeTab === 'events') renderEvents();
+  if (openJobModalId && $('#jobDialog')?.open) {
+    const fresh = (snapshot?.jobs || []).find((j) => j.id === openJobModalId);
+    if (fresh) renderJobModalContent(fresh);
+  }
+}
+
+/* Create & Delete Project */
+$('#newProjectBtn').onclick = () => { $('#newProjectForm').reset(); $('#projectDialog').showModal(); };
+$('#cancelProjectBtn').onclick = () => $('#projectDialog').close();
+$('#newProjType')?.addEventListener('change', () => {
+  if ($('#newProjType').value === 'Mobile / Desktop App' && $('#newProjRuntimeStack')) {
+    $('#newProjRuntimeStack').value = 'flutter-mobile';
+  }
+});
+$('#newProjectForm').onsubmit = async (e) => {
+  e.preventDefault();
+  const btn = $('#newProjectForm button[type="submit"]');
+  btn.disabled = true;
+  try {
+    const created = await api('projects', {
+      method: 'POST',
+      body: JSON.stringify({
+        name: $('#newProjName').value.trim(),
+        product_type: $('#newProjType').value,
+        oversight_mode: $('#newProjOversight')?.value || 'steer',
+        policy_json: { runtime_stack: $('#newProjRuntimeStack')?.value || 'python-fastapi' },
+        workspace_path: $('#newProjPath').value.trim(),
+        description: $('#newProjBrief').value.trim(),
+      })
+    });
+    $('#projectDialog').close();
+    activeProjectId = created.project.id;
+    localStorage.setItem('ai_orch_active_project', activeProjectId);
+    await loadProjects();
+    switchTab('workspace');
+    toast('Đã tạo dự án và gửi brief cho PM');
+  } catch (err) {
+    toast(err.message);
+  } finally {
+    btn.disabled = false;
+  }
+};
+
+$('#deleteProjectBtn').onclick = async () => {
+  if (!snapshot) return;
+  if (!window.confirm(`Xóa vĩnh viễn dự án "${snapshot.project.name}" cùng toàn bộ hồ sơ và lịch sử?`)) return;
+  try {
+    await api('projects/' + snapshot.project.id, { method: 'DELETE' });
+    await loadProjects();
+    toast('Đã xóa dự án');
+  } catch (err) { toast(err.message); }
+};
+

@@ -1,0 +1,228 @@
+"""
+Domain: Core OrchestrationEngine event loop, lease heartbeat, concurrency & stage dispatch.
+Public: OrchestrationEngine
+Depends: core.db, core.llm_runner, core.workspace_git, core.docker_sandbox, core.github_ci, stage_* mixins
+CalledBy: app.py, routers.*
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+from typing import Any
+
+from ..db import CoreStore
+from ..docker_sandbox import DockerSandboxRunner
+from ..github_ci import GitHubCIConfigStore
+from ..llm_runner import RoleLLMRunner, RoleNotAssignedError
+from ..workspace_git import ProjectWorkspaceManager
+from .helpers import _is_quota_error
+from .stage_architect import ArchitectStageMixin
+from .stage_coding import CodingStageMixin
+from .stage_deploy import DeployStageMixin
+from .stage_pm_ba import PMBAStageMixin
+from .stage_qa import QAStageMixin
+
+logger = logging.getLogger("ai_orchestrator.engine")
+
+
+class OrchestrationEngine(
+    PMBAStageMixin,
+    ArchitectStageMixin,
+    CodingStageMixin,
+    QAStageMixin,
+    DeployStageMixin,
+):
+    """Consumes `execution_jobs` asynchronously and advances the PM/BA/Architect/Coding/QA/Deploy state machine."""
+
+    def __init__(
+        self,
+        store: CoreStore,
+        runner: RoleLLMRunner,
+        *,
+        workspace_mgr: ProjectWorkspaceManager | None = None,
+        sandbox: DockerSandboxRunner | None = None,
+        github_ci_store: GitHubCIConfigStore | None = None,
+        max_concurrency: int = 4,
+    ):
+        self.store = store
+        self.runner = runner
+        self.workspace_mgr = workspace_mgr or ProjectWorkspaceManager()
+        self.sandbox = sandbox or DockerSandboxRunner()
+        self.github_ci_store = github_ci_store
+        self._max_concurrency = max(1, int(max_concurrency))
+        self._wakeup = asyncio.Event()
+        self._task: asyncio.Task[None] | None = None
+        self._active_tasks: set[asyncio.Task[Any]] = set()
+        self._active_job_ids: set[str] = set()
+        self._git_locks: dict[str, asyncio.Lock] = {}
+        self._stop = False
+
+    def _git_lock(self, project_id: str) -> asyncio.Lock:
+        lock = self._git_locks.get(project_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._git_locks[project_id] = lock
+        return lock
+
+    def notify(self) -> None:
+        self._wakeup.set()
+
+    def start(self) -> None:
+        recovered = self.store.recover_stale_jobs()
+        if recovered:
+            logger.info("Recovered %d stale running job(s) on startup", recovered)
+        if self._task is None or self._task.done():
+            self._stop = False
+            self._task = asyncio.create_task(self._loop(), name="orchestrator-dispatcher")
+
+    async def stop(self) -> None:
+        self._stop = True
+        self._wakeup.set()
+        if self._task:
+            self._task.cancel()
+            try:
+                await self._task
+            except asyncio.CancelledError:
+                pass
+            self._task = None
+        for task in list(self._active_tasks):
+            task.cancel()
+        if self._active_tasks:
+            await asyncio.gather(*self._active_tasks, return_exceptions=True)
+            self._active_tasks.clear()
+
+    def _on_job_task_done(self, task: asyncio.Task[Any]) -> None:
+        self._active_tasks.discard(task)
+        if not task.cancelled():
+            exc = task.exception()
+            if exc:
+                logger.exception("Unhandled error in background job task: %s", exc)
+        self._wakeup.set()
+
+    async def _loop(self) -> None:
+        while not self._stop:
+            try:
+                while not self._stop and len(self._active_tasks) < self._max_concurrency:
+                    job = await asyncio.to_thread(
+                        self.store.claim_next_job,
+                        active_job_ids=set(self._active_job_ids),
+                    )
+                    if not job:
+                        break
+                    self._active_job_ids.add(job["id"])
+                    t = asyncio.create_task(self.process_job(job), name=f"job-{job['task_id']}")
+                    self._active_tasks.add(t)
+                    t.add_done_callback(self._on_job_task_done)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.exception("Dispatcher loop error: %s", exc)
+            self._wakeup.clear()
+            try:
+                await asyncio.wait_for(self._wakeup.wait(), timeout=2.0)
+            except asyncio.TimeoutError:
+                pass
+
+    async def process_one_now(self) -> dict[str, Any] | None:
+        """Helper for deterministic tests: claim and run one pending job synchronously."""
+        job = self.store.claim_next_job(active_job_ids=set(self._active_job_ids))
+        if not job:
+            return None
+        self._active_job_ids.add(job["id"])
+        await self.process_job(job)
+        return job
+
+    async def _lease_heartbeat(self, job_id: str, lease_token: str | None) -> None:
+        try:
+            while True:
+                await asyncio.sleep(60)
+                await asyncio.to_thread(
+                    self.store.extend_job_lease,
+                    job_id,
+                    lease_token=lease_token,
+                    lease_seconds=900,
+                )
+        except asyncio.CancelledError:
+            return
+        except Exception:
+            return
+
+    async def process_job(self, job: dict[str, Any]) -> None:
+        role = job["role"]
+        project_id = job["project_id"]
+        job_id = job["id"]
+        self._active_job_ids.add(job_id)
+        hb_task = asyncio.create_task(self._lease_heartbeat(job_id, job.get("lease_token")))
+        try:
+            if role == "PM":
+                await self._run_pm_job(job)
+            elif role == "BA":
+                await self._run_ba_job(job)
+            elif role == "Architect":
+                await self._run_architect_job(job)
+            elif role == "Coding":
+                await self._run_coding_job(job)
+            elif role == "QA":
+                await self._run_qa_job(job)
+            elif role == "Deploy":
+                payload = job.get("payload_json") or {}
+                kind = str(payload.get("kind") or "")
+                if kind == "ci_build_apk":
+                    await self._run_ci_build_apk_job(job)
+                elif kind == "local_build_apk":
+                    await self._run_local_build_apk_job(job)
+                else:
+                    await self._run_deploy_job(job)
+            else:
+                self.store.fail_job(job["id"], error=f"Vai trò không được hỗ trợ: {role}", block=True)
+        except RoleNotAssignedError as exc:
+            self.store.fail_job(job["id"], error=str(exc), block=True)
+            self.store.add_message(
+                project_id,
+                sender="pm",
+                role="System",
+                content=f"Không thể chạy ticket `{job['task_id']}`: {exc}",
+                actions=[f"job.blocked({job['task_id']})"],
+            )
+        except Exception as exc:
+            err = str(exc) or type(exc).__name__
+            is_quota = _is_quota_error(err)
+            updated = self.store.fail_job(job["id"], error=err, block=is_quota)
+            if updated and updated["status"] in ("failed", "blocked"):
+                hint = (
+                    "\n\nGợi ý: Tài khoản/worker đang hết hạn mức (quota). Hãy sang tab **Đội ngũ AI** đổi sang worker/API khác rồi bấm **Thử lại** ở Bảng việc."
+                    if is_quota
+                    else ""
+                )
+                self.store.add_message(
+                    project_id,
+                    sender="pm",
+                    role="System",
+                    content=f"Ticket `{job['task_id']}` ({role}) dừng ({updated['status']}):\n{err}{hint}",
+                    actions=[f"job.{updated['status']}({job['task_id']})"],
+                )
+        finally:
+            hb_task.cancel()
+            try:
+                await hb_task
+            except asyncio.CancelledError:
+                pass
+            self._active_job_ids.discard(job_id)
+
+    def _emit_progress(self, project_id: str, job: dict[str, Any], step: str, detail: str = "") -> None:
+        try:
+            self.store.extend_job_lease(job["id"], lease_token=job.get("lease_token"), lease_seconds=900)
+        except Exception:
+            pass
+        self.store.add_event(
+            project_id,
+            job["role"],
+            "job.progress",
+            f"[{job['task_id']}] {step}",
+            {
+                "job_id": job["id"],
+                "task_id": job["task_id"],
+                "step": step,
+                "detail": detail[:6000] if detail else "",
+            },
+        )

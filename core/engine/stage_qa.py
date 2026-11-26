@@ -1,0 +1,476 @@
+"""
+Domain: Stage 4 (Independent Creator-vs-Verifier QA Cấp 2 + Air-gapped Playwright BrowserEnv).
+Public: QAStageMixin (_run_qa_job)
+Depends: core.contracts, core.docker_sandbox, core.runtime_stacks, core.engine.prompts
+CalledBy: core.engine.dispatcher.OrchestrationEngine.process_job
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from typing import Any
+
+from ..contracts import (
+    AdversarialQAPlanEnvelope,
+    QABugItem,
+    QAResponseEnvelope,
+)
+from ..runtime_stacks import get_runtime_stack
+from .helpers import _build_metrics, _merge_usage
+from .prompts import QA_ADVERSARIAL_SYSTEM_PROMPT, QA_SYSTEM_PROMPT
+
+
+class QAStageMixin:
+    async def _run_qa_job(self, job: dict[str, Any]) -> None:
+        started = time.monotonic()
+        project_id = job["project_id"]
+        proj = self.store.get_project(project_id)
+        if not proj:
+            self.store.fail_job(job["id"], error="Dự án không tồn tại", block=True)
+            return
+
+        policy = proj.get("policy_json") or {}
+        stack_spec = get_runtime_stack(policy.get("runtime_stack"))
+        req_art = self.store.get_latest_artifact(project_id, "requirement")
+        api_art = self.store.get_latest_artifact(project_id, "api_contract")
+        adr_art = self.store.get_latest_artifact(project_id, "adr")
+        dep_art = self.store.get_latest_artifact(project_id, "deployment_manifest")
+        repo_snapshot = await asyncio.to_thread(self.workspace_mgr.get_repo_snapshot, project_id, max_total_chars=30000)
+
+        safe_pid = project_id
+        file_tree = repo_snapshot["file_tree"]
+        has_py = any(f.endswith(".py") for f in file_tree)
+        has_py_tests = any(
+            (f.startswith("tests/") or "/tests/" in f or f.split("/")[-1].startswith("test_")) and f.endswith(".py")
+            for f in file_tree
+        )
+        has_pkg = "package.json" in file_tree
+        is_flutter = bool(stack_spec.supports_flutter or "pubspec.yaml" in file_tree)
+        qa_cmds: list[str] = []
+        if is_flutter:
+            pub_flag = "" if policy.get("network_install") == "allow" else "--no-pub"
+            if policy.get("network_install") == "allow":
+                qa_cmds.append("flutter pub get")
+            qa_cmds.extend([f"flutter analyze {pub_flag}".strip(), f"flutter test {pub_flag}".strip(), f"flutter build web {pub_flag}".strip()])
+        else:
+            if has_py:
+                qa_cmds.append("python3 -m compileall -q .")
+            if has_py_tests:
+                qa_cmds.append("pytest -v")
+            elif has_pkg:
+                qa_cmds.append("npm test --if-present")
+        if not qa_cmds:
+            qa_cmds.append("ls -la")
+
+        acc_usage = _merge_usage(None, None)
+        qa_llm_calls = 0
+
+        self._emit_progress(project_id, job, f"1/4 Chạy kiểm thử nền (Coding tests) trong Docker Sandbox ({stack_spec.id}): {' && '.join(qa_cmds)}")
+        sandbox_res = await asyncio.to_thread(
+            self.sandbox.run_verify,
+            project_id=project_id,
+            workdir_rel=safe_pid,
+            commands=qa_cmds,
+            timeout_seconds=210 if is_flutter else 120,
+            image=stack_spec.sandbox_image,
+        )
+
+        req_data = (req_art["data_json"] or {}) if req_art else {}
+        adr_data = (adr_art["data_json"] or {}) if adr_art else {}
+        api_data = (api_art["data_json"] or {}) if api_art else {}
+        template_routes = ["/"] if is_flutter else await asyncio.to_thread(self._extract_template_routes, project_id)
+        auto_start_cmd = (
+            "python3 -m http.server 8000 --bind 0.0.0.0 -d build/web"
+            if is_flutter
+            else self._detect_web_start_command(project_id, file_tree, dep_art)
+        )
+
+        base_context = {
+            "project": {"name": proj["name"], "product_type": proj["product_type"], "description": proj["description"][:1200]},
+            "approved_requirement": {
+                "problem_statement": str(req_data.get("problem_statement", ""))[:1000],
+                "requirements": [
+                    {"id": r.get("id"), "title": r.get("title"), "acceptance_criteria": r.get("acceptance_criteria", [])}
+                    for r in (req_data.get("requirements") or [])
+                ],
+            },
+            "adr_summary": {"stack_summary": adr_data.get("stack_summary", ""), "folder_structure": adr_data.get("folder_structure", [])},
+            "endpoints_count": len(api_data.get("endpoints") or []),
+            "discovered_template_routes": template_routes,
+            "detected_start_command": auto_start_cmd,
+            "repo_snapshot": repo_snapshot,
+        }
+
+        # Step 2/4: Phase 4 Adversarial QA Cấp 2 (Creator vs. Verifier on isolated worktree)
+        adversarial_run: dict[str, Any] = {"ok": True, "skipped": True, "reason": "Không sinh thêm test phản biện", "logs": "", "duration_s": 0.0}
+        adv_plan: AdversarialQAPlanEnvelope | None = None
+        if has_py:
+            self._emit_progress(project_id, job, "2/4 QA Cấp 2 (Creator vs. Verifier): sinh bộ test phản biện độc lập trên worktree riêng…")
+            try:
+                adv_res, adv_meta = await self.runner.invoke_json(
+                    role="QA",
+                    system_prompt=QA_ADVERSARIAL_SYSTEM_PROMPT,
+                    user_prompt=json.dumps(base_context, ensure_ascii=False, indent=2),
+                    output_type=AdversarialQAPlanEnvelope,
+                    timeout_seconds=180,
+                )
+                acc_usage = _merge_usage(acc_usage, adv_meta.get("usage"))
+                qa_llm_calls += int(adv_meta.get("llm_calls") or 1)
+                if isinstance(adv_res, AdversarialQAPlanEnvelope):
+                    adv_plan = adv_res
+            except Exception as adv_exc:
+                adversarial_run = {
+                    "ok": True,
+                    "skipped": True,
+                    "reason": f"Bỏ qua sinh test phản biện ({str(adv_exc)[:180]})",
+                    "logs": "",
+                    "duration_s": 0.0,
+                }
+
+        if adv_plan and adv_plan.test_file_content.strip():
+            qa_wt_id = f"QA-ADV-{job['id'][:6]}"
+            async with self._git_lock(project_id):
+                qa_wt_dir, qa_rel_workdir = await asyncio.to_thread(
+                    self.workspace_mgr.create_task_worktree, project_id, qa_wt_id, proj["name"]
+                )
+            try:
+                adv_test_path = qa_wt_dir / "tests_qa_adversarial" / "test_adversarial_qa.py"
+                adv_test_path.parent.mkdir(parents=True, exist_ok=True)
+                adv_test_path.write_text(adv_plan.test_file_content, encoding="utf-8")
+                adv_res_run = await asyncio.to_thread(
+                    self.sandbox.run_verify,
+                    project_id=project_id,
+                    workdir_rel=qa_rel_workdir,
+                    commands=["pytest -v tests_qa_adversarial/test_adversarial_qa.py"],
+                    timeout_seconds=90,
+                    image=stack_spec.sandbox_image,
+                )
+                adversarial_run = {
+                    "ok": bool(adv_res_run["ok"]),
+                    "skipped": False,
+                    "summary": adv_plan.summary,
+                    "exit_code": adv_res_run["exit_code"],
+                    "duration_s": adv_res_run["duration_s"],
+                    "logs": adv_res_run["logs"][-6000:],
+                }
+                self.store.add_event(
+                    project_id,
+                    "QA",
+                    "qa.adversarial_completed",
+                    f"QA Cấp 2 (Adversarial Verifier): {'PASS' if adversarial_run['ok'] else 'FAIL'} ({adversarial_run['duration_s']}s)",
+                    {"job_id": job["id"], "ok": adversarial_run["ok"], "exit_code": adversarial_run["exit_code"]},
+                )
+            finally:
+                async with self._git_lock(project_id):
+                    await asyncio.to_thread(self.workspace_mgr.cleanup_worktree, project_id, qa_wt_id)
+
+        # Step 3/4: Phase 4 BrowserEnv Playwright Headless Audit (air-gapped --network none)
+        browser_qa_run: dict[str, Any] = {
+            "ok": True,
+            "skipped": True,
+            "reason": "Tắt bởi policy hoặc chưa có web entrypoint",
+            "issues": [],
+            "pages": [],
+            "screenshots": [],
+        }
+        allow_browser = str(policy.get("allow_browser_qa", "allow")) == "allow"
+        eff_start_cmd = (adv_plan.start_command.strip() if adv_plan and adv_plan.start_command.strip() else auto_start_cmd)
+        if allow_browser and eff_start_cmd and self.sandbox.enabled and hasattr(self.sandbox, "run_browser_qa"):
+            audit_routes: list[str] = list(template_routes)
+            if adv_plan:
+                for r in adv_plan.routes_to_audit:
+                    rr = str(r or "").strip()
+                    if rr.startswith("/") and rr not in audit_routes:
+                        audit_routes.append(rr)
+            browser_checks = [c.model_dump(mode="json") for c in (adv_plan.browser_checks if adv_plan else [])]
+            self._emit_progress(
+                project_id,
+                job,
+                f"3/4 BrowserEnv Playwright (Chromium --network none): kiểm thử {len(audit_routes)} trang & chụp bằng chứng…",
+            )
+            try:
+                browser_qa_run = await asyncio.to_thread(
+                    self.sandbox.run_browser_qa,
+                    project_id=project_id,
+                    workdir_rel=safe_pid,
+                    start_command=eff_start_cmd,
+                    routes_to_audit=audit_routes,
+                    browser_checks=browser_checks,
+                    mobile_viewport=is_flutter,
+                    timeout_seconds=120,
+                )
+                self.store.add_event(
+                    project_id,
+                    "QA",
+                    "qa.browser_completed",
+                    f"BrowserEnv Playwright: {'PASS' if browser_qa_run.get('ok') else 'FAIL'} "
+                    f"({browser_qa_run.get('pages_checked', 0)} trang, {len(browser_qa_run.get('issues') or [])} lỗi, {len(browser_qa_run.get('screenshots') or [])} ảnh)",
+                    {
+                        "job_id": job["id"],
+                        "ok": browser_qa_run.get("ok"),
+                        "pages_checked": browser_qa_run.get("pages_checked", 0),
+                        "issues": len(browser_qa_run.get("issues") or []),
+                        "screenshots": len(browser_qa_run.get("screenshots") or []),
+                    },
+                )
+            except Exception as br_exc:
+                err_txt = str(br_exc)
+                if "No such image" in err_txt or "404" in err_txt:
+                    browser_qa_run = {
+                        "ok": True,
+                        "skipped": True,
+                        "reason": "Chưa build image `ai-orchestrator-sandbox-qa:latest` (chạy `docker compose --profile images build sandbox-qa`).",
+                        "issues": [],
+                        "pages": [],
+                        "screenshots": [],
+                    }
+                else:
+                    browser_qa_run = {
+                        "ok": False,
+                        "skipped": False,
+                        "issues": [{"severity": "high", "kind": "browser_error", "route": "/", "title": "Lỗi chạy Playwright BrowserEnv", "detail": err_txt[:400]}],
+                        "pages": [],
+                        "screenshots": [],
+                    }
+
+        self._emit_progress(
+            project_id,
+            job,
+            f"4/4 Tổng hợp Verifier (Coding={'PASS' if sandbox_res['ok'] else 'FAIL'} · "
+            f"QA Cấp 2={'SKIP' if adversarial_run.get('skipped') else ('PASS' if adversarial_run['ok'] else 'FAIL')} · "
+            f"BrowserEnv={'SKIP' if browser_qa_run.get('skipped') else ('PASS' if browser_qa_run.get('ok') else 'FAIL')})…",
+            sandbox_res["logs"][-3000:],
+        )
+
+        context = {
+            **base_context,
+            "sandbox_test_run": {
+                "commands": qa_cmds,
+                "ok": sandbox_res["ok"],
+                "exit_code": sandbox_res["exit_code"],
+                "logs": sandbox_res["logs"][-5000:],
+            },
+            "adversarial_test_run": {
+                "ok": adversarial_run.get("ok", True),
+                "skipped": adversarial_run.get("skipped", True),
+                "logs": str(adversarial_run.get("logs", ""))[-4000:],
+            },
+            "browser_qa_run": {
+                "ok": browser_qa_run.get("ok", True),
+                "skipped": browser_qa_run.get("skipped", True),
+                "pages": browser_qa_run.get("pages") or [],
+                "issues": browser_qa_run.get("issues") or [],
+                "console_errors": browser_qa_run.get("console_errors") or [],
+                "failed_requests": browser_qa_run.get("failed_requests") or [],
+            },
+        }
+
+        qa_res, meta = await self.runner.invoke_json(
+            role="QA",
+            system_prompt=QA_SYSTEM_PROMPT,
+            user_prompt=json.dumps(context, ensure_ascii=False, indent=2),
+            output_type=QAResponseEnvelope,
+            timeout_seconds=200,
+        )
+        acc_usage = _merge_usage(acc_usage, meta.get("usage"))
+        qa_llm_calls += int(meta.get("llm_calls") or 1)
+        elapsed = round(time.monotonic() - started, 1)
+
+        # Synthesize concrete Bug Tickets from any real Adversarial or BrowserEnv failures the LLM missed
+        combined_bugs: list[QABugItem] = list(qa_res.bugs)
+        existing_titles = {b.title.lower() for b in combined_bugs}
+        next_bug_idx = len(combined_bugs) + 1
+
+        if not adversarial_run.get("skipped") and not adversarial_run.get("ok"):
+            if not any("phản biện" in t or "adversarial" in t for t in existing_titles):
+                combined_bugs.append(
+                    QABugItem(
+                        id=f"BUG-{next_bug_idx:02d}",
+                        severity="critical",
+                        title="Bộ test phản biện độc lập QA Cấp 2 thất bại",
+                        repro_steps="pytest -v tests_qa_adversarial/test_adversarial_qa.py",
+                        expected="Toàn bộ test phản biện độc lập PASS",
+                        actual=str(adversarial_run.get("logs") or "")[-800:],
+                        affected_files=[],
+                    )
+                )
+                next_bug_idx += 1
+
+        for br_issue in browser_qa_run.get("issues") or []:
+            sev = str(br_issue.get("severity") or "high")
+            if sev not in ("critical", "high", "medium", "low"):
+                sev = "high"
+            title = str(br_issue.get("title") or "Lỗi trình duyệt Playwright")
+            if title.lower() in existing_titles:
+                continue
+            existing_titles.add(title.lower())
+            combined_bugs.append(
+                QABugItem(
+                    id=f"BUG-{next_bug_idx:02d}",
+                    severity=sev,  # type: ignore[arg-type]
+                    title=title,
+                    repro_steps=f"Mở {br_issue.get('route', '/')} trong Playwright Chromium headless",
+                    expected="HTTP 200, có đầy đủ giao diện/form thật, 0 lỗi JS console, không tràn/đè layout",
+                    actual=str(br_issue.get("detail") or ""),
+                    affected_files=[],
+                )
+            )
+            next_bug_idx += 1
+
+        adv_ok = bool(adversarial_run.get("skipped") or adversarial_run.get("ok"))
+        browser_ok = bool(browser_qa_run.get("skipped") or browser_qa_run.get("ok"))
+        has_blocking_bug = any(b.severity in ("critical", "high") for b in combined_bugs)
+        effective_passed = bool(qa_res.passed and sandbox_res["ok"] and adv_ok and browser_ok and not has_blocking_bug)
+
+        creator = f"QA ({meta['connection_name']} · {meta['model']} · {elapsed}s)"
+        saved_test = self.store.save_artifact(
+            project_id,
+            kind="test_result",
+            title="Test Result · QA Cấp 2 & BrowserEnv",
+            stage_label="Giai đoạn 4",
+            owner_role="QA",
+            status="in_review",
+            data={
+                "passed": effective_passed,
+                "summary": qa_res.summary,
+                "sandbox_run": sandbox_res,
+                "adversarial_run": adversarial_run,
+                "browser_qa": browser_qa_run,
+                "commands": qa_cmds,
+                "fr_checks": [c.model_dump(mode="json") for c in qa_res.fr_checks],
+                "recommendations": qa_res.recommendations,
+                "bug_count": len(combined_bugs),
+            },
+            diagrams=[],
+            validation={
+                "valid": effective_passed,
+                "sandbox_ok": sandbox_res["ok"],
+                "adversarial_ok": adv_ok,
+                "browser_ok": browser_ok,
+                "bug_count": len(combined_bugs),
+                "screenshots": len(browser_qa_run.get("screenshots") or []),
+            },
+            created_by=creator,
+        )
+
+        actions = [
+            f"{meta['connection_name']} · {meta['model']} · {elapsed}s",
+            f"qa.sandbox={'PASS' if sandbox_res['ok'] else 'FAIL'}",
+            f"qa.adversarial={'SKIP' if adversarial_run.get('skipped') else ('PASS' if adv_ok else 'FAIL')}",
+            f"qa.browser={'SKIP' if browser_qa_run.get('skipped') else ('PASS' if browser_ok else 'FAIL')}",
+            f"artifact.created(test_result@v{saved_test['version']})",
+        ]
+
+        if combined_bugs or not effective_passed:
+            bugs_data = [b.model_dump(mode="json") for b in combined_bugs]
+            if not bugs_data and not sandbox_res["ok"]:
+                bugs_data = [
+                    {
+                        "id": "BUG-01",
+                        "severity": "critical",
+                        "title": "Kiểm thử tự động trong Docker Sandbox thất bại",
+                        "repro_steps": " && ".join(qa_cmds),
+                        "expected": "Exit code 0",
+                        "actual": sandbox_res["logs"][-800:],
+                        "affected_files": [],
+                    }
+                ]
+            saved_bugs = self.store.save_artifact(
+                project_id,
+                kind="bug_ticket",
+                title="Bug Ticket · Phiếu lỗi",
+                stage_label="Giai đoạn 4",
+                owner_role="QA",
+                status="in_review",
+                data={
+                    "bugs": bugs_data,
+                    "qa_summary": qa_res.summary,
+                    "sandbox_logs": sandbox_res["logs"][-4000:],
+                    "adversarial_logs": str(adversarial_run.get("logs") or "")[-3000:],
+                    "browser_issues": browser_qa_run.get("issues") or [],
+                },
+                diagrams=[],
+                validation={"open_bugs": len(bugs_data)},
+                created_by=creator,
+            )
+            actions.append(f"artifact.created(bug_ticket@v{saved_bugs['version']})")
+
+        self.store.update_project(project_id, stage=max(4, proj["stage"]))
+        mode = proj.get("oversight_mode", "steer")
+        max_qa_cycles = max(0, min(2, int(policy.get("max_qa_bugfix_cycles", 1))))
+        prior_bugfixes = sum(1 for j in self.store.list_jobs(project_id) if j["task_id"].startswith("BUGFIX-"))
+
+        gate3_note = ""
+        if effective_passed and mode in ("semi_auto", "autonomous"):
+            self.store.approve_artifact(project_id, "test_result")
+            self.store.update_project(project_id, stage=5)
+            actions.append(f"gate.auto_approved(GATE-3, mode={mode})")
+            if not self.store.has_active_job(project_id, "Deploy"):
+                seq_num = len(self.store.list_jobs(project_id)) + 1
+                dep_job = self.store.enqueue_job(
+                    project_id,
+                    task_id=f"DEPLOY-{seq_num:02d}",
+                    role="Deploy",
+                    title="Đóng gói Deployment Manifest & Khởi chạy ứng dụng trong Docker Local Preview",
+                    payload={"kind": "deploy_local"},
+                )
+                actions.append(f"dispatch.deploy({dep_job['task_id']})")
+                self.notify()
+            gate3_note = f"Chế độ **`{mode}`**: QA PASS (Coding + Phản biện + BrowserEnv) → **Tự động duyệt Cổng #3** và chuyển ngay sang phòng **Deploy** bật bản chạy thử Docker!"
+        elif not effective_passed and mode == "autonomous" and prior_bugfixes < max_qa_cycles and not self.store.has_active_job(project_id, "Coding"):
+            seq_num = len(self.store.list_jobs(project_id)) + 1
+            bf_job = self.store.enqueue_job(
+                project_id,
+                task_id=f"BUGFIX-{seq_num:02d}",
+                role="Coding",
+                title=f"Tự động sửa {len(combined_bugs) or 1} lỗi từ QA Cấp 2 (vòng {prior_bugfixes + 1}/{max_qa_cycles})",
+                payload={
+                    "kind": "fix_bugs",
+                    "bugs": [b.model_dump(mode="json") for b in combined_bugs],
+                    "qa_logs": (sandbox_res["logs"][-2000:] + "\n" + str(adversarial_run.get("logs") or "")[-2000:]).strip(),
+                },
+            )
+            actions.append(f"auto_bugfix({bf_job['task_id']})")
+            self.notify()
+            gate3_note = f"Chế độ **`autonomous`**: Phát hiện {len(combined_bugs)} lỗi QA → **Tự động giao Coding sửa Bug (`{bf_job['task_id']}`, vòng {prior_bugfixes + 1}/{max_qa_cycles})** rồi kiểm thử lại."
+        else:
+            actions.append("gate.opened(GATE-3)")
+            gate3_note = (
+                "Mời bạn xem chi tiết ở Tab **Hồ sơ & Sơ đồ → Test Result**, rồi bấm **Duyệt QA & Chạy thử trong Docker (Cổng #3)**."
+                if effective_passed
+                else "Bạn có thể bấm **Giao Coding sửa Bug** ở thẻ bên dưới để tự động vá lỗi và test lại, hoặc vẫn duyệt sang Bàn giao để chạy thử."
+            )
+
+        verdict_txt = (
+            "✅ **ĐẠT (PASS)**"
+            if effective_passed
+            else f"⚠️ **CẦN SỬA ({len(combined_bugs)} lỗi · Sandbox {'PASS' if sandbox_res['ok'] else 'FAIL'} · "
+            f"QA Cấp 2 {'SKIP' if adversarial_run.get('skipped') else ('PASS' if adv_ok else 'FAIL')} · "
+            f"BrowserEnv {'SKIP' if browser_qa_run.get('skipped') else ('PASS' if browser_ok else 'FAIL')})**"
+        )
+        self.store.add_message(
+            project_id,
+            sender="pm",
+            role="PM",
+            content=(
+                f"Phòng **QA** ({meta['connection_name']} · `{meta['model']}` · {elapsed}s) đã hoàn tất kiểm thử 3 lớp — Kết quả: {verdict_txt}\n\n"
+                f"{qa_res.summary}\n\n"
+                f"{gate3_note}"
+            ),
+            actions=actions,
+        )
+        self.store.complete_job(
+            job["id"],
+            worker_name=meta["connection_name"],
+            model_used=meta["model"],
+            result={
+                "passed": effective_passed,
+                "bug_count": len(combined_bugs),
+                "sandbox": sandbox_res,
+                "adversarial_ok": adv_ok,
+                "browser_ok": browser_ok,
+                "duration_s": elapsed,
+            },
+            metrics=_build_metrics(meta, elapsed, usage_override=acc_usage, extra={"llm_calls": qa_llm_calls}),
+        )
