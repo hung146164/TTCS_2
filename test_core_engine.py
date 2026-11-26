@@ -1591,4 +1591,88 @@ def test_user_code_fix_request_uses_payload_bugs_not_stale_bug_ticket(tmp_path):
     assert "STALE_OLD_INDEX_HTML_BUG" not in captured_prompts[0]
 
 
+def test_harness_v3_context_slicer_micro_gates_error_slicer_and_skills(tmp_path):
+    from core.context_slicer import build_surgical_repo_context, extract_file_skeleton
+    from core.harness_gates import distill_failure_summary, run_static_micro_gates, slice_sandbox_error
+    from core.skills import load_stack_skill
+
+    # 1. Modular Stack Skills load cleanly per runtime
+    fl_skill = load_stack_skill("flutter-mobile")
+    py_skill = load_stack_skill("python-fastapi")
+    nd_skill = load_stack_skill("node-react-vite")
+    assert "MODE_STREAM" in fl_skill and "Conditional Import" in fl_skill
+    assert "SQLite WAL" in py_skill and "0" in py_skill
+    assert "8000" in nd_skill
+
+    # 2. Rule-Based AST/Regex Skeleton Context Elision shrinks non-target files >60%
+    repo = tmp_path / "repo"
+    (repo / "app").mkdir(parents=True)
+    big_py = (
+        "from fastapi import APIRouter\nrouter = APIRouter()\n\n"
+        "@router.get('/api/items')\n"
+        "def list_items(limit: int = 20) -> list[dict]:\n"
+        + ("    x = 'long implementation detail line for padding'\n" * 60)
+        + "    return []\n"
+    )
+    target_py = "def edit_me(a: int) -> int:\n    return a + 1\n"
+    (repo / "app" / "items.py").write_text(big_py, encoding="utf-8")
+    (repo / "app" / "target.py").write_text(target_py, encoding="utf-8")
+
+    skel = extract_file_skeleton("app/items.py", big_py)
+    assert "@router.get('/api/items')" in skel and "def list_items(" in skel and "-> list[dict]: ..." in skel
+    assert len(skel) < len(big_py) * 0.2
+
+    ctx = build_surgical_repo_context(
+        repo,
+        ["app/items.py", "app/target.py"],
+        target_files=["app/target.py"],
+        budget_chars=8000,
+    )
+    assert "app/target.py" in ctx["full_files"]
+    assert "app/items.py" in ctx["skeleton_files"]
+    assert ctx["stats"]["saved_pct"] >= 60.0
+    assert "list_items" in ctx["project_map"]
+
+    # 3. 0-Token Static Micro-Gates catch syntax errors, TODO stubs, empty HTML, and Flutter web-only import leaks
+    wt = tmp_path / "wt"
+    (wt / "lib").mkdir(parents=True)
+    (wt / "templates").mkdir(parents=True)
+    (wt / "bad.py").write_text("def broken(:\n    pass\n", encoding="utf-8")
+    (wt / "stub.py").write_text("def work():\n    raise NotImplementedError()\n", encoding="utf-8")
+    (wt / "templates" / "login.html").write_text("<h1>Login</h1>", encoding="utf-8")
+    (wt / "lib" / "audio.dart").write_text("import 'dart:js_interop';\nvoid play() {}\n", encoding="utf-8")
+    (wt / "lib" / "audio_web.dart").write_text("import 'dart:js_interop';\nvoid play() {}\n", encoding="utf-8")
+
+    mg = run_static_micro_gates(
+        wt,
+        changed_files=["bad.py", "stub.py", "templates/login.html", "lib/audio.dart", "lib/audio_web.dart"],
+        supports_flutter=True,
+        supports_python=True,
+    )
+    assert mg["ok"] is False
+    joined = "\n".join(mg["violations"])
+    assert "bad.py" in joined
+    assert "stub.py" in joined
+    assert "templates/login.html" in joined
+    assert "lib/audio.dart" in joined
+    assert "lib/audio_web.dart" not in joined  # web-only import IS allowed in *_web.dart!
+
+    # 4. Surgical Error Slicer extracts numbered ±12 lines + Failure Distiller
+    (wt / "app_ok.py").write_text("\n".join(f"x_{i} = {i}" for i in range(1, 35)) + "\n", encoding="utf-8")
+    noisy_log = (
+        ("noise framework frame\n" * 80)
+        + 'File "/workspaces/p1/.worktrees/T-01/app_ok.py", line 20, in run\n'
+        + "AssertionError: expected 2048 got 1024\n"
+    )
+    sliced = slice_sandbox_error(noisy_log, wt, context_radius=4)
+    assert sliced["code_snippets"] and sliced["code_snippets"][0]["file"] == "app_ok.py"
+    assert ">>   20 | x_20 = 20" in sliced["compact_text"]
+    assert "AssertionError: expected 2048 got 1024" in sliced["compact_text"]
+    assert len(sliced["compact_text"]) < len(noisy_log)
+
+    dist = distill_failure_summary(noisy_log, exit_code=1, commands=["pytest -v"])
+    assert "AssertionError: expected 2048 got 1024" in dist
+
+
+
 

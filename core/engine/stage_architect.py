@@ -18,6 +18,7 @@ from ..contracts import (
 )
 from ..diagram_standards import COMPANY_DIAGRAM_STANDARD_ARCHITECT
 from ..runtime_stacks import get_runtime_stack
+from ..skills import load_stack_skill
 from .helpers import _build_metrics, _merge_usage
 from .prompts import ARCHITECT_SYSTEM_PROMPT, DiagramRepairBundle
 
@@ -43,6 +44,9 @@ class ArchitectStageMixin:
         resolved_objs = [o for o in all_objs if o["status"] == "resolved"]
         prev_adr = self.store.get_latest_artifact(project_id, "adr")
 
+        policy = proj.get("policy_json") or {}
+        stack_spec = get_runtime_stack(policy.get("runtime_stack"))
+        stack_skill = load_stack_skill(stack_spec.id)
         context = {
             "project": {
                 "name": proj["name"],
@@ -60,6 +64,8 @@ class ArchitectStageMixin:
             "previous_adr": prev_adr["data_json"] if prev_adr else None,
             "pm_assignment": job["payload_json"],
         }
+        if stack_skill:
+            context["stack_engineering_skill"] = stack_skill
 
         envelope, meta = await self.runner.invoke_json(
             role="Architect",

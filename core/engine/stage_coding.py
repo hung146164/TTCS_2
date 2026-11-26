@@ -18,8 +18,11 @@ from ..contracts import (
     CodingTaskResponseEnvelope,
     parse_coding_response,
 )
+from ..context_slicer import build_surgical_repo_context
+from ..harness_gates import distill_failure_summary, run_static_micro_gates, slice_sandbox_error
 from ..llm_runner import AgenticNotSupportedError, RoleLLMRunner
 from ..runtime_stacks import get_runtime_stack
+from ..skills import load_stack_skill
 from .helpers import _build_metrics, _merge_usage
 from .prompts import CODING_AGENTIC_PROMPT, CODING_SYSTEM_PROMPT
 
@@ -314,7 +317,15 @@ class CodingStageMixin:
                 task_id,
                 proj["name"],
             )
-            repo_snapshot = await asyncio.to_thread(self.workspace_mgr.get_repo_snapshot, project_id)
+            file_tree = await asyncio.to_thread(self.workspace_mgr.list_files, project_id)
+            ctx_budget = 9000 if policy.get("context_budget") == "compact" else 16000
+            repo_snapshot = await asyncio.to_thread(
+                build_surgical_repo_context,
+                wt_dir,
+                file_tree,
+                target_files=allowed_files,
+                budget_chars=ctx_budget,
+            )
 
         req_data = (req_art["data_json"] or {}) if req_art else {}
         adr_data = (adr_art["data_json"] or {}) if adr_art else {}
@@ -406,6 +417,10 @@ class CodingStageMixin:
         patches_applied_total = 0
         agentic_mode = False
         agentic_turns = 0
+
+        stack_skill = load_stack_skill(stack_spec.id)
+        if stack_skill:
+            context["stack_engineering_skill"] = stack_skill
 
         if stack_spec.supports_flutter:
             context["flutter_runtime_guidance"] = (
@@ -509,23 +524,49 @@ class CodingStageMixin:
                 stack_image=stack_spec.sandbox_image,
             )
 
+            # Harness v3: 0-Token Deterministic Static Micro-Gates (syntax, stub/TODO, Flutter web-only import guard)
+            changed_now = await asyncio.to_thread(self.workspace_mgr.get_worktree_changed_files, wt_dir)
+            micro_gate = await asyncio.to_thread(
+                run_static_micro_gates,
+                wt_dir,
+                changed_files=changed_now,
+                supports_flutter=stack_spec.supports_flutter,
+                supports_python=stack_spec.supports_python,
+            )
+
             verify_cmds = code_res.verify_commands_override or default_verify
             if stack_spec.supports_flutter:
                 verify_cmds = self._normalize_flutter_verify_commands(verify_cmds)
             verify_timeout = 180 if stack_spec.supports_flutter else 90
-            self._emit_progress(
-                project_id,
-                job,
-                f"3/5 Đang chạy kiểm thử chính thức trong Docker Sandbox (--network none · {stack_spec.id}): {' && '.join(verify_cmds)[:120]}",
-            )
-            sandbox_res = await asyncio.to_thread(
-                self.sandbox.run_verify,
-                project_id=project_id,
-                workdir_rel=rel_workdir,
-                commands=verify_cmds,
-                timeout_seconds=verify_timeout,
-                image=stack_spec.sandbox_image,
-            )
+            if not micro_gate["ok"]:
+                self.store.add_event(
+                    project_id,
+                    "Coding",
+                    "coding.micro_gate_blocked",
+                    f"0-token Micro-Gate chặn {len(micro_gate['violations'])} lỗi cơ học ở {task_id} trước khi chạy Docker",
+                    {"job_id": job["id"], "violations": micro_gate["violations"]},
+                )
+                sandbox_res = {
+                    "ok": False,
+                    "exit_code": 2,
+                    "logs": micro_gate["summary"],
+                    "duration_s": 0.0,
+                    "mode": "micro_gate:0_token",
+                }
+            else:
+                self._emit_progress(
+                    project_id,
+                    job,
+                    f"3/5 Đang chạy kiểm thử chính thức trong Docker Sandbox (--network none · {stack_spec.id}): {' && '.join(verify_cmds)[:120]}",
+                )
+                sandbox_res = await asyncio.to_thread(
+                    self.sandbox.run_verify,
+                    project_id=project_id,
+                    workdir_rel=rel_workdir,
+                    commands=verify_cmds,
+                    timeout_seconds=verify_timeout,
+                    image=stack_spec.sandbox_image,
+                )
 
             # Policy-bounded multi-round auto-fix (Agentic OR Targeted Patch) + Stagnation Guard + Anti-Test-Weakening Guard
             baseline_tests = await asyncio.to_thread(self.workspace_mgr.count_test_cases, wt_dir)
@@ -545,24 +586,28 @@ class CodingStageMixin:
                 prev_err_sig = cur_err_sig
                 autofix_rounds_used = fix_round
 
+                err_slice = await asyncio.to_thread(slice_sandbox_error, sandbox_res["logs"], wt_dir)
+                distilled_err = distill_failure_summary(
+                    sandbox_res["logs"], exit_code=sandbox_res["exit_code"], commands=verify_cmds
+                )
                 self._emit_progress(
                     project_id,
                     job,
                     f"4/5 Docker Sandbox báo lỗi (exit {sandbox_res['exit_code']}) — tự sửa {'Agentic CLI' if agentic_mode else 'Targeted Patch'} vòng {fix_round}/{max_autofix}…",
-                    sandbox_res["logs"][-4000:],
+                    distilled_err + "\n\n" + err_slice["compact_text"],
                 )
                 self.store.add_event(
                     project_id,
                     "Coding",
                     "coding.sandbox_retry",
                     f"Docker Sandbox báo lỗi ở {task_id} (exit {sandbox_res['exit_code']}) — Coding tự sửa vòng {fix_round}/{max_autofix}",
-                    {"job_id": job["id"], "task_id": job["task_id"], "round": fix_round, "exit_code": sandbox_res["exit_code"], "logs": sandbox_res["logs"][-2000:]},
+                    {"job_id": job["id"], "task_id": job["task_id"], "round": fix_round, "exit_code": sandbox_res["exit_code"], "logs": distilled_err + "\n" + err_slice["compact_text"][:1600]},
                 )
 
                 if agentic_mode:
                     fix_note = (
                         f"Lệnh verify chính thức (`{' && '.join(verify_cmds)}`) bị FAIL với exit_code={sandbox_res['exit_code']}.\n"
-                        f"Log lỗi:\n{sandbox_res['logs'][-4000:]}\n\n"
+                        f"{err_slice['compact_text']}\n\n"
                         "Hãy đọc file lỗi trong thư mục hiện tại, sửa tận gốc nguyên nhân và tự chạy lại lệnh verify cho tới khi PASS 100%. "
                         "NGHIÊM CẤM xóa test hoặc làm yếu assertion!"
                         + (f"\nCẢNH BÁO: {weakening_warning}" if weakening_warning else "")
@@ -598,7 +643,8 @@ class CodingStageMixin:
                         "sandbox_failure": {
                             "commands": verify_cmds,
                             "exit_code": sandbox_res["exit_code"],
-                            "logs": sandbox_res["logs"][-5000:],
+                            "distilled": distilled_err,
+                            "surgical_error_slice": err_slice["compact_text"],
                         },
                         "instruction": (
                             "ƯU TIÊN dùng khối `<<<PATCH:duong/dan>>>` (`<<<SEARCH>>>` / `<<<REPLACE>>>` / `<<<END_PATCH>>>`) "

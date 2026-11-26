@@ -7,7 +7,8 @@
 | Need to inspect or modify… | Primary File(s) |
 |---|---|
 | Job queue, PostgreSQL schema, lease heartbeat, telemetry | `core/db.py`, `core/engine/dispatcher.py` |
-| System prompts, UI standards, AI modularity rules | `core/engine/prompts.py`, `core/diagram_standards.py` |
+| System prompts, UI standards, Stack Skills | `core/engine/prompts.py`, `core/skills/*.md`, `core/diagram_standards.py` |
+| Context Slicing (AST Skeleton), 0-token Micro-Gates, Error Slicer | `core/context_slicer.py`, `core/harness_gates.py` |
 | Stage 0–1 (PM chat intent, BA Requirement spec) | `core/engine/stage_pm_ba.py` |
 | Stage 2 (Architect ADR, API Contract, Wave DAG, Mermaid repair) | `core/engine/stage_architect.py` |
 | Stage 3 (Coding Git Worktree, Agentic CLI, Patch/Autofix, Bugfix) | `core/engine/stage_coding.py`, `core/workspace_git.py` |
@@ -45,6 +46,9 @@ core/
   workspace_git.py          # Isolated Git repo, Task Worktree, Scope Guard, APK locator, ZIP export
   docker_sandbox.py         # Ephemeral verify/install/QA/Flutter containers + Local Preview (:8100-8199)
   github_ci.py              # Encrypted GitHub CI config + safe ephemeral-header git push + Actions polling
+  context_slicer.py         # Rule-based AST/Regex Skeleton context elision + auto PROJECT_MAP.md
+  harness_gates.py          # 0-token Static Micro-Gates, Surgical Error Slicer & Failure Distiller
+  skills/                   # Per-stack Engineering Playbooks (`flutter_mobile.md`, `python_fastapi.md`, `node_react.md`)
   runtime_stacks.py         # Stack presets (`python-fastapi`, `node-react-vite`, `fullstack-py-node`, `flutter-mobile`)
   llm_runner.py             # RoleLLMRunner (Agentic workspace & JSON/text calls, retry on empty)
   cli_adapters.py           # CLI plugin registry (`antigravity`, `codex`, `claude_code`, `ollama`)
