@@ -108,10 +108,18 @@ class QAStageMixin:
             "repo_snapshot": repo_snapshot,
         }
 
-        # Step 2/4: Phase 4 Adversarial QA Cấp 2 (Creator vs. Verifier on isolated worktree)
-        adversarial_run: dict[str, Any] = {"ok": True, "skipped": True, "reason": "Không sinh thêm test phản biện", "logs": "", "duration_s": 0.0}
+        # Step 2/4: Phase 4 Adversarial QA Cấp 2 (Creator vs. Verifier on isolated worktree — Python stacks only)
+        adversarial_run: dict[str, Any] = {
+            "ok": True,
+            "skipped": True,
+            "reason": "Dự án Flutter/non-Python kiểm thử bằng test native + Playwright (không chạy pytest)"
+            if (is_flutter or not stack_spec.supports_python)
+            else "Không sinh thêm test phản biện",
+            "logs": "",
+            "duration_s": 0.0,
+        }
         adv_plan: AdversarialQAPlanEnvelope | None = None
-        if has_py:
+        if has_py and stack_spec.supports_python and not is_flutter:
             self._emit_progress(project_id, job, "2/4 QA Cấp 2 (Creator vs. Verifier): sinh bộ test phản biện độc lập trên worktree riêng…")
             try:
                 adv_res, adv_meta = await self.runner.invoke_json(

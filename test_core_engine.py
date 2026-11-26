@@ -1390,3 +1390,107 @@ def test_github_ci_config_store_encryption_and_workflow_yaml(tmp_path):
     assert "flutter build apk --release --target-platform android-arm64" in yaml_txt
     assert "dist/game-2048-release.apk" in yaml_txt
 
+
+def test_all_python_modules_pass_static_ast_undefined_name_audit():
+    import ast, builtins, pathlib
+
+    builtin_names = set(dir(builtins)) | {"__file__", "__name__", "__doc__", "__all__", "__annotations__", "__package__"}
+    root = pathlib.Path(__file__).parent
+    files = [
+        root / "app.py",
+        root / "manager/app.py",
+        root / "docker-proxy/proxy.py",
+        *sorted((root / "core").glob("*.py")),
+        *sorted((root / "core/engine").glob("*.py")),
+        *sorted((root / "routers").glob("*.py")),
+    ]
+    issues = []
+    for p in files:
+        tree = ast.parse(p.read_text(encoding="utf-8"))
+        defined = set(builtin_names)
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                for a in node.names:
+                    defined.add(a.asname or a.name.split(".")[0])
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                defined.add(node.name)
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    for arg in node.args.posonlyargs + node.args.args + node.args.kwonlyargs:
+                        defined.add(arg.arg)
+                    if node.args.vararg:
+                        defined.add(node.args.vararg.arg)
+                    if node.args.kwarg:
+                        defined.add(node.args.kwarg.arg)
+            elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+                defined.add(node.id)
+            elif isinstance(node, ast.ExceptHandler) and node.name:
+                defined.add(node.name)
+            elif isinstance(node, ast.comprehension):
+                for t in ast.walk(node.target):
+                    if isinstance(t, ast.Name):
+                        defined.add(t.id)
+            elif isinstance(node, ast.Lambda):
+                for arg in node.args.posonlyargs + node.args.args + node.args.kwonlyargs:
+                    defined.add(arg.arg)
+                if node.args.vararg:
+                    defined.add(node.args.vararg.arg)
+                if node.args.kwarg:
+                    defined.add(node.args.kwarg.arg)
+        used = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
+        missing = sorted(used - defined)
+        if missing:
+            issues.append((str(p.relative_to(root)), missing))
+    assert issues == [], f"Undefined names detected: {issues}"
+
+
+def test_flutter_qa_skips_python_pytest_even_if_helper_py_script_exists(tmp_path):
+    from core.contracts import FRCheckItem, QAResponseEnvelope
+    from core.workspace_git import ProjectWorkspaceManager
+
+    pm_reply = PMTurnResult(intent="note_only", reply_to_user="OK")
+    ba_reply = BAResponseEnvelope(
+        summary="BA",
+        requirement=RequirementArtifact(
+            product_type="mobile_app",
+            problem_statement="Game 2048 mobile",
+            requirements=[RequirementItem(id="FR-01", priority="P0", title="Sound", acceptance_criteria=["AC-01: play"])],
+            diagrams=[],
+        ),
+    )
+    qa_reply = QAResponseEnvelope(summary="All good", passed=True, fr_checks=[FRCheckItem(fr_id="FR-01", status="pass", evidence="20/20")])
+
+    class QARunner(FakeRunner):
+        async def invoke_json(self, *, role, system_prompt, user_prompt, output_type, timeout_seconds=150):
+            if role == "QA":
+                return qa_reply, {"connection_name": "M", "provider": "managed", "model": "m", "usage": {}}
+            return await super().invoke_json(role=role, system_prompt=system_prompt, user_prompt=user_prompt, output_type=output_type, timeout_seconds=timeout_seconds)
+
+    class InspectSandbox(FakeSandbox):
+        def run_verify(self, *, project_id, workdir_rel, commands, timeout_seconds=90, image=None):
+            self.verify_calls.append(list(commands))
+            return {"ok": True, "exit_code": 0, "logs": "20 passed", "duration_s": 1.0, "mode": "docker_sandbox"}
+
+    wm = ProjectWorkspaceManager(tmp_path / "ws_fl_py")
+    sb = InspectSandbox()
+    store = CoreStore(build_engine(tmp_path / "fl_py.db"))
+    engine = OrchestrationEngine(store, QARunner(pm_reply, ba_reply), workspace_mgr=wm, sandbox=sb)
+    proj = store.create_project(
+        name="Game2048",
+        product_type="Mobile / Desktop App",
+        workspace_path="",
+        verify_command="",
+        description="2048",
+        policy_json={"runtime_stack": "flutter-mobile", "allow_browser_qa": "block"},
+    )
+    pdir = wm.ensure_repo(proj["id"], project_name="Game2048")
+    (pdir / "pubspec.yaml").write_text("name: game2048\n", encoding="utf-8")
+    (pdir / "tool").mkdir(exist_ok=True)
+    (pdir / "tool" / "gen_wav.py").write_text("print('wav')\n", encoding="utf-8")
+    store.enqueue_job(proj["id"], role="QA", task_id="QA-01", title="QA", payload={})
+    asyncio.run(engine.process_one_now())
+    # Must NEVER attempt to run `pytest` inside a Flutter project even with tool/gen_wav.py present!
+    flat_cmds = " ".join(" ".join(c) for c in sb.verify_calls)
+    assert "pytest" not in flat_cmds
+    assert "flutter analyze --no-fatal-infos" in flat_cmds
+
+
