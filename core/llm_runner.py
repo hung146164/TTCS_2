@@ -19,6 +19,10 @@ class RoleNotAssignedError(RuntimeError):
     """Raised when a role has no AI connection assigned yet."""
 
 
+class AgenticNotSupportedError(RuntimeError):
+    """Raised when a role's connection does not support direct Agentic Workspace CLI execution."""
+
+
 class StructuredRunResult(BaseModel):
     parsed: Any
     connection_name: str
@@ -301,40 +305,112 @@ class RoleLLMRunner:
         lock_key = str(conn.get("worker_id") or conn.get("id") or conn_name)
 
         async with self._lock_for(lock_key):
-            full_prompt = f"{system_prompt.strip()}\n\n--- INPUT ---\n{user_prompt.strip()}"
-            if provider == "managed":
-                manager_url = os.environ.get("WORKER_MANAGER_URL", "http://127.0.0.1:8060").rstrip("/")
-                async with httpx.AsyncClient(timeout=timeout_seconds + 25) as http:
-                    res = await http.post(
-                        f"{manager_url}/api/workers/{endpoint}/run",
-                        json={"prompt": full_prompt, "timeout_seconds": timeout_seconds},
+            acc_usage = _normalize_usage(None)
+            used_model = model
+            for attempt in range(2):
+                retry_hint = (
+                    "\n\nLƯU Ý QUAN TRỌNG: Lần gọi trước trả về nội dung rỗng. "
+                    "KHÔNG gọi tool, hãy in TRỰC TIẾP các khối <<<SUMMARY>>> và <<<PATCH:...>>> hoặc <<<FILE:...>>> ngay bây giờ."
+                    if attempt > 0
+                    else ""
+                )
+                full_prompt = f"{system_prompt.strip()}\n\n--- INPUT ---\n{user_prompt.strip()}{retry_hint}"
+                if provider == "managed":
+                    manager_url = os.environ.get("WORKER_MANAGER_URL", "http://127.0.0.1:8060").rstrip("/")
+                    async with httpx.AsyncClient(timeout=timeout_seconds + 25) as http:
+                        res = await http.post(
+                            f"{manager_url}/api/workers/{endpoint}/run",
+                            json={"prompt": full_prompt, "timeout_seconds": timeout_seconds},
+                        )
+                        if res.status_code != 200:
+                            try:
+                                detail = res.json().get("detail", res.text[:500])
+                            except ValueError:
+                                detail = res.text[:500]
+                            raise RuntimeError(f"Worker {conn_name}: {detail}")
+                        body = res.json()
+                    raw_text = str(body.get("text") or "")
+                    used_model = str(body.get("model") or model or "CLI default")
+                    acc_usage = _merge_usage(acc_usage, _normalize_usage(body.get("usage")))
+                elif provider in ("openai", "gemini", "anthropic", "groq", "compatible"):
+                    raw_text, call_usage = await _call_api_provider(
+                        provider=provider,
+                        endpoint=endpoint,
+                        model=model,
+                        secret=secret,
+                        system_prompt=system_prompt,
+                        user_prompt=user_prompt + retry_hint,
+                        timeout_seconds=timeout_seconds,
+                        json_mode=False,
                     )
-                    if res.status_code != 200:
-                        try:
-                            detail = res.json().get("detail", res.text[:500])
-                        except ValueError:
-                            detail = res.text[:500]
-                        raise RuntimeError(f"Worker {conn_name}: {detail}")
-                    body = res.json()
-                raw_text = str(body.get("text") or "")
-                used_model = str(body.get("model") or model or "CLI default")
-                usage = _normalize_usage(body.get("usage"))
-            elif provider in ("openai", "gemini", "anthropic", "groq", "compatible"):
-                raw_text, usage = await _call_api_provider(
-                    provider=provider,
-                    endpoint=endpoint,
-                    model=model,
-                    secret=secret,
-                    system_prompt=system_prompt,
-                    user_prompt=user_prompt,
-                    timeout_seconds=timeout_seconds,
-                    json_mode=False,
+                    used_model = model
+                    acc_usage = _merge_usage(acc_usage, call_usage)
+                else:
+                    raise RuntimeError(
+                        f"Kết nối {conn_name} dùng loại {provider} không hỗ trợ chạy trong Docker."
+                    )
+                if raw_text.strip():
+                    return raw_text, {
+                        "connection_name": conn_name,
+                        "provider": provider,
+                        "model": used_model,
+                        "usage": acc_usage,
+                        "llm_calls": attempt + 1,
+                    }
+            raise ValueError("Model trả về nội dung rỗng")
+
+    async def invoke_agentic_workspace(
+        self,
+        *,
+        role: str,
+        prompt: str,
+        workdir_rel: str,
+        timeout_seconds: int = 360,
+    ) -> tuple[str, dict[str, Any]]:
+        """Run a real multi-turn Agentic CLI coding session directly inside an isolated Docker worktree."""
+        conn = self.resolve_role_connection(role)
+        if not conn:
+            raise RoleNotAssignedError(
+                f"Vai trò {role} chưa được gắn kết nối AI. Hãy vào tab Đội ngũ AI để gán kết nối (API hoặc Worker) cho {role}."
+            )
+        provider = conn["provider"]
+        if provider != "managed":
+            raise AgenticNotSupportedError(f"Provider {provider} không hỗ trợ Agentic Workspace trực tiếp")
+
+        model = conn.get("model") or ""
+        endpoint = conn.get("endpoint") or ""
+        conn_name = conn.get("name") or role
+        lock_key = str(conn.get("worker_id") or conn.get("id") or conn_name)
+
+        async with self._lock_for(lock_key):
+            manager_url = os.environ.get("WORKER_MANAGER_URL", "http://127.0.0.1:8060").rstrip("/")
+            async with httpx.AsyncClient(timeout=timeout_seconds + 30) as http:
+                res = await http.post(
+                    f"{manager_url}/api/workers/{endpoint}/run-agentic",
+                    json={
+                        "prompt": prompt,
+                        "workdir_rel": workdir_rel,
+                        "timeout_seconds": timeout_seconds,
+                    },
                 )
-                used_model = model
-            else:
-                raise RuntimeError(
-                    f"Kết nối {conn_name} dùng loại {provider} không hỗ trợ chạy trong Docker."
-                )
-            if not raw_text.strip():
-                raise ValueError("Model trả về nội dung rỗng")
-            return raw_text, {"connection_name": conn_name, "provider": provider, "model": used_model, "usage": usage, "llm_calls": 1}
+                if res.status_code in (404, 501):
+                    raise AgenticNotSupportedError(f"Worker {conn_name} chưa hỗ trợ Agentic Workspace ({res.status_code})")
+                if res.status_code != 200:
+                    try:
+                        detail = res.json().get("detail", res.text[:500])
+                    except ValueError:
+                        detail = res.text[:500]
+                    raise RuntimeError(f"Worker {conn_name}: {detail}")
+                body = res.json()
+            summary = str(body.get("text") or "").strip() or "Agentic Coding đã cập nhật mã nguồn trong worktree."
+            used_model = str(body.get("model") or model or "CLI default")
+            usage = _normalize_usage(body.get("usage"))
+            return summary, {
+                "connection_name": conn_name,
+                "provider": provider,
+                "model": used_model,
+                "usage": usage,
+                "llm_calls": 1,
+                "num_turns": int(body.get("num_turns") or 1),
+                "mode": "agentic_workspace",
+            }

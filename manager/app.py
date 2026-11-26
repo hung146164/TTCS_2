@@ -61,6 +61,16 @@ def container(row):
     try:
         obj = client.containers.get(row['container_id'])
     except docker.errors.NotFound:
+        # Auto-heal if container was recreated with the same deterministic name after an image upgrade
+        try:
+            obj = client.containers.get('ai-worker-' + row['id'])
+            if obj.labels.get(LABEL) == row['id']:
+                with db() as c:
+                    c.execute('UPDATE workers SET container_id=? WHERE id=?', (obj.id, row['id']))
+                row['container_id'] = obj.id
+                return obj
+        except docker.errors.NotFound:
+            pass
         raise HTTPException(409, 'Container đã mất; xóa worker và tạo lại')
     if obj.labels.get(LABEL) != row['id']:
         raise HTTPException(409, 'Container không thuộc worker này')
@@ -139,9 +149,13 @@ def create(body: Create):
         try:
             obj = client.containers.create(image, name='ai-worker-'+wid, labels={LABEL: wid},
                 environment={'CLI_PROVIDER':body.provider, 'NO_BROWSER':'true', **({'SSH_CONNECTION':'127.0.0.1 1 127.0.0.1 22'} if body.provider == 'antigravity' else {})},
-                volumes={volume_name:{'bind':directory,'mode':'rw'}}, network=NETWORK,
+                volumes={
+                    volume_name:{'bind':directory,'mode':'rw'},
+                    'ai-orchestrator-workspaces':{'bind':'/workspaces','mode':'rw'},
+                },
+                network=NETWORK,
                 init=True, cap_drop=['ALL'], security_opt=['no-new-privileges:true'],
-                mem_limit='2g', pids_limit=128, restart_policy={'Name':'unless-stopped'},
+                mem_limit='2g', pids_limit=256, restart_policy={'Name':'unless-stopped'},
                 log_config=docker.types.LogConfig(type='json-file',config={'max-size':'5m','max-file':'2'}))
             obj.start()
             with db() as c:
@@ -156,6 +170,46 @@ def create(body: Create):
 class WorkerRunRequest(BaseModel):
     prompt: str = Field(min_length=1, max_length=120000)
     timeout_seconds: int = Field(default=150, ge=15, le=600)
+
+
+class WorkerAgenticRunRequest(BaseModel):
+    prompt: str = Field(min_length=1, max_length=120000)
+    workdir_rel: str = Field(min_length=1, max_length=300)
+    timeout_seconds: int = Field(default=360, ge=30, le=900)
+
+
+@app.post('/api/workers/{wid}/run-agentic')
+async def run_agentic_on_worker(wid: str, body: WorkerAgenticRunRequest):
+    row = worker(wid)
+    obj = container(row)
+    if obj.status != 'running':
+        raise HTTPException(409, 'Khởi động worker trước')
+    if sessions.get(wid, {}).get('active'):
+        raise HTTPException(409, 'Hoàn tất phiên đăng nhập trước khi giao việc cho worker')
+    with db() as c:
+        preference = c.execute('SELECT selected_model FROM worker_models WHERE worker_id=?', (wid,)).fetchone()
+    selected_model = preference['selected_model'] if preference else ''
+    try:
+        async with httpx.AsyncClient(timeout=body.timeout_seconds + 25) as http:
+            response = await http.post(
+                'http://' + obj.name + ':8090/run-agentic',
+                json={
+                    'prompt': body.prompt,
+                    'workdir_rel': body.workdir_rel,
+                    'model': selected_model,
+                    'timeout_seconds': body.timeout_seconds,
+                },
+            )
+            if response.status_code != 200:
+                try:
+                    detail = response.json().get('detail', response.text[:500])
+                except ValueError:
+                    detail = response.text[:500]
+                raise HTTPException(response.status_code, detail)
+            result = response.json()
+    except httpx.HTTPError as exc:
+        raise HTTPException(503, f'Worker không phản hồi hoặc quá thời gian: {type(exc).__name__}')
+    return {**result, 'worker_id': wid, 'worker_name': row['name'], 'model': selected_model or result.get('model') or 'CLI default'}
 
 
 @app.post('/api/workers/{wid}/run')

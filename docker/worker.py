@@ -24,7 +24,10 @@ def configure_antigravity():
     trusted = settings.setdefault('trustedWorkspaces', [])
     if not isinstance(trusted, list):
         raise ValueError('trustedWorkspaces must be a list')
-    for folder in ('/workspace', '/opt'):
+    folders = ['/workspace', '/opt']
+    if os.path.isdir('/workspaces'):
+        folders.append('/workspaces')
+    for folder in folders:
         if folder not in trusted:
             trusted.append(folder)
     settings.setdefault('altScreenMode', 'never')
@@ -52,7 +55,15 @@ class RunTask(BaseModel):
     model: str = Field(default='', max_length=200)
     timeout_seconds: int = Field(default=150, ge=15, le=600)
 
-WORKER_PROTOCOL_VERSION = '2.2'
+
+class RunAgenticTask(BaseModel):
+    prompt: str = Field(min_length=1, max_length=120000)
+    workdir_rel: str = Field(min_length=1, max_length=300)
+    model: str = Field(default='', max_length=200)
+    timeout_seconds: int = Field(default=360, ge=30, le=900)
+
+
+WORKER_PROTOCOL_VERSION = '2.5'
 
 
 @app.get('/health')
@@ -63,6 +74,7 @@ def health():
         'provider': provider,
         'worker_version': WORKER_PROTOCOL_VERSION,
         'supports_usage': provider in ('antigravity', 'claude_code'),
+        'agentic_workspace': os.path.isdir('/workspaces'),
     }
 
 @app.post('/probe')
@@ -496,3 +508,130 @@ async def run_prompt(body: RunTask):
             err_msg = (stderr or stdout).decode(errors='replace')
             raise HTTPException(502, 'Codex lỗi thực thi: ' + safe_cli_text(err_msg))
         return {'status': 'ok', 'text': text, 'model': body.model, 'provider': provider, 'duration_s': elapsed}
+
+
+@app.post('/run-agentic')
+async def run_agentic_task(body: RunAgenticTask):
+    """Execute a real multi-turn Agentic CLI coding session directly inside an isolated Git worktree."""
+    if gate.locked():
+        raise HTTPException(409, 'Worker đang bận xử lý tác vụ khác; thử lại sau')
+    if body.model and not MODEL_ID.fullmatch(body.model):
+        raise HTTPException(422, 'Model ID không hợp lệ')
+
+    workspaces_root = Path('/workspaces').resolve()
+    if not workspaces_root.is_dir():
+        raise HTTPException(501, 'Worker chưa gắn volume /workspaces cho Agentic Coding')
+    rel = body.workdir_rel.replace('\\', '/').strip().lstrip('/')
+    if not rel or '..' in rel.split('/'):
+        raise HTTPException(422, 'workdir_rel không hợp lệ')
+    target_dir = (workspaces_root / rel).resolve()
+    if not str(target_dir).startswith(str(workspaces_root) + '/') or not target_dir.is_dir():
+        raise HTTPException(404, f'Không tìm thấy thư mục worktree: {rel}')
+
+    async with gate:
+        provider = os.environ['CLI_PROVIDER']
+        started = time.monotonic()
+        output_file = None
+        if provider == 'codex':
+            import tempfile
+            fd, output_file = tempfile.mkstemp(prefix='codex-agentic-', suffix='.txt', dir='/tmp')
+            os.close(fd)
+            args = [
+                'codex', 'exec', '--full-auto', '--skip-git-repo-check',
+                '--sandbox', 'workspace-write', '-C', str(target_dir),
+                '-o', output_file,
+            ]
+            if body.model:
+                args.extend(['--model', body.model])
+            args.append(body.prompt)
+        elif provider == 'antigravity':
+            args = [
+                'agy', '--output-format', 'json', '--mode', 'auto',
+                '--dangerously-skip-permissions',
+                '--print-timeout', f'{max(30, body.timeout_seconds - 15)}s',
+            ]
+            if body.model:
+                args.extend(['--model', body.model])
+            args.extend(['-p', body.prompt])
+        else:
+            raise HTTPException(422, f'CLI provider không hỗ trợ Agentic mode: {provider}')
+
+        proj_root = rel.split('/')[0]
+        child_env = {
+            **os.environ,
+            'PYTHONDONTWRITEBYTECODE': '1',
+            'PYTHONUNBUFFERED': '1',
+            'PYTHONPATH': f'.:/workspaces/{proj_root}/.py_deps',
+        }
+        process = await asyncio.create_subprocess_exec(
+            *args,
+            cwd=str(target_dir),
+            env=child_env,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            start_new_session=True,
+        )
+        try:
+            stdout, stderr = await asyncio.wait_for(process.communicate(), body.timeout_seconds)
+        except asyncio.TimeoutError:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            await process.communicate()
+            raise HTTPException(504, f'Agentic CLI quá thời gian {body.timeout_seconds}s')
+        finally:
+            if output_file and os.path.exists(output_file):
+                try:
+                    captured_last = Path(output_file).read_text(encoding='utf-8', errors='replace')
+                except OSError:
+                    captured_last = ''
+                try:
+                    os.unlink(output_file)
+                except OSError:
+                    pass
+            else:
+                captured_last = ''
+
+        elapsed = round(time.monotonic() - started, 2)
+        if provider == 'antigravity':
+            raw = stdout.decode(errors='replace')
+            try:
+                parsed = json.loads(raw)
+            except ValueError:
+                raise HTTPException(502, 'Antigravity Agentic không trả JSON hợp lệ: ' + safe_cli_text((stderr + stdout).decode(errors='replace')))
+            if process.returncode != 0 or not isinstance(parsed, dict) or parsed.get('status') != 'SUCCESS':
+                err_msg = str(parsed.get('error') or parsed.get('response') or stderr.decode(errors='replace')) if isinstance(parsed, dict) else raw
+                raise HTTPException(502, 'Antigravity Agentic lỗi thực thi: ' + safe_cli_text(err_msg))
+            raw_usage = parsed.get('usage') if isinstance(parsed.get('usage'), dict) else {}
+            usage = {
+                'input_tokens': int(raw_usage.get('input_tokens') or 0),
+                'output_tokens': int(raw_usage.get('output_tokens') or 0),
+                'thinking_tokens': int(raw_usage.get('thinking_tokens') or 0),
+                'total_tokens': int(raw_usage.get('total_tokens') or 0),
+            }
+            return {
+                'status': 'ok',
+                'text': str(parsed.get('response') or '').strip() or 'Agentic Coding hoàn tất cập nhật mã nguồn trong worktree.',
+                'model': body.model,
+                'provider': provider,
+                'duration_s': elapsed,
+                'usage': usage,
+                'num_turns': int(parsed.get('num_turns') or 1),
+                'mode': 'agentic_workspace',
+            }
+
+        text = captured_last.strip() or stdout.decode(errors='replace').strip()
+        if process.returncode != 0:
+            err_msg = (stderr or stdout).decode(errors='replace')
+            raise HTTPException(502, 'Codex Agentic lỗi thực thi: ' + safe_cli_text(err_msg))
+        return {
+            'status': 'ok',
+            'text': text or 'Codex Agentic hoàn tất cập nhật mã nguồn trong worktree.',
+            'model': body.model,
+            'provider': provider,
+            'duration_s': elapsed,
+            'num_turns': 1,
+            'mode': 'agentic_workspace',
+        }

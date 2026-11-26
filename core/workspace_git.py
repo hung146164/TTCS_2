@@ -250,6 +250,16 @@ class ProjectWorkspaceManager:
         return {"patched": patched, "failed": failed}
 
     @staticmethod
+    def get_worktree_changed_files(worktree_dir: Path) -> list[str]:
+        """List untracked + modified files in a worktree (used after True Agentic CLI coding runs)."""
+        res = _run_git(worktree_dir, ["status", "--porcelain"], check=False)
+        out: list[str] = []
+        for line in (res.stdout or "").splitlines():
+            if len(line) > 3:
+                out.append(line[3:].strip())
+        return out
+
+    @staticmethod
     def count_test_cases(worktree_dir: Path) -> dict[str, int]:
         """Count Python/JS test definitions in tests/ to detect reward-hacking test deletion during autofix."""
         total_funcs = 0

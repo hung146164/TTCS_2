@@ -32,7 +32,7 @@ from .diagram_standards import (
     COMPANY_DIAGRAM_STANDARD_BA,
 )
 from .docker_sandbox import DockerSandboxRunner, deterministic_preview_port
-from .llm_runner import RoleLLMRunner, RoleNotAssignedError
+from .llm_runner import AgenticNotSupportedError, RoleLLMRunner, RoleNotAssignedError
 from .runtime_stacks import get_runtime_stack
 from .workspace_git import ProjectWorkspaceManager
 from pydantic import BaseModel, Field
@@ -72,6 +72,16 @@ Nhiệm vụ của bạn:
 {COMPANY_DIAGRAM_STANDARD_BA}
 """
 
+STUDIO_UI_DESIGN_STANDARD = """TIÊU CHUẨN GIAO DIỆN STUDIO-GRADE (BẮT BUỘC cho mọi ứng dụng Web — KHÔNG phụ thuộc CDN ngoài):
+- Hệ màu & thị giác hiện đại: nền sáng sạch (`#FAFAFA` / `#FFFFFF`), chữ độ tương phản cao (`#111827`, phụ `#4B5563`), viền mảnh (`#E5E7EB`), bo góc nhất quán (`8px–14px`), bóng đổ nhẹ (`0 1px 3px rgba(0,0,0,.06)`), 1 màu nhấn thương hiệu tinh tế có trạng thái `:hover`/`:focus-visible`.
+- Typography & bố cục: phân cấp rõ (`font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif`), khoảng thở rộng rãi (`padding`/`gap` hào phóng), thanh điều hướng sticky tinh gọn, lưới card responsive (`grid-template-columns: repeat(auto-fill, minmax(240px, 1fr))`), tỷ lệ ảnh nhất quán (`aspect-ratio: 4/5`).
+- Đồ họa & hình ảnh sản phẩm/minh họa: khi dùng ảnh SVG nội bộ (offline), BẮT BUỘC vẽ **minh họa SVG riêng biệt, thẩm mỹ cao cho từng loại sản phẩm/danh mục** (VD: áo thun, quần jeans ống rộng, váy midi, áo hoodie, sơ mi… mỗi loại 1 hình dáng & màu phối riêng — TUYỆT ĐỐI KHÔNG copy 1 icon áo phông giống nhau cho mọi sản phẩm!). Dùng inline SVG icons gọn sắc nét (giỏ hàng, tìm kiếm, tài khoản, xóa, check, bảo mật).
+- Chống lỗi layout thực tế:
+  • Mọi mã QR / hình ảnh trong trang thanh toán phải nằm trong khung flex cố định (`width: 180px; max-width: 100%; height: auto; flex-shrink: 0`) để KHÔNG BAO GIỜ tràn đè lên thông tin chuyển khoản.
+  • Sau khi đặt hàng / gửi form thành công, ẩn gọn form nhập liệu và hiển thị thẻ xác nhận rõ ràng.
+  • SSR trang chủ `/` phải truyền đủ số liệu ban đầu (như `counts` danh mục) ngay từ lần tải đầu, KHÔNG để hiện `(0)` khi đã có dữ liệu.
+  • Mọi đường dẫn `<a href="/...">` trong Header/Footer/Button đều phải hoạt động trả HTTP 200 với đầy đủ `<form>`/`<input>` thật (không 404, không trang stub rỗng)."""
+
 ARCHITECT_SYSTEM_PROMPT = f"""Bạn là Software Architect trong công ty phát triển phần mềm AI.
 
 Nhiệm vụ của bạn:
@@ -82,29 +92,45 @@ Nhiệm vụ của bạn:
      2) `id="data-model"`, `kind="erDiagram"` (đủ cột `PK/FK/UK` và quan hệ)
      3) `id="core-sequence"`, `kind="sequenceDiagram"` (có `autonumber` + `alt/else`, KHÔNG dùng `;`)
    - `interface_contract` (`InterfaceContractArtifact`): danh sách `endpoints` (hoặc CLI commands / module interfaces tùy sản phẩm) trỏ rõ `requirement_ids`, kèm `data_entities` (bảng/model, trường, ràng buộc, index) và `events_or_jobs`.
-   - `task_plan` (`TaskPlanArtifact`): chia thành **4-10 gói Task (`T-01`, `T-02`, ...)** vừa tầm cho các CLI coding agent xịn (không chia vụn!).
-     • Tối ưu để các task độc lập **KHÔNG trùng `allowed_files`** để chạy song song trên nhiều tài khoản CLI cùng lúc!
+   - `task_plan` (`TaskPlanArtifact`): chia theo **LÁT CẮT DỌC (Vertical-Slice Macro-Tasks), CHỈ 2–4 gói Task (`T-01`, `T-02`, `T-03`...)** thay vì xé vụn 6–10 task ngang!
+     • Lý do: phòng Coding chạy Agentic CLI trực tiếp trên toàn repo, nên chia 2–4 lát cắt dọc (VD: `T-01` Nền tảng DB + Seed + App Shell + Design System; `T-02` Trọn luồng người dùng chính API + UI + JS + Test; `T-03` Trọn luồng Tài khoản + Quản trị Admin API + UI + JS + Test) giúp **không bị lệch khớp nối giữa Backend & Frontend và giao diện đồng bộ, đẹp vượt trội**.
      • Mọi `FR-xx` trong `Requirement` phải được phủ bởi ít nhất 1 Task trong `requirement_ids`.
-     • Mỗi Task có `depends_on`, `allowed_files` (đường dẫn tương đối an toàn, không có `..`, nên gọn trong **2-6 file/Task** để Coding sinh trọn vẹn không bị cắt output), và `verify_commands` chạy kiểm thử được thật trong Docker Sandbox (`--network none`, có sẵn `python3`, `fastapi`, `uvicorn`, `sqlalchemy`, `pydantic`, `pytest`, `httpx`, `jinja2`, `openpyxl`, `pillow`, `flask`, `sqlite3`, `node`, `vite`, `vitest`).
-     • QUY TẮC TÁCH ROUTE BẮT BUỘC: Các router API backend (`app/routers/*.py`) CHỈ được định nghĩa endpoint `/api/*`; TUYỆT ĐỐI KHÔNG tạo route HTML stub/placeholder (như `@router.get("/admin")` hay `@router.get("/admin/login")` trả về `<h1>` rỗng) để tránh che đè template SSR thật ở Wave tích hợp (`app/main.py`).
+     • Mỗi Task có `depends_on`, `allowed_files` (có thể dùng wildcard thư mục sạch như `app/templates/*`, `app/static/*`, `app/routers/*`), và `verify_commands` chạy kiểm thử thật trong Docker Sandbox (`--network none`, có sẵn `python3`, `fastapi`, `uvicorn`, `sqlalchemy`, `pydantic`, `pytest`, `httpx`, `jinja2`, `openpyxl`, `pillow`, `flask`, `sqlite3`, `node`, `vite`, `vitest`).
+     • QUY TẮC TÁCH ROUTE BẮT BUỘC: Các router API (`app/routers/*.py`) CHỈ định nghĩa `/api/*`; TUYỆT ĐỐI KHÔNG viết route HTML stub/placeholder (như `<h1>Đăng nhập</h1>` rỗng) che đè template SSR thật.
 3. Khả năng phản biện: nếu thấy 1 yêu cầu nào trong `Requirement` bất khả thi kỹ thuật, quá rủi ro cho MVP, hoặc cần người dùng chọn trade-off quan trọng (chưa có trong `resolved_objections`), điền `objection` (`severity="blocking"`, kèm 2 phương án rõ ràng `A`/`B` trong `options`).
 
 {COMPANY_DIAGRAM_STANDARD_ARCHITECT}
 """
 
 
-CODING_SYSTEM_PROMPT = """Bạn là Senior Software Engineer (phòng Coding) trong công ty phát triển phần mềm AI.
+CODING_AGENTIC_PROMPT = f"""Bạn là Principal Fullstack Engineer (phòng Coding) làm việc trực tiếp trong Git Worktree cô lập của dự án.
+
+BẠN CÓ TOÀN QUYỀN DÙNG CÔNG CỤ ĐỌC FILE, TÌM KIẾM, CHỈNH SỬA FILE VÀ CHẠY LỆNH (`pytest`, `python3 -m compileall`, `node --check`) TRỰC TIẾP TRONG THƯ MỤC HIỆN TẠI!
+
+Quy trình làm việc chuẩn chuyên gia:
+1. Trước khi sửa/viết, hãy **tự đọc các tệp hiện có** trong thư mục dự án (`app/main.py`, `app/routers/*`, `app/models.py`, `app/templates/*`, `app/static/*`, `tests/*`) để nắm chắc 100% cấu trúc thật — không đoán mò!
+2. Thi công đầy đủ, sạch đẹp, KHÔNG viết placeholder hay stub HTML rỗng. Các router API chỉ làm `/api/*`, mọi trang giao diện (`/`, `/products/{{id}}`, `/checkout`, `/account`, `/admin/login`, `/admin`...) phải render template Jinja2/HTML hoàn chỉnh có `<form>`/`<input>` thật và khớp 100% với toàn bộ `<a href="/...">`.
+3. Tự chạy kiểm thử thật trong thư mục hiện tại (VD: `pytest -v`, `python3 -m compileall -q .`, kiểm tra `TestClient` gọi thật mọi route HTML không bị 404/stub). Nếu lỗi, tự đọc traceback và sửa cho tới khi PASS 100%!
+4. **NGHIÊM CẤM** xóa test hoặc nới lỏng assertion trong `tests/` để né lỗi — luôn sửa đúng nguyên nhân gốc trong mã nguồn ứng dụng.
+5. Khi hoàn tất và mọi test đã PASS, trả lời tóm tắt ngắn gọn bằng tiếng Việt những tệp đã tạo/sửa và kết quả test.
+
+{STUDIO_UI_DESIGN_STANDARD}
+"""
+
+
+CODING_SYSTEM_PROMPT = f"""Bạn là Senior Software Engineer (phòng Coding) trong công ty phát triển phần mềm AI.
 
 Môi trường thi công & kiểm thử:
 - Mã nguồn chạy trong container Docker Sandbox theo Runtime Stack của dự án (`python:3.12-slim` có sẵn `fastapi`, `uvicorn`, `pydantic`, `sqlalchemy`, `aiosqlite`, `httpx`, `pytest`, `jinja2`, `python-multipart`, `openpyxl`, `pillow`, `pyyaml`, `beautifulsoup4`, `flask`, `requests`, `nodejs`/`npm`; hoặc `node:22` có `typescript`, `vite`, `vitest`, `esbuild`).
 - Docker Sandbox chạy lệnh `verify_commands` ở chế độ KHÔNG có mạng (`--network none`); KHÔNG tải CDN ngoài trong HTML/CSS/JS.
 
+{STUDIO_UI_DESIGN_STANDARD}
+
 Nguyên tắc lập trình bắt buộc:
-1. Chỉ ghi/sửa file nằm trong phạm vi `allowed_files` của Task (cùng file test trong `tests/` hoặc `__init__.py` nếu cần). Không sửa lung tung ngoài phạm vi.
-2. Viết **toàn bộ nội dung tệp tin chạy được ngay** — TUYỆT ĐỐI KHÔNG viết placeholder kiểu `// ... phần còn lại` hay `# TODO`, và TUYỆT ĐỐI KHÔNG tạo route HTML stub kiểu `<h1>Đăng nhập</h1>` không có `<form>` trong router API (các router `app/routers/*.py` chỉ được khai báo `/api/*`; mọi route trang HTML `/`, `/account`, `/admin/login`, `/admin`, `/checkout` phải render đúng Jinja2 template thật!).
-3. Đọc kỹ `repo_snapshot` để khớp 100% tên module, hàm, model DB, biến template (VD: truyền đủ `counts`, `products` khi SSR `/`), và đường dẫn API với các Task trước đã merge.
-4. Viết ít nhất 1 unit/integration test thực sự trong `tests/` kiểm chứng các AC của Task này (dùng SQLite tạm/in-memory). Khi tự sửa lỗi ở vòng autofix: **TUYỆT ĐỐI KHÔNG xóa test hoặc làm yếu assertion để ép pass** — phải sửa nguyên nhân gốc trong mã nguồn ứng dụng!
-5. Mọi liên kết `<a href="/...">` trong Header/Footer/Template bắt buộc phải có route phục vụ trả HTTP 200 (không để link 404).
+1. Chỉ ghi/sửa file nằm trong phạm vi `allowed_files` của Task (cùng file test trong `tests/` hoặc `__init__.py` nếu cần).
+2. Viết **toàn bộ nội dung tệp tin chạy được ngay** — TUYỆT ĐỐI KHÔNG viết placeholder kiểu `// ...` hay `# TODO`, và TUYỆT ĐỐI KHÔNG tạo route HTML stub rỗng trong router API.
+3. Đọc kỹ `repo_snapshot` để khớp 100% tên module, hàm, model DB, biến template và đường dẫn API với các Task trước đã merge.
+4. Viết unit/integration test thực sự trong `tests/`. Khi tự sửa lỗi ở vòng autofix: **TUYỆT ĐỐI KHÔNG xóa test hoặc làm yếu assertion để ép pass**.
 
 ĐỊNH DẠNG TRẢ LỜI BẮT BUỘC (TUYỆT ĐỐI KHÔNG gọi tool hay tạo file trực tiếp; KHÔNG bọc JSON — dùng thẻ nguyên bản):
 <<<SUMMARY>>>
@@ -1221,8 +1247,33 @@ class OrchestrationEngine:
             "repo_snapshot": repo_snapshot,
         }
         if is_bugfix:
-            context["bugs_to_fix"] = (bug_art["data_json"] or {}).get("bugs", []) if bug_art else payload.get("bugs", [])
-            context["qa_logs"] = payload.get("qa_logs", "")
+            raw_bugs = (bug_art["data_json"] or {}).get("bugs", []) if bug_art else payload.get("bugs", [])
+            # Deduplicate & prioritize critical/high bugs so Bugfix prompts stay crisp and focused
+            dedup_bugs: list[dict[str, Any]] = []
+            seen_bug_titles: set[str] = set()
+            sev_rank = {"critical": 0, "high": 1, "medium": 2, "low": 3}
+            for b in sorted(raw_bugs, key=lambda x: sev_rank.get(str((x or {}).get("severity", "medium")).lower(), 2)):
+                if not isinstance(b, dict):
+                    continue
+                tkey = str(b.get("title") or "").strip().lower()
+                if not tkey or tkey in seen_bug_titles:
+                    continue
+                seen_bug_titles.add(tkey)
+                dedup_bugs.append(
+                    {
+                        "id": b.get("id"),
+                        "severity": b.get("severity"),
+                        "title": b.get("title"),
+                        "repro_steps": str(b.get("repro_steps") or "")[:300],
+                        "expected": str(b.get("expected") or "")[:240],
+                        "actual": str(b.get("actual") or "")[:400],
+                        "affected_files": b.get("affected_files") or [],
+                    }
+                )
+                if len(dedup_bugs) >= 10:
+                    break
+            context["bugs_to_fix"] = dedup_bugs
+            context["qa_logs"] = str(payload.get("qa_logs") or "")[-2500:]
         else:
             context["current_task"] = task_info
 
@@ -1233,46 +1284,92 @@ class OrchestrationEngine:
         llm_calls = 0
         autofix_rounds_used = 0
         patches_applied_total = 0
+        agentic_mode = False
+        agentic_turns = 0
+
+        def _build_agentic_mission(extra_note: str = "") -> str:
+            brief_obj = {k: v for k, v in context.items() if k != "repo_snapshot"}
+            brief_obj["file_tree"] = repo_snapshot.get("file_tree") or []
+            brief_obj["verify_commands"] = default_verify
+            parts = [
+                CODING_AGENTIC_PROMPT.strip(),
+                "",
+                "--- NHIỆM VỤ CỤ THỂ TRONG WORKTREE NÀY ---",
+                json.dumps(brief_obj, ensure_ascii=False, indent=2),
+            ]
+            if extra_note:
+                parts.extend(["", "--- YÊU CẦU BỔ SUNG / LỖI CẦN VÁ NGAY ---", extra_note])
+            return "\n".join(parts)
 
         try:
-            self._emit_progress(project_id, job, f"1/5 Đã tạo Git Worktree cô lập (.worktrees/{task_id}) · Đang gọi AI Coding sinh mã nguồn…")
-            code_res, meta = await self._invoke_coding(
-                user_prompt=json.dumps(context, ensure_ascii=False, indent=2),
-                timeout_seconds=240,
-            )
-            acc_usage = _merge_usage(acc_usage, meta.get("usage"))
-            llm_calls += int(meta.get("llm_calls") or 1)
-
-            files_payload = [f.model_dump(mode="json") for f in code_res.files_to_write]
-            patches_payload = [p.model_dump(mode="json") for p in code_res.patches]
-            if not files_payload and not patches_payload and not code_res.files_to_delete:
-                raise RuntimeError("Coding AI không sinh tệp tin mã nguồn hay bản vá nào.")
-
-            file_names = ", ".join([f["path"] for f in files_payload[:6]] + [f"patch:{p['path']}" for p in patches_payload[:4]])
-            self._emit_progress(
-                project_id,
-                job,
-                f"2/5 AI Coding ({meta['connection_name']} · {meta['model']}) trả về {len(files_payload)} tệp + {len(patches_payload)} bản vá — đang ghi vào worktree",
-                f"Files: {file_names}\nSummary: {code_res.summary}",
-            )
-            if files_payload or code_res.files_to_delete:
-                await asyncio.to_thread(
-                    self.workspace_mgr.apply_changes,
-                    wt_dir,
-                    allowed_files=allowed_files,
-                    files_to_write=files_payload,
-                    files_to_delete=code_res.files_to_delete,
-                    enforce_scope=not is_bugfix,
+            can_try_agentic = type(self.runner) is RoleLLMRunner or bool(getattr(self.runner, "supports_agentic", False))
+            if can_try_agentic:
+                self._emit_progress(
+                    project_id,
+                    job,
+                    f"1/5 Chế độ Agentic CLI thật trong Worktree (.worktrees/{task_id}) — AI tự đọc/sửa file & chạy test lặp nhiều bước…",
                 )
-            if patches_payload:
-                patch_out = await asyncio.to_thread(
-                    self.workspace_mgr.apply_patches,
-                    wt_dir,
-                    allowed_files=allowed_files,
-                    patches=patches_payload,
-                    enforce_scope=not is_bugfix,
+                try:
+                    agentic_summary, meta = await self.runner.invoke_agentic_workspace(
+                        role="Coding",
+                        prompt=_build_agentic_mission(),
+                        workdir_rel=rel_workdir,
+                        timeout_seconds=360,
+                    )
+                    agentic_mode = True
+                    agentic_turns += int(meta.get("num_turns") or 1)
+                    acc_usage = _merge_usage(acc_usage, meta.get("usage"))
+                    llm_calls += int(meta.get("llm_calls") or 1)
+                    changed_now = await asyncio.to_thread(self.workspace_mgr.get_worktree_changed_files, wt_dir)
+                    code_res = CodingTaskResponseEnvelope(summary=agentic_summary[:1500])
+                    self._emit_progress(
+                        project_id,
+                        job,
+                        f"2/5 Agentic Coding ({meta['connection_name']} · {meta['model']} · {agentic_turns} lượt tool) đã chỉnh {len(changed_now)} tệp trong worktree",
+                        f"Files: {', '.join(changed_now[:12])}\nSummary: {agentic_summary[:1200]}",
+                    )
+                except AgenticNotSupportedError:
+                    agentic_mode = False
+
+            if not agentic_mode:
+                self._emit_progress(project_id, job, f"1/5 Đã tạo Git Worktree cô lập (.worktrees/{task_id}) · Đang gọi AI Coding sinh mã nguồn…")
+                code_res, meta = await self._invoke_coding(
+                    user_prompt=json.dumps(context, ensure_ascii=False, indent=2),
+                    timeout_seconds=240,
                 )
-                patches_applied_total += len(patch_out["patched"])
+                acc_usage = _merge_usage(acc_usage, meta.get("usage"))
+                llm_calls += int(meta.get("llm_calls") or 1)
+
+                files_payload = [f.model_dump(mode="json") for f in code_res.files_to_write]
+                patches_payload = [p.model_dump(mode="json") for p in code_res.patches]
+                if not files_payload and not patches_payload and not code_res.files_to_delete:
+                    raise RuntimeError("Coding AI không sinh tệp tin mã nguồn hay bản vá nào.")
+
+                file_names = ", ".join([f["path"] for f in files_payload[:6]] + [f"patch:{p['path']}" for p in patches_payload[:4]])
+                self._emit_progress(
+                    project_id,
+                    job,
+                    f"2/5 AI Coding ({meta['connection_name']} · {meta['model']}) trả về {len(files_payload)} tệp + {len(patches_payload)} bản vá — đang ghi vào worktree",
+                    f"Files: {file_names}\nSummary: {code_res.summary}",
+                )
+                if files_payload or code_res.files_to_delete:
+                    await asyncio.to_thread(
+                        self.workspace_mgr.apply_changes,
+                        wt_dir,
+                        allowed_files=allowed_files,
+                        files_to_write=files_payload,
+                        files_to_delete=code_res.files_to_delete,
+                        enforce_scope=not is_bugfix,
+                    )
+                if patches_payload:
+                    patch_out = await asyncio.to_thread(
+                        self.workspace_mgr.apply_patches,
+                        wt_dir,
+                        allowed_files=allowed_files,
+                        patches=patches_payload,
+                        enforce_scope=not is_bugfix,
+                    )
+                    patches_applied_total += len(patch_out["patched"])
 
             # Phase 3: Optional 2-phase network dependency install before air-gapped verify
             await self._maybe_run_dependency_install(
@@ -1288,7 +1385,7 @@ class OrchestrationEngine:
             self._emit_progress(
                 project_id,
                 job,
-                f"3/5 Đang chạy kiểm thử trong Docker Sandbox (--network none · {stack_spec.id}): {' && '.join(verify_cmds)[:120]}",
+                f"3/5 Đang chạy kiểm thử chính thức trong Docker Sandbox (--network none · {stack_spec.id}): {' && '.join(verify_cmds)[:120]}",
             )
             sandbox_res = await asyncio.to_thread(
                 self.sandbox.run_verify,
@@ -1299,7 +1396,7 @@ class OrchestrationEngine:
                 image=stack_spec.sandbox_image,
             )
 
-            # Policy-bounded multi-round Targeted Patch auto-fix + Stagnation Guard + Anti-Test-Weakening Guard
+            # Policy-bounded multi-round auto-fix (Agentic OR Targeted Patch) + Stagnation Guard + Anti-Test-Weakening Guard
             baseline_tests = await asyncio.to_thread(self.workspace_mgr.count_test_cases, wt_dir)
             prev_err_sig = ""
             weakening_warning = ""
@@ -1317,22 +1414,10 @@ class OrchestrationEngine:
                 prev_err_sig = cur_err_sig
                 autofix_rounds_used = fix_round
 
-                # Controlled Cross-Task Patch Escalation: allow patching files explicitly named in traceback
-                existing_tree = await asyncio.to_thread(self.workspace_mgr.list_files, project_id)
-                extra_patch_files = self._extract_traceback_files(sandbox_res["logs"], existing_tree)
-                if extra_patch_files and not is_bugfix:
-                    self.store.add_event(
-                        project_id,
-                        "Coding",
-                        "coding.scope_escalation",
-                        f"Cho phép vá cục bộ (<<<PATCH>>>) các tệp xuất hiện trong traceback: {', '.join(extra_patch_files)}",
-                        {"job_id": job["id"], "files": extra_patch_files},
-                    )
-
                 self._emit_progress(
                     project_id,
                     job,
-                    f"4/5 Docker Sandbox báo lỗi (exit {sandbox_res['exit_code']}) — tự sửa Targeted Patch vòng {fix_round}/{max_autofix}…",
+                    f"4/5 Docker Sandbox báo lỗi (exit {sandbox_res['exit_code']}) — tự sửa {'Agentic CLI' if agentic_mode else 'Targeted Patch'} vòng {fix_round}/{max_autofix}…",
                     sandbox_res["logs"][-4000:],
                 )
                 self.store.add_event(
@@ -1342,56 +1427,89 @@ class OrchestrationEngine:
                     f"Docker Sandbox báo lỗi ở {task_id} (exit {sandbox_res['exit_code']}) — Coding tự sửa vòng {fix_round}/{max_autofix}",
                     {"job_id": job["id"], "task_id": job["task_id"], "round": fix_round, "exit_code": sandbox_res["exit_code"], "logs": sandbox_res["logs"][-2000:]},
                 )
-                fix_context = {
-                    **context,
-                    "previous_summary": code_res.summary,
-                    "previous_written_files": [f.path for f in code_res.files_to_write],
-                    "autofix_round": fix_round,
-                    "extra_patchable_files_from_traceback": extra_patch_files,
-                    "sandbox_failure": {
-                        "commands": verify_cmds,
-                        "exit_code": sandbox_res["exit_code"],
-                        "logs": sandbox_res["logs"][-5000:],
-                    },
-                    "instruction": (
-                        "ƯU TIÊN dùng khối `<<<PATCH:duong/dan>>>` (`<<<SEARCH>>>` / `<<<REPLACE>>>` / `<<<END_PATCH>>>`) "
-                        "để vá đúng đoạn lỗi thay vì in lại cả tệp lớn. "
-                        "NGHIÊM CẤM xóa test case hoặc làm yếu assertion trong `tests/` để ép pass — hãy sửa lỗi thật trong mã nguồn ứng dụng!"
+
+                if agentic_mode:
+                    fix_note = (
+                        f"Lệnh verify chính thức (`{' && '.join(verify_cmds)}`) bị FAIL với exit_code={sandbox_res['exit_code']}.\n"
+                        f"Log lỗi:\n{sandbox_res['logs'][-4000:]}\n\n"
+                        "Hãy đọc file lỗi trong thư mục hiện tại, sửa tận gốc nguyên nhân và tự chạy lại lệnh verify cho tới khi PASS 100%. "
+                        "NGHIÊM CẤM xóa test hoặc làm yếu assertion!"
                         + (f"\nCẢNH BÁO: {weakening_warning}" if weakening_warning else "")
-                    ),
-                }
-                fix_res, meta = await self._invoke_coding(
-                    user_prompt=json.dumps(fix_context, ensure_ascii=False, indent=2),
-                    timeout_seconds=240,
-                )
-                acc_usage = _merge_usage(acc_usage, meta.get("usage"))
-                llm_calls += int(meta.get("llm_calls") or 1)
-                applied_any = False
-                if fix_res.patches:
-                    patch_out = await asyncio.to_thread(
-                        self.workspace_mgr.apply_patches,
-                        wt_dir,
-                        allowed_files=allowed_files,
-                        patches=[p.model_dump(mode="json") for p in fix_res.patches],
-                        enforce_scope=not is_bugfix,
-                        extra_allowed_files=extra_patch_files,
                     )
-                    if patch_out["patched"]:
-                        applied_any = True
-                        patches_applied_total += len(patch_out["patched"])
-                if fix_res.files_to_write or fix_res.files_to_delete:
-                    await asyncio.to_thread(
-                        self.workspace_mgr.apply_changes,
-                        wt_dir,
-                        allowed_files=allowed_files,
-                        files_to_write=[f.model_dump(mode="json") for f in fix_res.files_to_write],
-                        files_to_delete=fix_res.files_to_delete,
-                        enforce_scope=not is_bugfix,
+                    fix_summary, meta = await self.runner.invoke_agentic_workspace(
+                        role="Coding",
+                        prompt=_build_agentic_mission(fix_note),
+                        workdir_rel=rel_workdir,
+                        timeout_seconds=300,
                     )
+                    agentic_turns += int(meta.get("num_turns") or 1)
+                    acc_usage = _merge_usage(acc_usage, meta.get("usage"))
+                    llm_calls += int(meta.get("llm_calls") or 1)
+                    code_res = CodingTaskResponseEnvelope(summary=fix_summary[:1500])
                     applied_any = True
+                else:
+                    existing_tree = await asyncio.to_thread(self.workspace_mgr.list_files, project_id)
+                    extra_patch_files = self._extract_traceback_files(sandbox_res["logs"], existing_tree)
+                    if extra_patch_files and not is_bugfix:
+                        self.store.add_event(
+                            project_id,
+                            "Coding",
+                            "coding.scope_escalation",
+                            f"Cho phép vá cục bộ (<<<PATCH>>>) các tệp xuất hiện trong traceback: {', '.join(extra_patch_files)}",
+                            {"job_id": job["id"], "files": extra_patch_files},
+                        )
+                    fix_context = {
+                        **context,
+                        "previous_summary": code_res.summary,
+                        "previous_written_files": [f.path for f in code_res.files_to_write],
+                        "autofix_round": fix_round,
+                        "extra_patchable_files_from_traceback": extra_patch_files,
+                        "sandbox_failure": {
+                            "commands": verify_cmds,
+                            "exit_code": sandbox_res["exit_code"],
+                            "logs": sandbox_res["logs"][-5000:],
+                        },
+                        "instruction": (
+                            "ƯU TIÊN dùng khối `<<<PATCH:duong/dan>>>` (`<<<SEARCH>>>` / `<<<REPLACE>>>` / `<<<END_PATCH>>>`) "
+                            "để vá đúng đoạn lỗi thay vì in lại cả tệp lớn. "
+                            "NGHIÊM CẤM xóa test case hoặc làm yếu assertion trong `tests/` để ép pass — hãy sửa lỗi thật trong mã nguồn ứng dụng!"
+                            + (f"\nCẢNH BÁO: {weakening_warning}" if weakening_warning else "")
+                        ),
+                    }
+                    fix_res, meta = await self._invoke_coding(
+                        user_prompt=json.dumps(fix_context, ensure_ascii=False, indent=2),
+                        timeout_seconds=240,
+                    )
+                    acc_usage = _merge_usage(acc_usage, meta.get("usage"))
+                    llm_calls += int(meta.get("llm_calls") or 1)
+                    applied_any = False
+                    if fix_res.patches:
+                        patch_out = await asyncio.to_thread(
+                            self.workspace_mgr.apply_patches,
+                            wt_dir,
+                            allowed_files=allowed_files,
+                            patches=[p.model_dump(mode="json") for p in fix_res.patches],
+                            enforce_scope=not is_bugfix,
+                            extra_allowed_files=extra_patch_files,
+                        )
+                        if patch_out["patched"]:
+                            applied_any = True
+                            patches_applied_total += len(patch_out["patched"])
+                    if fix_res.files_to_write or fix_res.files_to_delete:
+                        await asyncio.to_thread(
+                            self.workspace_mgr.apply_changes,
+                            wt_dir,
+                            allowed_files=allowed_files,
+                            files_to_write=[f.model_dump(mode="json") for f in fix_res.files_to_write],
+                            files_to_delete=fix_res.files_to_delete,
+                            enforce_scope=not is_bugfix,
+                        )
+                        applied_any = True
+                    if applied_any:
+                        code_res = fix_res
+                        verify_cmds = fix_res.verify_commands_override or verify_cmds
 
                 if applied_any:
-                    # Anti-Test-Weakening Guard: detect if autofix deleted test functions
                     after_tests = await asyncio.to_thread(self.workspace_mgr.count_test_cases, wt_dir)
                     if baseline_tests["test_funcs"] > 0 and after_tests["test_funcs"] < baseline_tests["test_funcs"]:
                         weakening_warning = (
@@ -1406,12 +1524,10 @@ class OrchestrationEngine:
                             {"job_id": job["id"], "before": baseline_tests, "after": after_tests},
                         )
 
-                    code_res = fix_res
-                    verify_cmds = fix_res.verify_commands_override or verify_cmds
                     self._emit_progress(
                         project_id,
                         job,
-                        f"4.5/5 Đã áp dụng bản sửa vòng {fix_round}/{max_autofix} ({len(fix_res.patches)} patch, {len(fix_res.files_to_write)} tệp) — chạy lại Docker Sandbox verify…",
+                        f"4.5/5 Đã áp dụng bản sửa vòng {fix_round}/{max_autofix} — chạy lại Docker Sandbox verify…",
                     )
                     sandbox_res = await asyncio.to_thread(
                         self.sandbox.run_verify,

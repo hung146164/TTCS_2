@@ -31,6 +31,14 @@ def body():
 
 def test_antigravity_fixed_image_and_credential_home_allowed(policy):
     assert policy('POST','/v1.55/containers/create',body())
+    # v2.5: also allow isolated Docker named volume ai-orchestrator-workspaces for Agentic Coding
+    agentic_body = deepcopy(body())
+    agentic_body['HostConfig']['Binds'].append('ai-orchestrator-workspaces:/workspaces:rw')
+    assert policy('POST', '/containers/create', agentic_body)
+    # Still reject any arbitrary host bind alongside auth volume
+    bad_agentic = deepcopy(body())
+    bad_agentic['HostConfig']['Binds'].append('/etc:/workspaces:rw')
+    assert not policy('POST', '/containers/create', bad_agentic)
     assert policy('POST','/containers/owned/exec',{'Cmd':['agy']})
     assert policy('POST','/exec/abc123/resize?h=50&w=120',{})
     assert not policy('POST','/exec/unregistered/resize',{})

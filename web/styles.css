@@ -447,7 +447,7 @@ code, pre { font-family: var(--font-mono); }
   width: 100%;
   max-width: 780px;
   margin: 0 auto;
-  padding: 28px 28px 36px;
+  padding: 28px 28px 72px;
   display: flex;
   flex-direction: column;
   gap: 24px;

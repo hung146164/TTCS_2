@@ -1121,3 +1121,85 @@ def test_phase4_adversarial_qa_and_browser_env_catches_404_and_stub(tmp_path):
 
     # QA worktree must be cleaned up (main workspace never polluted by tests_qa_adversarial)
     assert not any("tests_qa_adversarial" in f for f in wm.list_files(pid))
+
+
+def test_v25_agentic_workspace_coding_and_bugfix_dedup(tmp_path):
+    from core.workspace_git import ProjectWorkspaceManager
+
+    store = CoreStore(build_engine(tmp_path / "v25.db"))
+    wm = ProjectWorkspaceManager(tmp_path / "ws_v25")
+    proj = store.create_project(
+        name="Shop v25",
+        product_type="Web / Local App",
+        workspace_path="",
+        verify_command="",
+        description="Shop thời trang",
+        oversight_mode="steer",
+    )
+    pid = proj["id"]
+    wm.commit_direct(
+        pid,
+        [
+            {"path": "app/main.py", "content": "from fastapi import FastAPI\napp = FastAPI()\n@app.get('/')\ndef home(): return 'ok'\n"},
+            {"path": "tests/test_app.py", "content": "def test_ok(): assert True\n"},
+        ],
+        "seed",
+    )
+    # Save a bug_ticket with duplicate titles to verify BUGFIX deduplication
+    store.save_artifact(
+        pid,
+        kind="bug_ticket",
+        title="Bug Ticket",
+        stage_label="Giai đoạn 4",
+        owner_role="QA",
+        status="in_review",
+        data={
+            "bugs": [
+                {"id": "BUG-01", "severity": "critical", "title": "Route /account trả về HTTP 404", "repro_steps": "GET /account"},
+                {"id": "BUG-02", "severity": "critical", "title": "Route /account trả về HTTP 404", "repro_steps": "duplicate"},
+                {"id": "BUG-03", "severity": "critical", "title": "Trang /admin/login thiếu form", "repro_steps": "GET /admin/login"},
+            ]
+        },
+        diagrams=[],
+        validation={"open_bugs": 3},
+        created_by="QA",
+    )
+
+    class AgenticFakeRunner(FakeRunner):
+        supports_agentic = True
+        agentic_prompts: list[str] = []
+
+        async def invoke_agentic_workspace(self, *, role, prompt, workdir_rel, timeout_seconds=360):
+            self.agentic_prompts.append(prompt)
+            # Simulate real CLI agent directly editing app/main.py inside the isolated worktree!
+            wt_path = wm.root / workdir_rel
+            main_py = wt_path / "app" / "main.py"
+            main_py.write_text(
+                main_py.read_text(encoding="utf-8") + "\n@app.get('/account')\ndef account(): return 'account-ok'\n",
+                encoding="utf-8",
+            )
+            return "Đã sửa /account và /admin/login trực tiếp trong worktree.", {
+                "connection_name": "Agentic-a1",
+                "provider": "managed",
+                "model": "gemini-4-hydrogen-medium",
+                "usage": {"input_tokens": 2000, "output_tokens": 500, "thinking_tokens": 100, "total_tokens": 2600},
+                "llm_calls": 1,
+                "num_turns": 6,
+                "mode": "agentic_workspace",
+            }
+
+    sb = FakeSandbox()
+    runner = AgenticFakeRunner(PMTurnResult(intent="note_only", reply_to_user="ok"), None)
+    engine = OrchestrationEngine(store, runner, workspace_mgr=wm, sandbox=sb)
+    app = FastAPI()
+    app.include_router(create_workspace_router(store, engine))
+    client = TestClient(app)
+
+    assert client.post(f"/api/projects/{pid}/dispatch-bugfix").status_code == 202
+    assert asyncio.run(engine.process_one_now()) is not None
+
+    # Agentic mode ran directly in worktree, deduplicated duplicate bugs, and merged /account into main!
+    assert len(runner.agentic_prompts) == 1
+    assert runner.agentic_prompts[0].count("Route /account trả về HTTP 404") == 1
+    assert "/account" in wm.read_file(pid, "app/main.py")
+    assert len(sb.verify_calls) == 1  # official --network none verify still ran after agentic coding!

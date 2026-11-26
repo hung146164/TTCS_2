@@ -97,20 +97,25 @@ def allowed(method, target, body):
                 return b0.get('HostIp') == '127.0.0.1' and hp.isdigit() and 8100 <= int(hp) <= 8199
             return False
 
-        # Branch B: Managed CLI Worker container (strictly unchanged)
+        # Branch B: Managed CLI Worker container (optional isolated workspaces volume for Agentic Coding)
         wid = labels.get(LABEL,'')
         network = (body.get('NetworkingConfig') or {}).get('EndpointsConfig') or {}
         binds = host.get('Binds') or []
         destination = '/home/node/.codex' if image == 'ai-orchestrator-codex:latest' else '/home/node'
+        auth_bind = f'ai-worker-{wid}-auth:{destination}:rw'
+        allowed_binds = (
+            binds == [auth_bind]
+            or set(binds) == {auth_bind, 'ai-orchestrator-workspaces:/workspaces:rw'} and len(binds) == 2
+        )
         return (bool(re.fullmatch('[a-f0-9]{32}',wid)) and image in IMAGES
             and body.get('User','') in ('','node','1000') and not body.get('Entrypoint') and not body.get('Cmd')
-            and binds == [f'ai-worker-{wid}-auth:{destination}:rw'] and not host.get('Mounts')
+            and allowed_binds and not host.get('Mounts')
             and not host.get('Privileged') and not host.get('Devices') and not host.get('VolumesFrom')
             and not host.get('CapAdd') and host.get('CapDrop') == ['ALL']
             and host.get('SecurityOpt') == ['no-new-privileges:true']
             and not host.get('PortBindings') and not host.get('PidMode') and not host.get('IpcMode')
             and host.get('NetworkMode') == NETWORK and set(network).issubset({NETWORK})
-            and host.get('Memory',0) <= 2147483648 and host.get('PidsLimit',0) <= 128)
+            and host.get('Memory',0) <= 2147483648 and host.get('PidsLimit',0) <= 256)
     m = re.fullmatch(r'/containers/([a-zA-Z0-9_-]+)(?:/(json|start|stop|restart|wait|logs|exec))?',path)
     if m and owned('containers',m[1]):
         action = m[2]
