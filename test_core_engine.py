@@ -1072,7 +1072,7 @@ def test_phase4_adversarial_qa_and_browser_env_catches_404_and_stub(tmp_path):
                 return {"ok": False, "exit_code": 1, "logs": "FAILED test_adv_route_check - /account returned 404", "duration_s": 0.9, "mode": "docker_sandbox:verify"}
             return {"ok": True, "exit_code": 0, "logs": "1 passed", "duration_s": 0.4, "mode": "docker_sandbox:verify"}
 
-        def run_browser_qa(self, *, project_id, workdir_rel, start_command="", routes_to_audit=None, browser_checks=None, timeout_seconds=120):
+        def run_browser_qa(self, *, project_id, workdir_rel, start_command="", routes_to_audit=None, browser_checks=None, mobile_viewport=False, timeout_seconds=120):
             ev_dir = wm.project_dir(project_id) / ".qa_evidence"
             ev_dir.mkdir(parents=True, exist_ok=True)
             (ev_dir / "01_home.png").write_bytes(b"\x89PNG\r\n\x1a\nfake")
@@ -1203,3 +1203,133 @@ def test_v25_agentic_workspace_coding_and_bugfix_dedup(tmp_path):
     assert runner.agentic_prompts[0].count("Route /account trả về HTTP 404") == 1
     assert "/account" in wm.read_file(pid, "app/main.py")
     assert len(sb.verify_calls) == 1  # official --network none verify still ran after agentic coding!
+
+
+def test_flutter_mobile_stack_scaffold_qa_and_apk_download(tmp_path):
+    from core.contracts import CodingTaskResponseEnvelope, DeployResponseEnvelope, FRCheckItem, FileChangeItem, QAResponseEnvelope
+    from core.workspace_git import ProjectWorkspaceManager
+
+    pm_reply = PMTurnResult(intent="dispatch_ba", reply_to_user="OK")
+    ba_reply = BAResponseEnvelope(
+        summary="BA Mobile",
+        requirement=RequirementArtifact(
+            product_type="mobile_app",
+            problem_statement="App ghi chú cá nhân",
+            requirements=[RequirementItem(id="FR-01", priority="P0", title="Thêm ghi chú", acceptance_criteria=["AC-01: lưu & hiển thị"])],
+            diagrams=[MermaidDiagram(id="f1", title="Flow", kind="flowchart", source="flowchart TD\n  A[Mở App] --> B[Danh sách]")],
+        ),
+    )
+    arch_reply = ArchitectResponseEnvelope(
+        summary="Flutter Arch",
+        adr=ADRArtifact(
+            stack_summary="Flutter 3 Material 3",
+            decisions=[ArchitectureDecisionItem(id="ADR-01", title="Flutter", decision="Flutter 3", rationale="Cross-platform")],
+            diagrams=[MermaidDiagram(id="system-architecture", title="Arch", kind="flowchart", source='flowchart TD\n  subgraph L1["UI"]\n    A["Flutter"]\n  end')],
+        ),
+        interface_contract=InterfaceContractArtifact(),
+        task_plan=TaskPlanArtifact(
+            tasks=[
+                TaskContractItem(
+                    id="T-01",
+                    title="Notes App",
+                    objective="Build Flutter Notes UI",
+                    requirement_ids=["FR-01"],
+                    allowed_files=["lib/*", "test/*"],
+                    verify_commands=["flutter analyze --no-pub", "flutter test --no-pub"],
+                )
+            ]
+        ),
+    )
+    code_reply = CodingTaskResponseEnvelope(
+        summary="Built Flutter Notes App",
+        files_to_write=[
+            FileChangeItem(path="lib/main.dart", content="void main() {}\n"),
+            FileChangeItem(path="test/widget_test.dart", content="void main() {}\n"),
+        ],
+    )
+    qa_reply = QAResponseEnvelope(summary="Flutter QA PASS", passed=True, fr_checks=[FRCheckItem(fr_id="FR-01", status="pass", evidence="ok")])
+    deploy_reply = DeployResponseEnvelope(
+        summary="Flutter Web + Android APK ready",
+        stack_runtime="Flutter 3",
+        start_command="python3 -m http.server 8000 --bind 0.0.0.0 -d build/web",
+        dockerfile="FROM ghcr.io/cirruslabs/flutter:stable\n",
+        compose_yaml="services:\n  app:\n    build: .\n",
+    )
+
+    class FlutterRunner(FakeRunner):
+        async def invoke_json(self, *, role, system_prompt, user_prompt, output_type, timeout_seconds=150):
+            meta = {"connection_name": "M", "provider": "managed", "model": "m", "usage": {}}
+            if role == "Architect":
+                return arch_reply, meta
+            if role == "QA":
+                return qa_reply, meta
+            if role == "Deploy":
+                return deploy_reply, meta
+            return await super().invoke_json(role=role, system_prompt=system_prompt, user_prompt=user_prompt, output_type=output_type, timeout_seconds=timeout_seconds)
+
+        async def invoke_text(self, *, role, system_prompt, user_prompt, timeout_seconds=240):
+            return code_reply.model_dump_json(), {"connection_name": "M", "provider": "managed", "model": "m", "usage": {}}
+
+    wm = ProjectWorkspaceManager(tmp_path / "ws_fl")
+
+    class FlutterSandbox(FakeSandbox):
+        scaffolded = False
+        built_apk = False
+        browser_mobile = False
+
+        def scaffold_flutter_project(self, *, project_id, timeout_seconds=60):
+            self.scaffolded = True
+            pdir = wm.project_dir(project_id)
+            (pdir / "android").mkdir(parents=True, exist_ok=True)
+            (pdir / "pubspec.yaml").write_text("name: demo\n", encoding="utf-8")
+            return {"ok": True, "exit_code": 0, "logs": "scaffolded", "duration_s": 0.2}
+
+        def run_browser_qa(self, *, project_id, workdir_rel, start_command="", routes_to_audit=None, browser_checks=None, mobile_viewport=False, timeout_seconds=120):
+            self.browser_mobile = mobile_viewport
+            return {"ok": True, "skipped": False, "pages_checked": 1, "issues": [], "pages": [{"route": "/", "status": 200}], "screenshots": []}
+
+        def build_flutter_outputs(self, *, project_id, allow_network=False, timeout_seconds=240):
+            self.built_apk = True
+            art_dir = wm.project_dir(project_id) / ".artifacts"
+            art_dir.mkdir(parents=True, exist_ok=True)
+            (art_dir / "app-debug.apk").write_bytes(b"PK\x03\x04" + b"\x00" * 2048)
+            return {"ok": True, "exit_code": 0, "logs": "Built app-debug.apk", "duration_s": 5.0}
+
+    sb = FlutterSandbox()
+    store = CoreStore(build_engine(tmp_path / "fl.db"))
+    engine = OrchestrationEngine(store, FlutterRunner(pm_reply, ba_reply), workspace_mgr=wm, sandbox=sb)
+    app = FastAPI()
+    app.include_router(create_workspace_router(store, engine))
+    client = TestClient(app)
+
+    created = client.post(
+        "/api/projects",
+        json={
+            "name": "Notes Mobile",
+            "product_type": "Mobile / Desktop App",
+            "description": "App ghi chú Android",
+            "oversight_mode": "autonomous",
+            "policy_json": {"runtime_stack": "flutter-mobile"},
+        },
+    ).json()
+    pid = created["project"]["id"]
+    assert "Flutter 3" in created["project"]["tech_constraints"]
+
+    # Run full autonomous pipeline: PM -> BA -> Arch -> Coding -> QA -> Deploy
+    for _ in range(10):
+        if not asyncio.run(engine.process_one_now()):
+            break
+
+    assert sb.scaffolded is True
+    assert sb.browser_mobile is True
+    assert sb.built_apk is True
+
+    snap = client.get(f"/api/projects/{pid}").json()
+    assert snap["project"]["stage"] == 5
+    dep = next(a for a in snap["artifacts"] if a["kind"] == "deployment_manifest")
+    assert dep["data_json"]["apk"]["available"] is True
+
+    apk_res = client.get(f"/api/projects/{pid}/artifacts/apk/download")
+    assert apk_res.status_code == 200
+    assert apk_res.headers["content-type"] == "application/vnd.android.package-archive"
+    assert apk_res.content[:2] == b"PK"

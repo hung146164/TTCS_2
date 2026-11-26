@@ -133,3 +133,18 @@ def test_sandbox_verify_and_preview_policy(policy):
     bad_qa_img = deepcopy(qa_req)
     bad_qa_img['Image'] = 'ai-orchestrator-sandbox:latest'
     assert not policy('POST', '/containers/create', bad_qa_img)
+
+    # Mobile stack: Flutter sandbox allows up to 4GB RAM, 512 pids, and optional flutter-cache named volume
+    fl_req = deepcopy(verify_req)
+    fl_req['Image'] = 'ai-orchestrator-sandbox-flutter:latest'
+    fl_req['HostConfig']['Binds'] = [
+        'ai-orchestrator-workspaces:/workspaces:rw',
+        'ai-orchestrator-flutter-cache:/flutter-cache:rw',
+    ]
+    fl_req['HostConfig']['Memory'] = 4294967296
+    fl_req['HostConfig']['PidsLimit'] = 512
+    assert policy('POST', '/containers/create', fl_req)
+    # Non-flutter sandbox image must NOT get 4GB RAM or flutter-cache bind
+    bad_fl_mem = deepcopy(verify_req)
+    bad_fl_mem['HostConfig']['Memory'] = 4294967296
+    assert not policy('POST', '/containers/create', bad_fl_mem)

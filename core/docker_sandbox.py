@@ -10,7 +10,7 @@ from urllib.parse import urlparse
 
 import httpx
 
-from .runtime_stacks import QA_BROWSER_IMAGE
+from .runtime_stacks import FLUTTER_SANDBOX_IMAGE, QA_BROWSER_IMAGE
 
 
 def _docker_base_url() -> str:
@@ -104,25 +104,53 @@ class DockerSandboxRunner:
 
         pid_hex = self._hex_pid(project_id)
         safe_pid = self._safe_pid(project_id)
+        is_flutter = image == FLUTTER_SANDBOX_IMAGE
+        binds = [f"{self.workspace_volume}:/workspaces:rw"]
         env = [
             "PYTHONDONTWRITEBYTECODE=1",
             "PYTHONUNBUFFERED=1",
             f"PYTHONPATH=.:/workspaces/{safe_pid}/.py_deps",
-            "HOME=/tmp",
+            "HOME=/home/sandbox" if is_flutter else "HOME=/tmp",
             *(env_extra or []),
         ]
+        eff_script = script
+        if is_flutter:
+            memory_bytes = max(memory_bytes, 4294967296)
+            pids_limit = max(pids_limit, 512)
+            binds.append("ai-orchestrator-flutter-cache:/flutter-cache:rw")
+            env.extend([
+                "FLUTTER_SUPPRESS_ANALYTICS=true",
+                "CI=true",
+                "PUB_CACHE=/flutter-cache/pub-cache",
+                "GRADLE_USER_HOME=/flutter-cache/gradle",
+                "GRADLE_OPTS=-Xmx2048m -Dorg.gradle.daemon=false -Dorg.gradle.workers.max=2",
+            ])
+            # 1) Restore Flutter/Android SDK onto PATH (Debian `/bin/sh -l` resets PATH via /etc/profile)
+            # 2) Seed writable /flutter-cache from image's pre-warmed cache once (fast no-op afterwards)
+            # 3) In fresh Git Worktrees (.dart_tool is gitignored), restore package_config.json offline (<1s)
+            eff_script = (
+                'export PATH="/sdks/flutter/bin:/sdks/flutter/bin/cache/dart-sdk/bin:/sdks/android/cmdline-tools/latest/bin:/sdks/android/platform-tools:$PATH"\n'
+                "if [ ! -d /flutter-cache/gradle/caches ]; then "
+                "mkdir -p /flutter-cache/pub-cache /flutter-cache/gradle && "
+                "cp -an /opt/flutter_seed_cache/. /flutter-cache/ 2>/dev/null || true; "
+                "fi\n"
+                "if [ -f pubspec.yaml ] && [ ! -f .dart_tool/package_config.json ]; then "
+                "flutter pub get --offline >/dev/null 2>&1 || true; "
+                "fi\n"
+                + script
+            )
         payload = {
             "Image": image,
             "User": "1000",
             "WorkingDir": f"/workspaces/{workdir_rel}",
-            "Cmd": ["/bin/sh", "-lc", script],
+            "Cmd": ["/bin/sh", "-lc", eff_script],
             "Env": env,
             "Labels": {
                 "ai-orchestrator.sandbox": pid_hex,
                 "ai-orchestrator.sandbox.mode": mode,
             },
             "HostConfig": {
-                "Binds": [f"{self.workspace_volume}:/workspaces:rw"],
+                "Binds": binds,
                 "CapDrop": ["ALL"],
                 "SecurityOpt": ["no-new-privileges:true"],
                 "NetworkMode": network_mode,
@@ -227,6 +255,57 @@ class DockerSandboxRunner:
             timeout_seconds=timeout_seconds,
         )
 
+    def scaffold_flutter_project(self, *, project_id: str, timeout_seconds: int = 60) -> dict[str, Any]:
+        """Copy the pre-warmed Android + Web Flutter skeleton from /opt/flutter_template into workspace."""
+        safe_pid = self._safe_pid(project_id)
+        script = (
+            "set -e\n"
+            "if [ ! -f pubspec.yaml ] || [ ! -d android ]; then\n"
+            "  cp -an /opt/flutter_template/. .\n"
+            "fi\n"
+            "flutter pub get --offline >/dev/null 2>&1 || true\n"
+            "ls -la\n"
+        )
+        return self._run_ephemeral(
+            project_id=project_id,
+            workdir_rel=safe_pid,
+            script=script,
+            mode="verify",
+            image=FLUTTER_SANDBOX_IMAGE,
+            network_mode="none",
+            timeout_seconds=timeout_seconds,
+        )
+
+    def build_flutter_outputs(
+        self,
+        *,
+        project_id: str,
+        allow_network: bool = False,
+        timeout_seconds: int = 480,
+    ) -> dict[str, Any]:
+        """Build BOTH Flutter Web (`build/web`) and Android Debug APK (`.artifacts/app-debug.apk`)."""
+        safe_pid = self._safe_pid(project_id)
+        pub_flag = "" if allow_network else "--no-pub"
+        pub_step = "flutter pub get\n" if allow_network else "flutter pub get --offline\n"
+        script = (
+            "set -e\n"
+            + pub_step
+            + f"flutter build web --no-wasm-dry-run {pub_flag}\n"
+            + f"flutter build apk --debug {pub_flag}\n"
+            + "mkdir -p .artifacts\n"
+            + "cp -f build/app/outputs/flutter-apk/app-debug.apk .artifacts/app-debug.apk\n"
+            + "ls -lh .artifacts/app-debug.apk build/web/index.html\n"
+        )
+        return self._run_ephemeral(
+            project_id=project_id,
+            workdir_rel=safe_pid,
+            script=script,
+            mode="install" if allow_network else "verify",
+            image=FLUTTER_SANDBOX_IMAGE,
+            network_mode="bridge" if allow_network else "none",
+            timeout_seconds=timeout_seconds,
+        )
+
     def run_browser_qa(
         self,
         *,
@@ -235,6 +314,7 @@ class DockerSandboxRunner:
         start_command: str = "",
         routes_to_audit: list[str] | None = None,
         browser_checks: list[dict[str, Any]] | None = None,
+        mobile_viewport: bool = False,
         timeout_seconds: int = 120,
     ) -> dict[str, Any]:
         """Phase 4: Run air-gapped Playwright Chromium BrowserEnv audit inside `ai-orchestrator-sandbox-qa:latest`."""
@@ -243,6 +323,7 @@ class DockerSandboxRunner:
             "start_command": start_command,
             "routes_to_audit": list(routes_to_audit or []),
             "browser_checks": list(browser_checks or []),
+            "mobile_viewport": bool(mobile_viewport),
             "evidence_dir": f"/workspaces/{safe_pid}/.qa_evidence",
         }
         res = self._run_ephemeral(

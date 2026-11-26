@@ -125,12 +125,21 @@ services:
       dockerfile: docker/sandbox-qa.Dockerfile
     image: ai-orchestrator-sandbox-qa:latest
 
+  sandbox-flutter:
+    profiles: [mobile]
+    build:
+      context: .
+      dockerfile: docker/sandbox-flutter.Dockerfile
+    image: ai-orchestrator-sandbox-flutter:latest
+
 volumes:
   pg-data:
   manager-data:
   app-data:
   workspaces-data:
     name: ai-orchestrator-workspaces
+  flutter-cache:
+    name: ai-orchestrator-flutter-cache
   codex-auth:
   antigravity-auth:
 networks:

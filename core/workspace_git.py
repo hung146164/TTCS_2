@@ -11,7 +11,10 @@ import zipfile
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-SKIP_DIRS = {".git", ".worktrees", "__pycache__", ".pytest_cache", "node_modules", ".venv", "venv", ".py_deps", ".qa_evidence", "tests_qa_adversarial"}
+SKIP_DIRS = {
+    ".git", ".worktrees", "__pycache__", ".pytest_cache", "node_modules", ".venv", "venv",
+    ".py_deps", ".qa_evidence", "tests_qa_adversarial", ".artifacts", "build", ".dart_tool", ".gradle",
+}
 MAX_SNAPSHOT_FILE_BYTES = 16_000
 
 
@@ -115,7 +118,7 @@ class ProjectWorkspaceManager:
             _run_git(repo, ["config", "user.name", "AI Orchestrator"])
             _run_git(repo, ["config", "user.email", "orchestrator@local"])
             (repo / ".gitignore").write_text(
-                "__pycache__/\n*.pyc\n.pytest_cache/\n.worktrees/\nnode_modules/\n*.db-wal\n*.db-shm\n.venv/\n.py_deps/\n.qa_evidence/\ntests_qa_adversarial/\n",
+                "__pycache__/\n*.pyc\n.pytest_cache/\n.worktrees/\nnode_modules/\n*.db-wal\n*.db-shm\n.venv/\n.py_deps/\n.qa_evidence/\ntests_qa_adversarial/\n.artifacts/\nbuild/\n.dart_tool/\n.gradle/\n",
                 encoding="utf-8",
             )
             (repo / "README.md").write_text(
@@ -248,6 +251,25 @@ class ProjectWorkspaceManager:
                 f"Scope Guard chặn vá file ngoài phạm vi allowed_files ({', '.join(effective_allowed)}): {', '.join(violations)}"
             )
         return {"patched": patched, "failed": failed}
+
+    def get_apk_info(self, project_id: str) -> dict[str, Any]:
+        """Locate built Android debug APK (if any) in workspace `.artifacts/` or Flutter output dir."""
+        repo = self.project_dir(project_id)
+        candidates = [
+            repo / ".artifacts" / "app-debug.apk",
+            repo / "build" / "app" / "outputs" / "flutter-apk" / "app-debug.apk",
+        ]
+        for p in candidates:
+            if p.exists() and p.is_file() and p.stat().st_size > 1000:
+                sz = p.stat().st_size
+                return {
+                    "available": True,
+                    "path": str(p),
+                    "filename": p.name,
+                    "size_bytes": sz,
+                    "size_mb": round(sz / (1024 * 1024), 2),
+                }
+        return {"available": False, "path": "", "filename": "", "size_bytes": 0, "size_mb": 0.0}
 
     @staticmethod
     def get_worktree_changed_files(worktree_dir: Path) -> list[str]:

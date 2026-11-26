@@ -348,6 +348,11 @@ function renderAllViews() {
 /* Create & Delete Project */
 $('#newProjectBtn').onclick = () => { $('#newProjectForm').reset(); $('#projectDialog').showModal(); };
 $('#cancelProjectBtn').onclick = () => $('#projectDialog').close();
+$('#newProjType')?.addEventListener('change', () => {
+  if ($('#newProjType').value === 'Mobile / Desktop App' && $('#newProjRuntimeStack')) {
+    $('#newProjRuntimeStack').value = 'flutter-mobile';
+  }
+});
 $('#newProjectForm').onsubmit = async (e) => {
   e.preventDefault();
   const btn = $('#newProjectForm button[type="submit"]');
@@ -1462,25 +1467,33 @@ function renderBugTicketView(data) {
 
 function renderDeploymentManifestView(data, projId) {
   const prev = data.preview || {};
+  const apk = data.apk || {};
+  const isFlutter = data.runtime_stack === 'flutter-mobile' || Boolean(apk.available) || Boolean(data.flutter_build);
   const url = prev.url || '';
   const running = Boolean(prev.running);
   return `
     <div class="decision-card ${running ? 'done' : ''}" id="livePreviewCard" style="margin-bottom:18px">
       <div class="decision-head">
         <h3>Chạy thử cục bộ trong Docker cô lập (Local Preview)</h3>
-        <span class="tag ${running ? 'ok' : 'warn'}" id="previewStatusTag">${running ? 'Đang chạy' : esc(prev.status || 'Đã dừng')}</span>
+        <div style="display:flex;gap:6px;align-items:center">
+          ${apk.available ? `<span class="tag ok">Android APK · ${esc(apk.size_mb)} MB</span>` : ''}
+          <span class="tag ${running ? 'ok' : 'warn'}" id="previewStatusTag">${running ? 'Đang chạy' : esc(prev.status || 'Đã dừng')}</span>
+        </div>
       </div>
       <p style="margin-bottom:10px">
         Runtime: <strong>${esc(data.stack_runtime || 'Docker Sandbox')}</strong> · Lệnh chạy: <code>${esc(data.start_command || '—')}</code>
       </p>
       <div class="decision-actions">
         <a class="btn sm primary" id="previewOpenLink" href="${esc(url || '#')}" target="_blank" rel="noopener" ${running ? '' : 'style="opacity:0.5;pointer-events:none"'}>Mở ứng dụng (${esc(url || '—')}) ↗</a>
+        ${apk.available ? `<a class="btn sm brand" href="/api/projects/${esc(projId)}/artifacts/apk/download">⬇ Tải file Android (.apk · ${esc(apk.size_mb)} MB)</a>` : ''}
+        ${isFlutter ? `<button class="btn sm" type="button" id="flutterRebuildApkBtn">Build lại Web + APK</button>` : ''}
         <button class="btn sm" type="button" id="previewStartBtn">Khởi động / Chạy lại</button>
         <button class="btn sm ghost-danger" type="button" id="previewStopBtn">Dừng container</button>
         <button class="btn sm ghost" type="button" id="previewRefreshBtn">Làm mới Logs</button>
         <a class="btn sm" href="/api/projects/${esc(projId)}/workspace/download" style="margin-left:auto">Tải mã nguồn (.zip)</a>
       </div>
       <pre class="code-view" id="previewLogsBox" style="margin-top:12px;max-height:220px">${esc(prev.logs || 'Đang tải trạng thái container…')}</pre>
+      ${data.flutter_build?.logs ? `<details style="margin-top:10px"><summary style="cursor:pointer;font-size:12px;color:var(--ink-secondary)">Xem log biên dịch Flutter Web + Android APK (${data.flutter_build.ok ? 'PASS' : 'FAIL'} · ${esc(data.flutter_build.duration_s)}s)</summary><pre class="code-view" style="margin-top:6px;max-height:220px">${esc(data.flutter_build.logs)}</pre></details>` : ''}
     </div>
     <p style="margin:0 0 14px;font-size:13.5px;color:var(--ink-secondary)">${esc(data.summary || '')}</p>
     ${(data.run_instructions || []).length ? `
@@ -1645,6 +1658,18 @@ async function renderArtifacts() {
 
     if (selectedArtifactKind === 'deployment_manifest' && snapshot) {
       refreshPreviewStatusUI(snapshot.project.id);
+      $('#flutterRebuildApkBtn')?.addEventListener('click', async () => {
+        const btn = $('#flutterRebuildApkBtn');
+        if (btn) { btn.disabled = true; btn.textContent = 'Đang build APK…'; }
+        try {
+          toast('Đang biên dịch Flutter Web + Android APK (có thể mất 1–2 phút)…');
+          const r = await api(`projects/${snapshot.project.id}/flutter/build-apk`, { method: 'POST' });
+          await loadProjectSnapshot(snapshot.project.id, false);
+          renderArtifacts();
+          toast(r.apk?.available ? `Build APK thành công (${r.apk.size_mb} MB)!` : 'Build xong — xem log để kiểm tra chi tiết');
+        } catch (err) { toast(err.message); }
+        finally { if (btn) { btn.disabled = false; btn.textContent = 'Build lại Web + APK'; } }
+      });
       $('#previewStartBtn')?.addEventListener('click', async () => {
         try {
           toast('Đang khởi động Docker Preview…');

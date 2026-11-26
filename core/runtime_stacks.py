@@ -16,6 +16,7 @@ class RuntimeStackSpec:
     description: str
     supports_python: bool = False
     supports_node: bool = False
+    supports_flutter: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -28,6 +29,7 @@ class RuntimeStackSpec:
             "description": self.description,
             "supports_python": self.supports_python,
             "supports_node": self.supports_node,
+            "supports_flutter": self.supports_flutter,
         }
 
 
@@ -73,11 +75,27 @@ RUNTIME_STACKS: dict[str, RuntimeStackSpec] = {
         supports_python=True,
         supports_node=True,
     ),
+    "flutter-mobile": RuntimeStackSpec(
+        id="flutter-mobile",
+        label="Flutter 3 · Mobile App (Android APK + Web Preview)",
+        sandbox_image="ai-orchestrator-sandbox-flutter:latest",
+        default_tech_constraints=(
+            "Flutter 3 (Dart, Material 3) — chạy song song Web Preview (build/web tại cổng 8000) "
+            "và biên dịch Android APK (build/app/outputs/flutter-apk/app-debug.apk). "
+            "Chỉ dùng thư viện chuẩn Flutter Material 3 / Cupertino (không đòi tải gói ngoài nếu offline), "
+            "giữ nguyên cấu trúc android/ và web/ đã scaffold sẵn."
+        ),
+        default_verify_commands=("flutter analyze --no-pub", "flutter test --no-pub"),
+        default_start_command="python3 -m http.server 8000 --bind 0.0.0.0 -d build/web",
+        description="Xây dựng ứng dụng Mobile Android bằng Flutter 3 — vừa xem thử giao diện mobile trên trình duyệt, vừa tải thẳng file .apk cài lên điện thoại!",
+        supports_flutter=True,
+    ),
 }
 
 VALID_RUNTIME_STACKS = tuple(RUNTIME_STACKS.keys())
 DEFAULT_RUNTIME_STACK = "python-fastapi"
 QA_BROWSER_IMAGE = "ai-orchestrator-sandbox-qa:latest"
+FLUTTER_SANDBOX_IMAGE = "ai-orchestrator-sandbox-flutter:latest"
 
 
 def normalize_runtime_stack(stack: str | None) -> str:

@@ -230,9 +230,11 @@ def run_audit(config: dict[str, Any]) -> dict[str, Any]:
 
         from playwright.sync_api import sync_playwright
 
+        is_mobile = bool(config.get("mobile_viewport"))
+        viewport = {"width": 390, "height": 844} if is_mobile else {"width": 1280, "height": 800}
         with sync_playwright() as p:
             browser = p.chromium.launch(headless=True, args=["--no-sandbox", "--disable-dev-shm-usage"])
-            context = browser.new_context(viewport={"width": 1280, "height": 800})
+            context = browser.new_context(viewport=viewport)
             page = context.new_page()
 
             current_route = "/"
@@ -296,6 +298,9 @@ def run_audit(config: dict[str, Any]) -> dict[str, Any]:
 
                 status_code = resp.status if resp else 0
                 final_path = urllib.parse.urlsplit(page.url).path or "/"
+                if is_mobile:
+                    # Give Flutter Web CanvasKit/HTML renderer a moment to paint initial frame
+                    page.wait_for_timeout(2500)
                 dom = _inspect_dom(page, clean_route)
 
                 # Discover internal links from homepage & primary pages

@@ -34,6 +34,7 @@ def allowed(method, target, body):
         'ai-orchestrator-sandbox:latest',
         'ai-orchestrator-sandbox-node:latest',
         'ai-orchestrator-sandbox-qa:latest',
+        'ai-orchestrator-sandbox-flutter:latest',
     }
     if method == 'GET' and path in ('/version','/_ping'):
         return True
@@ -57,8 +58,17 @@ def allowed(method, target, body):
             workdir = body.get('WorkingDir', '')
             cmd = body.get('Cmd')
             binds = host.get('Binds') or []
-            max_mem = 2147483648 if mode == 'qa_browser' else 1073741824
-            max_pids = 512 if mode == 'qa_browser' else 256
+            is_flutter = image == 'ai-orchestrator-sandbox-flutter:latest'
+            max_mem = 4294967296 if is_flutter else (2147483648 if mode == 'qa_browser' else 1073741824)
+            max_pids = 512 if (mode == 'qa_browser' or is_flutter) else 256
+            allowed_sandbox_binds = (
+                binds == ['ai-orchestrator-workspaces:/workspaces:rw']
+                or (
+                    is_flutter
+                    and len(binds) == 2
+                    and set(binds) == {'ai-orchestrator-workspaces:/workspaces:rw', 'ai-orchestrator-flutter-cache:/flutter-cache:rw'}
+                )
+            )
             base_ok = (
                 bool(re.fullmatch('[a-f0-9]{32}', sid))
                 and not labels.get(LABEL)
@@ -66,7 +76,7 @@ def allowed(method, target, body):
                 and not body.get('Entrypoint')
                 and isinstance(cmd, list) and len(cmd) == 3 and cmd[0] == '/bin/sh' and cmd[1] == '-lc' and isinstance(cmd[2], str)
                 and workdir.startswith('/workspaces/') and '..' not in workdir
-                and binds == ['ai-orchestrator-workspaces:/workspaces:rw'] and not host.get('Mounts')
+                and allowed_sandbox_binds and not host.get('Mounts')
                 and not host.get('Privileged') and not host.get('Devices') and not host.get('VolumesFrom')
                 and not host.get('CapAdd') and host.get('CapDrop') == ['ALL']
                 and host.get('SecurityOpt') == ['no-new-privileges:true']
@@ -172,8 +182,9 @@ class Handler(socketserver.StreamRequestHandler):
             upstream.sendall(request+b''.join(headers)+connection+b'\r\n'+raw)
             # Forward exactly one authorized HTTP request; only exec attach upgrades to raw I/O.
             sockets = [upstream,self.connection] if upgrade else [upstream]
-            # Device login can require up to 15 minutes in the user's browser.
-            deadline = time.monotonic() + (900 if upgrade else 180)
+            # Device login can require up to 15 minutes; container /wait (e.g. Flutter APK build) up to 10 minutes.
+            is_wait = urlsplit(target).path.endswith('/wait')
+            deadline = time.monotonic() + (900 if upgrade else (600 if is_wait else 180))
             while True:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:

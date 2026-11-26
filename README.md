@@ -13,7 +13,7 @@ Nền tảng mã nguồn mở chạy cục bộ (**self-hosted, offline-first**)
   - Tự chấm điểm sơ đồ Mermaid (phân tầng `subgraph`, ERD đủ cột `PK/FK/UK`, Sequence có `autonumber` + `alt/else`, Wave DAG theo tầng), tự lọc lỗi cú pháp và tự sửa tối đa 1 lượt.
 - **Chế độ tự chủ linh hoạt & Chính sách vận hành (v2 Oversight & Policy Engine)**:
   - Chọn ngay trên từng dự án: `Steer` (dừng duyệt đủ 3 Cổng), `Semi-Auto` (tự duyệt Gate #1 & #3, dừng duyệt Kiến trúc), hoặc `Autonomous` (tự chạy 1 mạch ra bản chạy thử Docker).
-  - Chính sách phân quyền chi tiết: chọn **Runtime Stack** (`Python FastAPI + openpyxl/Pillow`, `Node 22 + React/Vite/Express`, `Fullstack`), bật/tắt **Pha cài gói mạng 2 giai đoạn (`network_install`)**, giới hạn vòng tự sửa Coding (`0–3`) và vòng QA Bugfix (`0–2`), bật/tắt **QA Trình duyệt Playwright**.
+  - Chính sách phân quyền chi tiết: chọn **Runtime Stack** (`Python FastAPI + openpyxl/Pillow`, `Node 22 + React/Vite/Express`, `Fullstack`, và **`Flutter 3 · Mobile App (Android APK + Web Preview)`**), bật/tắt **Pha cài gói mạng 2 giai đoạn (`network_install`)**, giới hạn vòng tự sửa Coding (`0–3`) và vòng QA Bugfix (`0–2`), bật/tắt **QA Trình duyệt Playwright** (tự động chuyển viewport mobile `390×844` cho Flutter).
 - **Telemetry & Lớp CLI Adapter chuẩn hóa**:
   - Theo dõi chi tiết Token (`input`, `output`, `thinking`), thời gian, tỷ lệ **First-Pass thật** (tách rõ ticket không cần tự sửa), và số vòng autofix theo từng phòng ban.
   - Chuẩn hóa lớp plugin `core/cli_adapters.py` (`Antigravity`, `Codex`, sẵn sàng `Claude Code`, `Ollama`).
@@ -21,7 +21,7 @@ Nền tảng mã nguồn mở chạy cục bộ (**self-hosted, offline-first**)
   - Mỗi CLI worker chạy trong container non-root (`CapDrop: ALL`, `no-new-privileges:true`), chỉ giao tiếp qua `docker-proxy` whitelist.
   - Mỗi Task Coding chạy trên **Git Worktree riêng** + **Scope Guard** + **Targeted Patch Loop (`<<<PATCH>>>` / `<<<SEARCH>>>` / `<<<REPLACE>>>`)** + **Stagnation Guard** + **Anti-Test-Weakening Guard**, kiểm thử tự động trong container **Docker Sandbox cắt mạng (`--network none`)**.
   - **QA Cấp 2 phản biện độc lập (Creator vs. Verifier)** chạy trên worktree riêng không tin bộ test của Coding, kết hợp **BrowserEnv Playwright Chromium headless (`--network none`)** tự động quét mọi `<a href>`, phát hiện link 404, trang stub thiếu form, lỗi JS console, ảnh vỡ, tràn/đè layout và đính kèm ảnh chụp màn hình bằng chứng.
-  - Giai đoạn 5 tự động khởi chạy bản **Local Preview** trong container cô lập ở cổng `127.0.0.1:8100–8199` để mở trình duyệt kiểm tra trực tiếp và tải mã nguồn `.zip`.
+  - Giai đoạn 5 tự động khởi chạy bản **Local Preview** trong container cô lập ở cổng `127.0.0.1:8100–8199` để mở trình duyệt kiểm tra trực tiếp, tải mã nguồn `.zip`, và với dự án **Flutter Mobile** tự động đóng gói thêm file cài đặt **`app-debug.apk`** tải trực tiếp về máy Android!
 
 ---
 
@@ -121,6 +121,7 @@ ai-orchestrator/
 │   ├── sandbox.Dockerfile   # Image Sandbox Python 3.12 (FastAPI, SQLAlchemy, openpyxl, Pillow, Pytest, Node)
 │   ├── sandbox-node.Dockerfile # Image Sandbox Node 22 (TypeScript, Vite, Vitest, esbuild)
 │   ├── sandbox-qa.Dockerfile # Image Sandbox QA Playwright Chromium (--network none BrowserEnv)
+│   ├── sandbox-flutter.Dockerfile # Image Sandbox Flutter 3 + Android SDK (profile `mobile`, build Web + APK)
 │   └── qa_browser_audit.py  # Trình kiểm định Playwright headless tự crawl link, form, console, layout & chụp ảnh
 └── scripts/
     ├── start.sh             # Build toàn bộ images và khởi động stack
@@ -176,7 +177,10 @@ docker compose up -d --build web
 # Rebuild riêng image Sandbox (nếu bổ sung thêm thư viện trong docker/sandbox.Dockerfile)
 docker compose --profile images build sandbox
 
-# Chạy bộ Unit Test tự động (62 test cases)
+# Build module Sandbox Mobile Flutter (tách riêng profile `mobile` để build Flutter Web + Android .apk)
+docker compose --profile mobile build sandbox-flutter
+
+# Chạy bộ Unit Test tự động (69 test cases)
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt pytest
 .venv/bin/pytest -v
@@ -186,7 +190,10 @@ python3 -m venv .venv
 
 ## 8. Ghi chú về phạm vi Docker Sandbox & Xử lý sự cố
 
-- **Môi trường Sandbox hiện tại (`ai-orchestrator-sandbox:latest`)** chạy mượt ngay (không cần mạng lúc test) cho **Python FastAPI / Flask + SQLite + HTML/CSS/JS thuần** và **CLI/API Python hoặc Node.js thuần**. Các stack cần tải thêm gói từ Internet trong lúc verify (`npm install` React/Next.js hoặc gói Python ngoài danh sách cài sẵn) hoặc cần nhiều container DB riêng (Postgres/Redis riêng cho app) sẽ là hướng mở rộng tiếp theo.
+- **Kiến trúc Docker Sandbox tách module theo profile**:
+  - `profiles: [images]`: `sandbox` (Python FastAPI/SQLite), `sandbox-node` (Node 22/React/Vite), `sandbox-qa` (Playwright Chromium headless `--network none`).
+  - `profiles: [mobile]`: `sandbox-flutter` (Flutter 3 + Android SDK + pre-warmed Gradle/Pub cache trong `/opt/flutter_seed_cache` và volume `ai-orchestrator-flutter-cache` để build **Flutter Web Preview + Android `app-debug.apk`**).
+  - Các CLI Worker (`codex`, `antigravity`) giữ nhẹ gọn độc lập, chỉ dùng chung volume `/workspaces` nên không bị phình dung lượng theo Android SDK.
 - **Đổi cổng Orchestrator nếu `8040` bị trùng**: `WEB_PORT=8050 docker compose up -d`.
 - **Worker báo hết Quota (429)**: Sang tab **Đội ngũ AI** đổi sang worker/API dự phòng khác rồi bấm **Thử lại** ở **Bảng việc**.
 - **Chi tiết về đăng nhập CLI, volumes và bảo mật Docker**: xem thêm [DOCKER_GUIDE.md](DOCKER_GUIDE.md).

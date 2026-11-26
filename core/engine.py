@@ -1090,7 +1090,8 @@ class OrchestrationEngine:
         mode = str(policy.get("network_install") or "block")
         req_file = worktree_dir / "requirements.txt"
         pkg_file = worktree_dir / "package.json"
-        if not req_file.exists() and not pkg_file.exists():
+        pub_file = worktree_dir / "pubspec.yaml"
+        if not req_file.exists() and not pkg_file.exists() and not pub_file.exists():
             return None
 
         hasher = hashlib.sha256()
@@ -1108,6 +1109,11 @@ class OrchestrationEngine:
             hasher.update(raw_pkg.encode("utf-8"))
             if raw_pkg.strip():
                 install_cmds.append("npm install --no-audit --no-fund")
+        if pub_file.exists():
+            raw_pub = pub_file.read_text(encoding="utf-8", errors="replace")
+            hasher.update(raw_pub.encode("utf-8"))
+            if raw_pub.strip():
+                install_cmds.append("flutter pub get")
 
         if not install_cmds:
             return None
@@ -1183,12 +1189,37 @@ class OrchestrationEngine:
             self.store.fail_job(job["id"], error="Thiếu Task Contract để thi công", block=True)
             return
 
+        policy = proj.get("policy_json") or {}
+        stack_spec = get_runtime_stack(policy.get("runtime_stack"))
+
+        # Phase Mobile: Auto-scaffold pre-warmed Flutter Android + Web skeleton once before Task 1
+        if stack_spec.supports_flutter and self.sandbox.enabled and hasattr(self.sandbox, "scaffold_flutter_project"):
+            repo_dir = self.workspace_mgr.ensure_repo(project_id, proj["name"])
+            if not (repo_dir / "pubspec.yaml").exists() or not (repo_dir / "android").exists():
+                self._emit_progress(project_id, job, "0.5/5 Khởi tạo khung Flutter 3 (Android + Web) chuẩn trong Sandbox Flutter…")
+                async with self._git_lock(project_id):
+                    scaf = await asyncio.to_thread(self.sandbox.scaffold_flutter_project, project_id=project_id)
+                    if scaf.get("ok"):
+                        await asyncio.to_thread(
+                            self.workspace_mgr.commit_direct,
+                            project_id,
+                            [],
+                            "chore: scaffold Flutter Android + Web project template",
+                        )
+
         allowed_files = ["*"] if is_bugfix else list(task_info.get("allowed_files") or ["*"])
-        default_verify = (
-            ["python3 -m compileall -q .", "pytest -q || true"]
-            if is_bugfix
-            else list(task_info.get("verify_commands") or ["python3 -m compileall -q ."])
-        )
+        if stack_spec.supports_flutter:
+            default_verify = (
+                ["flutter analyze --no-pub", "flutter test --no-pub"]
+                if is_bugfix
+                else list(task_info.get("verify_commands") or ["flutter analyze --no-pub", "flutter test --no-pub"])
+            )
+        else:
+            default_verify = (
+                ["python3 -m compileall -q .", "pytest -q || true"]
+                if is_bugfix
+                else list(task_info.get("verify_commands") or ["python3 -m compileall -q ."])
+            )
 
         async with self._git_lock(project_id):
             wt_dir, rel_workdir = await asyncio.to_thread(
@@ -1277,8 +1308,6 @@ class OrchestrationEngine:
         else:
             context["current_task"] = task_info
 
-        policy = proj.get("policy_json") or {}
-        stack_spec = get_runtime_stack(policy.get("runtime_stack"))
         max_autofix = max(0, min(3, int(policy.get("max_coding_autofix_rounds", 2))))
         acc_usage = _merge_usage(None, None)
         llm_calls = 0
@@ -1286,6 +1315,14 @@ class OrchestrationEngine:
         patches_applied_total = 0
         agentic_mode = False
         agentic_turns = 0
+
+        if stack_spec.supports_flutter:
+            context["flutter_runtime_guidance"] = (
+                "Dự án đang dùng stack `flutter-mobile` (Flutter 3 + Material 3, Android APK + Web Preview). "
+                "Khung `android/`, `web/`, `pubspec.yaml` đã được scaffold sẵn — hãy tập trung viết mã Dart sạch đẹp trong `lib/` và widget test trong `test/`, "
+                "KHÔNG xóa thư mục `android/` hoặc `web/`, ưu tiên thư viện chuẩn Material 3 / Cupertino (không đòi tải gói mạng nếu `network_install=block`). "
+                "Lệnh `flutter analyze` và `flutter test` sẽ được Orchestrator chạy tự động ngay sau đó trong container `sandbox-flutter` chuyên biệt."
+            )
 
         def _build_agentic_mission(extra_note: str = "") -> str:
             brief_obj = {k: v for k, v in context.items() if k != "repo_snapshot"}
@@ -1728,13 +1765,20 @@ class OrchestrationEngine:
             for f in file_tree
         )
         has_pkg = "package.json" in file_tree
+        is_flutter = bool(stack_spec.supports_flutter or "pubspec.yaml" in file_tree)
         qa_cmds: list[str] = []
-        if has_py:
-            qa_cmds.append("python3 -m compileall -q .")
-        if has_py_tests:
-            qa_cmds.append("pytest -v")
-        elif has_pkg:
-            qa_cmds.append("npm test --if-present")
+        if is_flutter:
+            pub_flag = "" if policy.get("network_install") == "allow" else "--no-pub"
+            if policy.get("network_install") == "allow":
+                qa_cmds.append("flutter pub get")
+            qa_cmds.extend([f"flutter analyze {pub_flag}".strip(), f"flutter test {pub_flag}".strip(), f"flutter build web {pub_flag}".strip()])
+        else:
+            if has_py:
+                qa_cmds.append("python3 -m compileall -q .")
+            if has_py_tests:
+                qa_cmds.append("pytest -v")
+            elif has_pkg:
+                qa_cmds.append("npm test --if-present")
         if not qa_cmds:
             qa_cmds.append("ls -la")
 
@@ -1747,15 +1791,19 @@ class OrchestrationEngine:
             project_id=project_id,
             workdir_rel=safe_pid,
             commands=qa_cmds,
-            timeout_seconds=120,
+            timeout_seconds=210 if is_flutter else 120,
             image=stack_spec.sandbox_image,
         )
 
         req_data = (req_art["data_json"] or {}) if req_art else {}
         adr_data = (adr_art["data_json"] or {}) if adr_art else {}
         api_data = (api_art["data_json"] or {}) if api_art else {}
-        template_routes = await asyncio.to_thread(self._extract_template_routes, project_id)
-        auto_start_cmd = self._detect_web_start_command(project_id, file_tree, dep_art)
+        template_routes = ["/"] if is_flutter else await asyncio.to_thread(self._extract_template_routes, project_id)
+        auto_start_cmd = (
+            "python3 -m http.server 8000 --bind 0.0.0.0 -d build/web"
+            if is_flutter
+            else self._detect_web_start_command(project_id, file_tree, dep_art)
+        )
 
         base_context = {
             "project": {"name": proj["name"], "product_type": proj["product_type"], "description": proj["description"][:1200]},
@@ -1868,6 +1916,7 @@ class OrchestrationEngine:
                     start_command=eff_start_cmd,
                     routes_to_audit=audit_routes,
                     browser_checks=browser_checks,
+                    mobile_viewport=is_flutter,
                     timeout_seconds=120,
                 )
                 self.store.add_event(
@@ -2216,12 +2265,33 @@ class OrchestrationEngine:
         }
         policy = proj.get("policy_json") or {}
         stack_spec = get_runtime_stack(policy.get("runtime_stack"))
+        is_flutter = bool(stack_spec.supports_flutter or "pubspec.yaml" in (repo_snapshot.get("file_tree") or []))
+        flutter_build_res: dict[str, Any] | None = None
+        eff_start_cmd = dep_res.start_command
+        if is_flutter:
+            eff_start_cmd = "python3 -m http.server 8000 --bind 0.0.0.0 -d build/web"
+            if self.sandbox.enabled and hasattr(self.sandbox, "build_flutter_outputs"):
+                self._emit_progress(
+                    project_id,
+                    job,
+                    "2.5/3 Đang biên dịch song song Flutter Web Preview (build/web) & Android APK (app-debug.apk) trong Sandbox Flutter…",
+                )
+                try:
+                    flutter_build_res = await asyncio.to_thread(
+                        self.sandbox.build_flutter_outputs,
+                        project_id=project_id,
+                        allow_network=(policy.get("network_install") == "allow"),
+                        timeout_seconds=480,
+                    )
+                except Exception as fb_exc:
+                    flutter_build_res = {"ok": False, "exit_code": 1, "logs": str(fb_exc), "duration_s": 0.0}
+
         if self.sandbox.enabled:
             try:
                 preview_info = await asyncio.to_thread(
                     self.sandbox.start_preview,
                     project_id=project_id,
-                    start_command=dep_res.start_command,
+                    start_command=eff_start_cmd,
                     port=preview_port,
                     image=stack_spec.sandbox_image,
                 )
@@ -2229,6 +2299,7 @@ class OrchestrationEngine:
                 preview_info["status"] = "start_failed"
                 preview_info["logs"] = str(prev_exc)
 
+        apk_info = await asyncio.to_thread(self.workspace_mgr.get_apk_info, project_id)
         elapsed = round(time.monotonic() - started, 1)
         creator = f"Deploy ({meta['connection_name']} · {meta['model']} · {elapsed}s)"
         saved_dep = self.store.save_artifact(
@@ -2241,7 +2312,8 @@ class OrchestrationEngine:
             data={
                 "summary": dep_res.summary,
                 "stack_runtime": dep_res.stack_runtime,
-                "start_command": dep_res.start_command,
+                "runtime_stack": stack_spec.id,
+                "start_command": eff_start_cmd,
                 "health_path": dep_res.health_path,
                 "container_port": 8000,
                 "dockerfile": dep_res.dockerfile,
@@ -2250,9 +2322,15 @@ class OrchestrationEngine:
                 "run_instructions": dep_res.run_instructions,
                 "commit_sha": committed["commit_sha"],
                 "preview": preview_info,
+                "apk": apk_info,
+                "flutter_build": flutter_build_res,
             },
             diagrams=[],
-            validation={"valid": True, "preview_running": bool(preview_info.get("running"))},
+            validation={
+                "valid": True,
+                "preview_running": bool(preview_info.get("running")),
+                "apk_available": bool(apk_info.get("available")),
+            },
             created_by=creator,
         )
 
@@ -2263,6 +2341,11 @@ class OrchestrationEngine:
             if preview_info.get("running")
             else f"⚠️ Container chạy thử chưa lên trạng thái running (`{preview_info.get('status')}`). Bạn xem log và bấm **Khởi động lại Preview** ở Tab **Hồ sơ → Deployment Manifest**."
         )
+        apk_line = (
+            f"\n📱 **Đã đóng gói xong Android APK (`{apk_info['filename']}` · {apk_info['size_mb']} MB)**: tải trực tiếp tại Tab **Hồ sơ → Deployment Manifest → Tải file Android (.apk)** để cài lên điện thoại!"
+            if apk_info.get("available")
+            else ""
+        )
         self.store.add_message(
             project_id,
             sender="pm",
@@ -2270,19 +2353,25 @@ class OrchestrationEngine:
             content=(
                 f"Phòng **Deploy** ({meta['connection_name']} · `{meta['model']}` · {elapsed}s) đã hoàn tất đóng gói **Giai đoạn 5 (Bàn giao)**!\n\n"
                 f"{dep_res.summary}\n\n"
-                f"{status_line}\n"
-                f"- Lệnh chạy: `{dep_res.start_command}` · Commit `{committed['commit_sha']}`"
+                f"{status_line}{apk_line}\n"
+                f"- Lệnh chạy: `{eff_start_cmd}` · Commit `{committed['commit_sha']}`"
             ),
             actions=[
                 f"{meta['connection_name']} · {meta['model']} · {elapsed}s",
                 f"artifact.created(deployment_manifest@v{saved_dep['version']})",
                 f"preview.{'running' if preview_info.get('running') else 'stopped'}({preview_port})",
-            ],
+            ]
+            + ([f"apk.built({apk_info['size_mb']}MB)"] if apk_info.get("available") else []),
         )
         self.store.complete_job(
             job["id"],
             worker_name=meta["connection_name"],
             model_used=meta["model"],
-            result={"deployment_version": saved_dep["version"], "preview": preview_info, "duration_s": elapsed},
+            result={
+                "deployment_version": saved_dep["version"],
+                "preview": preview_info,
+                "apk": apk_info,
+                "duration_s": elapsed,
+            },
             metrics=_build_metrics(meta, elapsed),
         )

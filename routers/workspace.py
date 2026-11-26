@@ -165,6 +165,9 @@ def create_workspace_router(store: CoreStore, engine: OrchestrationEngine) -> AP
             oversight_mode=body.oversight_mode,
             policy_json=body.policy_json,
         )
+        stack_spec = get_runtime_stack((proj.get("policy_json") or {}).get("runtime_stack"))
+        if stack_spec.supports_flutter and not (proj.get("tech_constraints") or "").strip():
+            store.update_project(proj["id"], tech_constraints=stack_spec.default_tech_constraints)
         store.add_evidence(proj["id"], kind="User Brief", title="Mô tả mục tiêu ban đầu", content=body.description)
         store.add_message(proj["id"], sender="user", role="User", content=body.description)
         store.enqueue_job(
@@ -544,6 +547,42 @@ def create_workspace_router(store: CoreStore, engine: OrchestrationEngine) -> AP
             info,
         )
         return info
+
+    @router.get("/projects/{project_id}/artifacts/apk/download")
+    def download_android_apk(project_id: str):
+        proj = require_project(project_id)
+        apk = engine.workspace_mgr.get_apk_info(project_id)
+        if not apk.get("available"):
+            raise HTTPException(404, "Chưa có file Android APK nào được biên dịch cho dự án này.")
+        from pathlib import Path
+        apk_path = Path(apk["path"])
+        slug = "".join(c if c.isalnum() or c in "-_" else "-" for c in proj["name"].lower()).strip("-") or "app"
+        return Response(
+            content=apk_path.read_bytes(),
+            media_type="application/vnd.android.package-archive",
+            headers={"Content-Disposition": f'attachment; filename="{slug}-debug.apk"'},
+        )
+
+    @router.post("/projects/{project_id}/flutter/build-apk")
+    def rebuild_flutter_apk(project_id: str):
+        proj = require_project(project_id)
+        if not engine.sandbox.enabled or not hasattr(engine.sandbox, "build_flutter_outputs"):
+            raise HTTPException(503, "Docker Sandbox Flutter chưa sẵn sàng.")
+        policy = proj.get("policy_json") or {}
+        res = engine.sandbox.build_flutter_outputs(
+            project_id=project_id,
+            allow_network=(policy.get("network_install") == "allow"),
+            timeout_seconds=480,
+        )
+        apk = engine.workspace_mgr.get_apk_info(project_id)
+        store.add_event(
+            project_id,
+            "User",
+            "flutter.apk_built",
+            f"Build Flutter Web + Android APK: {'PASS' if res.get('ok') else 'FAIL'} ({res.get('duration_s', 0)}s)",
+            {"ok": res.get("ok"), "apk": apk},
+        )
+        return {"build": res, "apk": apk}
 
     @router.get("/projects/{project_id}/qa-evidence/{filename}")
     def get_qa_evidence(project_id: str, filename: str):
