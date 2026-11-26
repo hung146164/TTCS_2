@@ -70,10 +70,15 @@ def register_delivery_routes(
         apk_path = Path(apk["path"])
         slug = "".join(c if c.isalnum() or c in "-_" else "-" for c in proj["name"].lower()).strip("-") or "app"
         mode_tag = apk.get("build_mode") or ("release" if "release" in apk.get("filename", "") else "debug")
+        built_tag = "".join(ch for ch in str(apk.get("built_at") or "") if ch.isdigit())[-6:]
+        dl_name = f"{slug}-{mode_tag}-{built_tag}.apk" if built_tag else f"{slug}-{mode_tag}.apk"
         return Response(
             content=apk_path.read_bytes(),
             media_type="application/vnd.android.package-archive",
-            headers={"Content-Disposition": f'attachment; filename="{slug}-{mode_tag}.apk"'},
+            headers={
+                "Content-Disposition": f'attachment; filename="{dl_name}"',
+                "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+            },
         )
 
     @router.post("/projects/{project_id}/flutter/build-apk")

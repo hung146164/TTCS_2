@@ -363,9 +363,11 @@ function renderDeploymentManifestView(data, projId) {
   const isFlutter = data.runtime_stack === 'flutter-mobile' || Boolean(apk.available) || Boolean(data.flutter_build) || Boolean(ci);
   const url = prev.url || '';
   const running = Boolean(prev.running);
+  const apkTime = apk.built_at ? ` · ${fmtTime(apk.built_at)}` : '';
   const apkBadgeLabel = apk.source === 'github_ci'
-    ? `GitHub CI · ${apk.build_mode === 'release' ? 'Release' : 'Debug'} APK · ${esc(apk.size_mb)} MB`
-    : `Local APK · ${esc(apk.size_mb)} MB`;
+    ? `GitHub CI · ${apk.build_mode === 'release' ? 'Release' : 'Debug'} APK · ${esc(apk.size_mb)} MB${apkTime}`
+    : `Local APK · ${esc(apk.size_mb)} MB${apkTime}`;
+  const apkQuery = apk.built_at ? `?t=${encodeURIComponent(apk.built_at)}` : '';
   return `
     <div class="decision-card ${running ? 'done' : ''}" id="livePreviewCard" style="margin-bottom:18px">
       <div class="decision-head">
@@ -381,7 +383,7 @@ function renderDeploymentManifestView(data, projId) {
       </p>
       <div class="decision-actions">
         <a class="btn sm primary" id="previewOpenLink" href="${esc(url || '#')}" target="_blank" rel="noopener" ${running ? '' : 'style="opacity:0.5;pointer-events:none"'}>Mở ứng dụng (${esc(url || '—')}) ↗</a>
-        ${apk.available ? `<a class="btn sm brand" href="/api/projects/${esc(projId)}/artifacts/apk/download">⬇ Tải file Android (.apk · ${esc(apk.size_mb)} MB)</a>` : ''}
+        ${apk.available ? `<a class="btn sm brand" href="/api/projects/${esc(projId)}/artifacts/apk/download${apkQuery}">⬇ Tải file Android (.apk · ${esc(apk.size_mb)} MB${apkTime})</a>` : ''}
         ${isFlutter ? (ghReady
           ? `<button class="btn sm primary" type="button" id="flutterCiApkBtn" title="Build Release APK ~20MB trên GitHub Actions (0% CPU máy bạn)">☁️ Build Release APK (GitHub CI)</button>`
           : `<a class="btn sm" href="${esc(managerUrl)}" target="_blank" rel="noopener" title="Nhập GitHub PAT 1 lần tại Manager để build APK trên cloud">☁️ Cài GitHub CI Build APK ↗</a>`
