@@ -47,6 +47,7 @@ services:
     environment:
       WORKER_NETWORK: ai-orchestrator-workers
       DOCKER_HOST: tcp://docker-proxy:2375
+      ORCHESTRATOR_URL: http://web:8040
     volumes:
       - manager-data:/data
     networks: [default, docker-control]

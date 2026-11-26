@@ -207,6 +207,118 @@ def save(body: Connection):
         db.execute('INSERT INTO connections VALUES (?,?,?,?,?,?,?,?,?)', (cid, body.name.strip(), body.provider, body.model.strip(), endpoint, secret, 'untested', 'Chưa kiểm tra', None))
     return {'id': cid}
 
+class BatchRoleAssignments(BaseModel):
+    assignments: dict[str, str] = Field(default_factory=dict)
+
+
+@app.put('/api/roles')
+def assign_roles_batch(body: BatchRoleAssignments):
+    """Save all 6 role assignments atomically, blocking dead/error connections."""
+    with connect() as db:
+        conns = {r['id']: dict(r) for r in db.execute('SELECT * FROM connections')}
+        for role, cid in body.assignments.items():
+            if role not in ROLES:
+                raise HTTPException(422, f'Vai trò không hợp lệ: {role}')
+            clean_cid = (cid or '').strip()
+            if not clean_cid:
+                continue
+            row = conns.get(clean_cid)
+            if not row:
+                raise HTTPException(404, f'Kết nối cho vai trò {role} không tồn tại')
+            if row['status'] == 'error':
+                raise HTTPException(
+                    409,
+                    f"Không thể gắn kết nối đang lỗi/ngưng hoạt động ({row['name']}) cho vai trò {role}. Hãy kiểm tra lại hoặc chọn kết nối khác.",
+                )
+        for role in ROLES:
+            if role not in body.assignments:
+                continue
+            clean_cid = (body.assignments.get(role) or '').strip()
+            if clean_cid:
+                db.execute('INSERT OR REPLACE INTO roles VALUES (?,?)', (role, clean_cid))
+            else:
+                db.execute('DELETE FROM roles WHERE role=?', (role,))
+        saved = dict(db.execute('SELECT role,connection_id FROM roles').fetchall())
+    return {'ok': True, 'assignments': saved}
+
+
+@app.post('/api/connections/sync-workers')
+async def sync_managed_workers():
+    """Sync all live Docker CLI workers from Worker Manager into Orchestrator connections and mark dead/stopped ones."""
+    manager_url = os.environ.get('WORKER_MANAGER_URL', 'http://127.0.0.1:8060').rstrip('/')
+    try:
+        async with httpx.AsyncClient(timeout=10) as http:
+            resp = await http.get(f'{manager_url}/api/workers')
+            resp.raise_for_status()
+            workers = resp.json()
+    except httpx.HTTPError:
+        raise HTTPException(503, 'Worker Manager chưa phản hồi. Hãy kiểm tra dịch vụ Worker Manager (:8060).')
+
+    by_wid = {str(w.get('id') or ''): w for w in workers if isinstance(w, dict) and w.get('id')}
+    now = time.time()
+    with connect() as db:
+        existing = [dict(r) for r in db.execute("SELECT * FROM connections WHERE provider='managed'")]
+        existing_by_wid = {r['endpoint']: r for r in existing}
+
+        for wid, w in by_wid.items():
+            c_status = str(w.get('container_status') or '')
+            w_status = str(w.get('status') or 'untested')
+            model = str(w.get('selected_model') or '')
+            if c_status != 'running':
+                eff_status = 'error'
+                eff_detail = f'Container worker đang {c_status or "dừng"} — hãy bật lại ở Worker Manager (:8060).'
+            elif w_status == 'ok':
+                eff_status = 'ok'
+                eff_detail = str(w.get('detail') or 'Worker đang hoạt động')
+            elif w_status == 'error':
+                eff_status = 'error'
+                eff_detail = str(w.get('detail') or 'Kiểm tra worker lỗi')
+            else:
+                eff_status = 'untested'
+                eff_detail = str(w.get('detail') or 'Chưa kiểm tra')
+
+            if wid in existing_by_wid:
+                cid = existing_by_wid[wid]['id']
+                db.execute(
+                    'UPDATE connections SET model=?, status=?, detail=?, checked=? WHERE id=?',
+                    (model, eff_status, eff_detail, w.get('checked') or now, cid),
+                )
+            else:
+                cid = uuid.uuid4().hex
+                db.execute(
+                    'INSERT INTO connections VALUES (?,?,?,?,?,?,?,?,?)',
+                    (cid, str(w.get('name') or f'Worker {wid[:6]}').strip(), 'managed', model, wid, '', eff_status, eff_detail, w.get('checked') or now),
+                )
+
+        # Mark managed connections whose worker container was deleted on Manager as dead/error
+        for wid, row in existing_by_wid.items():
+            if wid not in by_wid:
+                db.execute(
+                    'UPDATE connections SET status=?, detail=?, checked=? WHERE id=?',
+                    ('error', 'Worker đã bị xóa khỏi Worker Manager (:8060). Hãy gỡ kết nối này hoặc chọn worker khác.', now, row['id']),
+                )
+
+    return state()
+
+
+@app.post('/api/connections/test-all')
+async def test_all_connections():
+    """Sync live workers first, then run real health probes across all saved connections."""
+    try:
+        await sync_managed_workers()
+    except HTTPException:
+        pass
+    with connect() as db:
+        cids = [r['id'] for r in db.execute('SELECT id FROM connections')]
+    results = {}
+    for cid in cids:
+        try:
+            results[cid] = await test(cid)
+        except Exception as exc:
+            results[cid] = {'status': 'error', 'detail': str(exc)[:300]}
+    return {'results': results, 'state': state()}
+
+
 @app.put('/api/roles/{role}/{cid}')
 def assign(role: str, cid: str):
     with connect() as db:

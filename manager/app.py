@@ -21,6 +21,7 @@ DATA = Path(os.environ.get('MANAGER_DATA', '/data'))
 DATA.mkdir(exist_ok=True)
 LABEL = 'ai-orchestrator.managed'
 NETWORK = os.environ.get('WORKER_NETWORK', 'ai-orchestrator-workers')
+ORCHESTRATOR_URL = os.environ.get('ORCHESTRATOR_INTERNAL_URL', 'http://web:8040').rstrip('/')
 TEMPLATES = {
     'codex': ('ai-orchestrator-codex:latest', '/home/node/.codex', ['codex', 'login', '--device-auth']),
     'antigravity': ('ai-orchestrator-antigravity:latest', '/home/node', ['agy']),
@@ -427,3 +428,87 @@ def select_model(wid: str, body: ModelSelection):
         if value != (previous['selected_model'] if previous else ''):
             c.execute("UPDATE workers SET status='untested',detail='Đã đổi model; nhấn Kiểm tra để xác minh quyền sử dụng.',checked=NULL WHERE id=?",(wid,))
     return {'selected_model':value,'detail':'Đã lưu model cho lần gọi tiếp theo; chưa gửi prompt kiểm tra.'}
+
+
+# ---------- Proxy API Key Connections management to Orchestrator's encrypted Fernet vault ----------
+def _orchestrator_url() -> str:
+    return os.environ.get('ORCHESTRATOR_URL', 'http://web:8040').rstrip('/')
+
+
+@app.get('/api/api-connections')
+async def list_api_connections():
+    try:
+        async with httpx.AsyncClient(timeout=15) as http:
+            r = await http.get(_orchestrator_url() + '/api/state')
+            r.raise_for_status()
+            data = r.json()
+    except httpx.HTTPError as exc:
+        raise HTTPException(503, f'Không kết nối được AI Orchestrator để đọc danh sách API: {type(exc).__name__}')
+    api_catalog = [p for p in data.get('catalog', []) if p.get('mode') == 'api']
+    api_conns = [c for c in data.get('connections', []) if c.get('provider') != 'managed']
+    return {'catalog': api_catalog, 'connections': api_conns}
+
+
+@app.post('/api/api-connections')
+async def create_api_connection(request: Request):
+    body = await request.json()
+    try:
+        async with httpx.AsyncClient(timeout=45) as http:
+            r = await http.post(_orchestrator_url() + '/api/connections', json=body)
+            if r.status_code >= 300:
+                try:
+                    detail = r.json().get('detail', r.text[:400])
+                except ValueError:
+                    detail = r.text[:400]
+                raise HTTPException(r.status_code, detail)
+            created = r.json()
+            cid = created.get('id')
+            test_res = None
+            if cid:
+                tr = await http.post(f"{_orchestrator_url()}/api/connections/{cid}/test")
+                if tr.status_code == 200:
+                    test_res = tr.json()
+            return {'id': cid, 'test': test_res}
+    except httpx.HTTPError as exc:
+        raise HTTPException(503, f'Lỗi kết nối AI Orchestrator: {type(exc).__name__}')
+
+
+@app.post('/api/api-connections/{cid}/test')
+async def test_api_connection(cid: str):
+    try:
+        async with httpx.AsyncClient(timeout=45) as http:
+            r = await http.post(f"{_orchestrator_url()}/api/connections/{cid}/test")
+            if r.status_code >= 300:
+                raise HTTPException(r.status_code, r.json().get('detail', r.text[:400]))
+            return r.json()
+    except httpx.HTTPError as exc:
+        raise HTTPException(503, f'Lỗi kiểm tra kết nối API: {type(exc).__name__}')
+
+
+@app.delete('/api/api-connections/{cid}')
+async def delete_api_connection(cid: str):
+    try:
+        async with httpx.AsyncClient(timeout=15) as http:
+            r = await http.delete(f"{_orchestrator_url()}/api/connections/{cid}")
+            if r.status_code >= 300:
+                raise HTTPException(r.status_code, r.json().get('detail', r.text[:400]))
+            return r.json()
+    except httpx.HTTPError as exc:
+        raise HTTPException(503, f'Lỗi xóa kết nối API: {type(exc).__name__}')
+
+
+@app.post('/api/api-providers/{provider}/models')
+async def proxy_provider_models(provider: str, request: Request):
+    body = await request.json()
+    try:
+        async with httpx.AsyncClient(timeout=30) as http:
+            r = await http.post(f"{_orchestrator_url()}/api/providers/{provider}/models", json=body)
+            if r.status_code >= 300:
+                try:
+                    detail = r.json().get('detail', r.text[:400])
+                except ValueError:
+                    detail = r.text[:400]
+                raise HTTPException(r.status_code, detail)
+            return r.json()
+    except httpx.HTTPError as exc:
+        raise HTTPException(503, f'Lỗi tải danh sách model từ provider: {type(exc).__name__}')

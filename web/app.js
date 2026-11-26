@@ -166,7 +166,10 @@ function switchTab(tab) {
   if (tab === 'artifacts') renderArtifacts();
   if (tab === 'board') renderBoard();
   if (tab === 'events') renderEvents();
-  if (tab === 'ai') renderAI();
+  if (tab === 'ai') {
+    renderAI();
+    syncAndRefreshAI(false).catch(() => {});
+  }
 }
 
 $$('.nav-item').forEach((btn) => { btn.onclick = () => switchTab(btn.dataset.tab); });
@@ -189,22 +192,49 @@ $$('.drawer-tab').forEach((btn) => {
 });
 
 /* ==================== PROJECTS & SSE LIVE SYNC ==================== */
+function setSseStatus(state) {
+  const tag = $('#sseStatusTag');
+  if (!tag) return;
+  if (state === 'live') {
+    tag.className = 'tag ok';
+    tag.textContent = '● Live';
+  } else if (state === 'reconnecting') {
+    tag.className = 'tag warn';
+    tag.textContent = '● Đang nối lại…';
+  } else {
+    tag.className = 'tag danger';
+    tag.textContent = '● Mất kết nối';
+  }
+}
+
 function closeSSE() {
   if (eventSource) { eventSource.close(); eventSource = null; }
 }
 
 function openSSE(projectId) {
   closeSSE();
-  if (!projectId) return;
+  if (!projectId) {
+    setSseStatus('offline');
+    return;
+  }
+  setSseStatus('reconnecting');
   const es = new EventSource(`/api/projects/${projectId}/events/stream?after_seq=${lastEventSeq}`);
   let openedOnce = false;
   es.onopen = () => {
+    setSseStatus('live');
     if (openedOnce) {
       loadProjectSnapshot(projectId, false).catch(() => {});
     }
     openedOnce = true;
   };
+  es.addEventListener('ready', () => {
+    setSseStatus('live');
+  });
+  es.onerror = () => {
+    setSseStatus(es.readyState === EventSource.CLOSED ? 'offline' : 'reconnecting');
+  };
   es.addEventListener('domain_event', async (e) => {
+    setSseStatus('live');
     try {
       const ev = JSON.parse(e.data);
       if (ev.seq && ev.seq > lastEventSeq) lastEventSeq = ev.seq;
@@ -219,6 +249,26 @@ function openSSE(projectId) {
   });
   eventSource = es;
 }
+
+$('#syncNowBtn')?.addEventListener('click', async () => {
+  const btn = $('#syncNowBtn');
+  if (btn) btn.disabled = true;
+  try {
+    if (activeProjectId) {
+      await loadProjectSnapshot(activeProjectId, false);
+      if (!eventSource || eventSource.readyState === EventSource.CLOSED) {
+        openSSE(activeProjectId);
+      }
+      toast('Đã đồng bộ trạng thái mới nhất');
+    } else {
+      await loadProjects();
+    }
+  } catch (err) {
+    toast(err.message);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+});
 
 // Safety-net sync every 5s whenever any ticket is still pending/running so UI never freezes if SSE drops
 setInterval(() => {
@@ -2004,36 +2054,73 @@ function renderLiveSidebars() {
   }).join('');
 }
 
+let draftRoleAssignments = null;
+
+function isRolesDirty() {
+  if (!aiState || !draftRoleAssignments) return false;
+  return aiState.roles.some((r) => (draftRoleAssignments[r] || '') !== (aiState.assignments[r] || ''));
+}
+
+function updateRolesSaveControls() {
+  const dirty = isRolesDirty();
+  const badge = $('#rolesDirtyBadge');
+  const saveBtn = $('#saveRolesBtn');
+  if (badge) {
+    badge.hidden = !dirty;
+    badge.className = 'tag warn';
+  }
+  if (saveBtn) saveBtn.disabled = !dirty;
+}
+
 function renderAI() {
   if (!aiState) return;
+  if (!draftRoleAssignments) {
+    draftRoleAssignments = { ...aiState.assignments };
+  }
   $('#aiCount').textContent = aiState.connections.length;
   $('#connections').innerHTML = aiState.connections.map((c) => {
     const waiting = busyConnections.has(c.id);
+    const provName = aiState.catalog.find((p) => p.id === c.provider)?.name || c.provider;
+    const statusLabel = c.status === 'ok' ? 'Sẵn sàng' : (c.status === 'error' ? 'Lỗi / Chết' : 'Chưa kiểm tra');
+    const statusCls = c.status === 'ok' ? 'ok' : (c.status === 'error' ? 'danger' : 'warn');
     return `
       <div class="conn-row">
         <div style="padding-top:6px">${statusDot(waiting ? '' : c.status)}</div>
         <div class="conn-copy">
-          <strong>${esc(c.name)}</strong>
-          <small>${esc(aiState.catalog.find((p) => p.id === c.provider)?.name)} · <code>${esc(c.model || 'CLI default')}</code></small>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <strong>${esc(c.name)}</strong>
+            <span class="tag ${statusCls}" style="font-size:11px">${esc(statusLabel)}</span>
+          </div>
+          <small>${esc(provName)} · <code>${esc(c.model || 'CLI default')}</code></small>
           <small>${c.checked ? 'Kiểm tra: ' + new Date(c.checked * 1000).toLocaleString('vi-VN') : 'Chưa kiểm tra'} ${c.has_secret ? '· Key đã mã hóa' : ''}</small>
-          ${c.status === 'error' ? `<details class="error-detail"><summary>Xem chi tiết lỗi</summary>${esc(c.detail)}</details>` : ''}
+          ${c.status === 'error' ? `<details class="error-detail" open><summary>Chi tiết lỗi</summary>${esc(c.detail)}</details>` : ''}
         </div>
         <div style="display:flex;gap:6px">
           <button class="btn sm" data-test="${c.id}" ${waiting ? 'disabled' : ''}>${waiting ? 'Đang test…' : 'Kiểm tra'}</button>
           <button class="btn sm ghost-danger" data-delete="${c.id}" ${waiting ? 'disabled' : ''}>Gỡ</button>
         </div>
       </div>`;
-  }).join('') || '<div class="muted" style="padding:12px 0">Chưa có kết nối AI. Thêm ở cột bên phải.</div>';
+  }).join('') || '<div class="muted" style="padding:12px 0">Chưa có kết nối nào. Hãy mở <b>Quản lý Worker &amp; API (:8060)</b> để tạo Worker hoặc thêm API Key, rồi bấm <b>Tải lại kết nối</b>.</div>';
 
   $('#roles').innerHTML = aiState.roles.map((role) => {
-    const selected = aiState.assignments[role];
+    const selected = draftRoleAssignments[role] || '';
     const c = aiState.connections.find((x) => x.id === selected);
+    const deadAssigned = Boolean(c && c.status === 'error');
     return `
       <div class="role-assign-row">
-        <div><b>${esc(role)}</b><small>${esc(ROLE_DESC[role] || '')}</small></div>
+        <div>
+          <b>${esc(role)}</b>
+          <small>${esc(ROLE_DESC[role] || '')}</small>
+          ${deadAssigned ? `<div style="color:var(--danger);font-size:11.5px;margin-top:2px">⚠ Kết nối đang lỗi — hãy kiểm tra lại hoặc chọn model khác!</div>` : ''}
+        </div>
         <select data-role="${esc(role)}">
           <option value="">Chưa gắn AI</option>
-          ${aiState.connections.map((x) => `<option value="${x.id}" ${x.id === selected ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}
+          ${aiState.connections.map((x) => {
+            const isDead = x.status === 'error';
+            const prefix = x.status === 'ok' ? '✓ ' : (isDead ? '✕ [LỖI] ' : '○ ');
+            const label = `${prefix}${x.name} (${x.model || 'CLI default'})`;
+            return `<option value="${x.id}" ${x.id === selected ? 'selected' : ''} ${isDead && x.id !== selected ? 'disabled' : ''}>${esc(label)}</option>`;
+          }).join('')}
         </select>
         <div style="display:grid;place-items:center">${statusDot(c?.status || '')}</div>
       </div>`;
@@ -2042,21 +2129,19 @@ function renderAI() {
   $$('[data-test]').forEach((b) => { b.onclick = () => testConnection(b.dataset.test); });
   $$('[data-delete]').forEach((b) => { b.onclick = () => openRemoveDialog(b.dataset.delete); });
   $$('[data-role]').forEach((s) => {
-    s.onchange = async () => {
-      try {
-        await api('roles/' + s.dataset.role + (s.value ? '/' + s.value : ''), { method: s.value ? 'PUT' : 'DELETE' });
-        await refreshAI();
-        toast('Đã lưu vai trò ' + s.dataset.role);
-      } catch (e) { toast(e.message); }
+    s.onchange = () => {
+      draftRoleAssignments[s.dataset.role] = s.value;
+      if ($('#rolesSaveError')) $('#rolesSaveError').style.display = 'none';
+      renderAI();
+      updateRolesSaveControls();
     };
   });
+  updateRolesSaveControls();
 }
 
 async function refreshWorkersLive() {
   try {
     liveWorkers = await api('workers');
-    $('#workerSelect').innerHTML = '<option value="">Chọn worker từ Manager</option>' +
-      liveWorkers.map((w) => `<option value="${w.id}">${esc(w.name)} · ${esc(w.provider)} · ${esc(w.selected_model || 'CLI default')} · ${esc(w.container_status)}</option>`).join('');
   } catch {
     liveWorkers = [];
   }
@@ -2064,17 +2149,36 @@ async function refreshWorkersLive() {
   if (activeTab === 'board') renderBoard();
 }
 
-async function refreshAI() {
+async function refreshAI(resetDraft = true) {
   aiState = await api('state');
+  if (resetDraft) {
+    draftRoleAssignments = { ...aiState.assignments };
+  }
   $('#managerLink').href = aiState.manager_url;
   $('#managerInlineLink').href = aiState.manager_url;
-  if (!$('#provider').options.length) {
-    $('#provider').innerHTML = aiState.catalog.map((p) => `<option value="${p.id}">${esc(p.name)}</option>`).join('');
-    providerChange();
-  }
   updateNavBadges();
   renderLiveSidebars();
   renderAI();
+}
+
+async function syncAndRefreshAI(showToast = true) {
+  const btn = $('#reloadAiConnectionsBtn');
+  if (btn) { btn.disabled = true; btn.textContent = 'Đang đồng bộ…'; }
+  try {
+    aiState = await api('connections/sync-workers', { method: 'POST' });
+    draftRoleAssignments = { ...aiState.assignments };
+    $('#managerLink').href = aiState.manager_url;
+    $('#managerInlineLink').href = aiState.manager_url;
+    updateNavBadges();
+    await refreshWorkersLive();
+    renderAI();
+    if (showToast) toast('Đã đồng bộ kết nối từ Worker Manager & API');
+  } catch (err) {
+    await refreshAI(true).catch(() => {});
+    if (showToast) toast(err.message);
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = '↻ Tải lại kết nối'; }
+  }
 }
 
 async function testConnection(id) {
@@ -2082,94 +2186,73 @@ async function testConnection(id) {
   renderAI();
   try {
     const r = await api('connections/' + id + '/test', { method: 'POST' });
-    toast(r.status === 'ok' ? 'Kết nối hoạt động' : 'Kiểm tra thất bại');
+    toast(r.status === 'ok' ? 'Kết nối hoạt động tốt' : 'Kiểm tra thất bại: ' + (r.detail || ''));
   } catch (e) { toast(e.message); }
-  finally { busyConnections.delete(id); await refreshAI(); }
+  finally { busyConnections.delete(id); await refreshAI(false); }
 }
 
-function providerChange() {
-  if (!aiState) return;
-  const p = aiState.catalog.find((x) => x.id === $('#provider').value);
-  if (!p) return;
-  const cli = p.mode === 'cli';
-  const managed = p.id === 'managed';
-  const listed = ['gemini', 'openai', 'anthropic', 'groq'].includes(p.id);
-  $('#guide').innerHTML = esc(p.guide) + ` <a href="${p.link}" target="_blank" rel="noopener">Hướng dẫn ↗</a>`;
-  $('#workerLabel').hidden = !managed;
-  $('#workerSelect').required = managed;
-  $('#keyLabel').hidden = cli;
-  $('#endpointLabel').hidden = p.id !== 'compatible';
-  $('#providerModelsBox').hidden = !listed;
-  $('#modelLabel').hidden = listed || managed;
-  $('#cliNote').hidden = !cli;
-  $('#model').required = !cli && !listed;
-  $('#key').required = !cli && p.id !== 'compatible';
-  $('#providerModelSelect').required = listed;
-  $('#endpoint').value = p.url;
-  $('#model').value = '';
-  $('#providerModelSelect').innerHTML = '<option value="">Nhập API key rồi tải danh sách</option>';
-  if (managed) refreshWorkersLive();
-}
+$('#reloadAiConnectionsBtn')?.addEventListener('click', () => syncAndRefreshAI(true));
 
-$('#provider').onchange = providerChange;
-$('#reloadWorkers').onclick = refreshWorkersLive;
-$('#refreshLiveWorkers').onclick = async () => { await refreshWorkersLive(); toast('Đã làm mới CLI Workers'); };
-$('#providerModelSelect').onchange = () => { $('#model').value = $('#providerModelSelect').value; };
-$('#key').oninput = () => {
-  if (['gemini', 'openai', 'anthropic', 'groq'].includes($('#provider').value)) {
-    $('#model').value = '';
-    $('#providerModelSelect').innerHTML = '<option value="">Key thay đổi; tải lại danh sách</option>';
-  }
-};
-
-$('#fetchModels').onclick = async () => {
-  const btn = $('#fetchModels');
-  const provider = $('#provider').value;
-  const key = $('#key').value.trim();
-  if (!key) { toast('Nhập API key trước'); $('#key').focus(); return; }
-  btn.disabled = true;
-  btn.textContent = 'Đang tải…';
-  $('#formError').style.display = 'none';
+$('#testAllConnectionsBtn')?.addEventListener('click', async () => {
+  const btn = $('#testAllConnectionsBtn');
+  if (btn) { btn.disabled = true; btn.textContent = 'Đang kiểm tra…'; }
   try {
-    const r = await api('providers/' + provider + '/models', { method: 'POST', body: JSON.stringify({ api_key: key }) });
-    $('#providerModelSelect').innerHTML = '<option value="">Chọn model</option>' +
-      r.models.map((m) => `<option value="${esc(m.id)}">${esc(m.name)} · ${esc(m.id)}</option>`).join('');
-    $('#modelHint').textContent = `${r.models.length} model khả dụng.`;
-  } catch (e) {
-    $('#formError').textContent = e.message;
-    $('#formError').style.display = 'block';
-  } finally {
-    btn.disabled = false;
-    btn.textContent = 'Tải lại danh sách';
-  }
-};
-
-$('#connectionForm').onsubmit = async (e) => {
-  e.preventDefault();
-  $('#saveConnectionBtn').disabled = true;
-  $('#formError').style.display = 'none';
-  try {
-    const r = await api('connections', {
-      method: 'POST',
-      body: JSON.stringify({
-        name: $('#name').value,
-        provider: $('#provider').value,
-        model: $('#model').value,
-        endpoint: $('#endpoint').value,
-        api_key: $('#key').value,
-        worker_id: $('#workerSelect').value
-      })
-    });
-    $('#key').value = '';
-    await refreshAI();
-    await testConnection(r.id);
+    const r = await api('connections/test-all', { method: 'POST' });
+    if (r.state) {
+      aiState = r.state;
+      draftRoleAssignments = { ...aiState.assignments };
+    } else {
+      await refreshAI(true);
+    }
+    const vals = Object.values(r.results || {});
+    const okCount = vals.filter((x) => x.status === 'ok').length;
+    updateNavBadges();
+    renderLiveSidebars();
+    renderAI();
+    toast(`Đã kiểm tra ${vals.length} kết nối: ${okCount} hoạt động, ${vals.length - okCount} lỗi`);
   } catch (err) {
-    $('#formError').textContent = err.message;
-    $('#formError').style.display = 'block';
+    toast(err.message);
   } finally {
-    $('#saveConnectionBtn').disabled = false;
+    if (btn) { btn.disabled = false; btn.textContent = 'Kiểm tra toàn bộ'; }
   }
-};
+});
+
+$('#saveRolesBtn')?.addEventListener('click', async () => {
+  if (!aiState || !draftRoleAssignments) return;
+  const errBox = $('#rolesSaveError');
+  if (errBox) errBox.style.display = 'none';
+  // Client-side guard against assigning dead/error connections
+  const deadRoles = aiState.roles.filter((r) => {
+    const cid = draftRoleAssignments[r];
+    if (!cid) return false;
+    const c = aiState.connections.find((x) => x.id === cid);
+    return c && c.status === 'error';
+  });
+  if (deadRoles.length) {
+    const msg = `Không thể lưu: các vai trò (${deadRoles.join(', ')}) đang gắn kết nối lỗi/ngưng hoạt động. Hãy đổi sang kết nối đang hoạt động hoặc bấm Kiểm tra lại.`;
+    if (errBox) { errBox.textContent = msg; errBox.style.display = 'block'; }
+    toast(msg);
+    return;
+  }
+  const btn = $('#saveRolesBtn');
+  if (btn) { btn.disabled = true; btn.textContent = 'Đang lưu…'; }
+  try {
+    await api('roles', {
+      method: 'PUT',
+      body: JSON.stringify({ assignments: draftRoleAssignments })
+    });
+    await refreshAI(true);
+    toast('Đã lưu cấu hình phân công 6 vai trò');
+  } catch (err) {
+    if (errBox) { errBox.textContent = err.message; errBox.style.display = 'block'; }
+    toast(err.message);
+  } finally {
+    if (btn) btn.textContent = 'Lưu cấu hình';
+    updateRolesSaveControls();
+  }
+});
+
+$('#refreshLiveWorkers')?.addEventListener('click', async () => { await refreshWorkersLive(); toast('Đã làm mới CLI Workers'); });
 
 function openRemoveDialog(id) {
   const conn = aiState.connections.find((c) => c.id === id);
@@ -2188,7 +2271,7 @@ $('#confirmRemove').onclick = async () => {
     await api('connections/' + removingId, { method: 'DELETE' });
     $('#removeDialog').close();
     removingId = null;
-    await refreshAI();
+    await refreshAI(true);
     toast('Đã gỡ kết nối AI');
   } catch (err) {
     $('#removeError').textContent = err.message;
@@ -2213,5 +2296,5 @@ setInterval(() => {
 }, 1000);
 
 /* ==================== BOOT ==================== */
-Promise.all([refreshAI(), refreshWorkersLive(), loadProjects()]).catch((e) => toast(e.message));
+Promise.all([syncAndRefreshAI(false), loadProjects()]).catch((e) => toast(e.message));
 setInterval(() => { if (!document.hidden) refreshWorkersLive(); }, 15000);

@@ -1,7 +1,46 @@
 <!doctype html><html lang="vi"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>AI Worker Manager</title>
-<style>*{box-sizing:border-box}body{margin:0;font:14px/1.6 system-ui;background:#f5f7fb;color:#243048}header{background:#fff;padding:20px 5%;border-bottom:1px solid #e1e5ef;display:flex;justify-content:space-between}main{max-width:1200px;margin:auto;padding:32px 24px}h1{margin:0;font-size:30px}h2{font-size:18px}p,small{color:#708098}button,input,select{font:inherit;border:1px solid #d9e0ec;padding:9px 13px;border-radius:8px;background:white}button{cursor:pointer}button:disabled{opacity:.5;cursor:wait}a{color:#625ce1}.primary{background:#625ce1;color:#fff;border-color:#625ce1}.danger{color:#b33344}form{display:flex;gap:12px;flex-wrap:wrap;padding:20px 0}label{display:grid;gap:5px;font-size:12px}label input{min-width:250px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:18px}.card{background:white;border:1px solid #e1e5ef;border-radius:14px;padding:22px}.card h2{margin:0}.badge{display:inline-block;background:#eef1f7;padding:3px 9px;border-radius:20px;font-size:12px}.running{background:#ddf6e9;color:#176942}.actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:16px}.detail{overflow-wrap:anywhere;font-size:12px;white-space:pre-wrap}.detail-log{margin:10px 0 0;padding:10px 12px;border-radius:8px;background:#fff5f4;border:1px solid #f2dcd8;color:#9d2d37;font:12px/1.5 ui-monospace,monospace;max-height:170px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;user-select:text}.worker-note{margin:8px 0 0;padding:8px 10px;border-radius:8px;background:#f3f5fa;color:#42526e;font-size:12px;white-space:pre-wrap;overflow-wrap:anywhere}.worker-note.error{background:#fff5f4;border:1px solid #f2dcd8;color:#9d2d37}.worker-note.ok{background:#edf9f3;color:#176942}.status-error{color:#b33344}.status-ok{color:#176942}button[data-action="logs"]{opacity:1!important;cursor:pointer!important}dialog{width:min(850px,calc(100% - 24px));max-height:90vh;padding:24px;border:1px solid #dce0eb;border-radius:15px}dialog::backdrop{background:#17213599}pre{background:#152034;color:#d6e7fa;border-radius:10px;padding:16px;white-space:pre-wrap;overflow-wrap:anywhere;max-height:48vh;overflow:auto;font:12px/1.5 monospace}#terminalButtons{display:flex;gap:6px;flex-wrap:wrap}.terminal-input{display:flex;gap:10px;margin-top:12px}.terminal-input input{flex:1;min-width:0}.dialog-actions{display:flex;gap:10px;justify-content:flex-end;margin-top:18px}#notice{color:#b33344;white-space:pre-wrap}#empty{padding:40px;text-align:center;border:1px dashed #ccd5e3;border-radius:14px}#deleteName{width:100%}[hidden]{display:none!important}#terminalOutput{user-select:text;cursor:text;overflow-anchor:none}.terminal-toolbar{display:flex;gap:8px;flex-wrap:wrap;align-items:center}.auth-help{background:#eef0ff;border-radius:10px;padding:12px 16px}.auth-help ol{padding-left:20px;margin:8px 0}.auth-link{margin:12px 0}.auth-link textarea{width:100%;min-height:64px;font:12px/1.5 monospace;border:1px solid #d9e0ec;border-radius:8px;padding:10px;resize:vertical}#copyState{color:#48627d;font-size:12px}.quota-panel{border-top:1px solid #e1e5ef;margin-top:16px;padding-top:14px}.quota-panel h3{font-size:14px;margin:0 0 8px}.quota-row{margin:10px 0}.quota-line{display:flex;justify-content:space-between;gap:8px}.quota-panel progress{display:block;width:100%;height:10px;margin:6px 0;accent-color:#625ce1}.quota-panel small{display:block}.login-result{padding:12px;border-radius:8px;background:#eef1f7;white-space:pre-wrap}#endLogin{background:#625ce1;color:white}.quota-panel{margin-top:18px;padding-top:18px}.quota-panel h3{display:flex;align-items:center;gap:8px;margin-bottom:14px}.quota-plan{font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:.04em;background:#eef0ff;color:#625ce1;border-radius:5px;padding:2px 7px}.quota-group{margin:0 0 16px}.quota-group h4{font-size:12px;font-weight:650;margin:0 0 8px;color:#53617a}.quota-windows{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.quota-tile{padding:12px;background:#f7faf9;border:1px solid #e4ece8;border-radius:10px;min-width:0}.quota-window{font-size:12px;color:#53617a}.quota-number{display:flex;align-items:baseline;gap:5px;margin:5px 0 8px}.quota-number strong{font-size:24px;line-height:1.1;letter-spacing:-.7px;color:#16765a}.quota-number span{font-size:11px;color:#708098}.quota-tile progress{appearance:none;-webkit-appearance:none;height:5px;margin:0 0 9px;border:0;border-radius:8px;background:#e5ebe8;overflow:hidden;accent-color:#269779}.quota-tile progress::-webkit-progress-bar{background:#e5ebe8;border-radius:8px}.quota-tile progress::-webkit-progress-value{background:#269779;border-radius:8px}.quota-tile progress::-moz-progress-bar{background:#269779;border-radius:8px}.quota-tile.low{background:#fffaf0;border-color:#f0e6ca}.quota-tile.low strong{color:#9c7017}.quota-tile.low progress{accent-color:#c9982b}.quota-tile.low progress::-webkit-progress-value{background:#c9982b}.quota-tile.low progress::-moz-progress-bar{background:#c9982b}.quota-tile.critical{background:#fff5f4;border-color:#f2dcd8}.quota-tile.critical strong{color:#b34f40}.quota-tile.critical progress{accent-color:#cc6a59}.quota-tile.critical progress::-webkit-progress-value{background:#cc6a59}.quota-tile.critical progress::-moz-progress-bar{background:#cc6a59}.quota-reset{font-size:11px;line-height:1.55;color:#708098}.quota-footer{border-top:1px solid #edf0f5;padding-top:10px;font-size:10px;line-height:1.65;color:#8792a4}.quota-footer span{display:block}.quota-empty{background:#f7f8fc;border:1px dashed #dce2ec;border-radius:9px;padding:12px;color:#708098;font-size:12px}.model-control{display:flex;align-items:center;justify-content:space-between;gap:12px;background:#f7f8fc;border-radius:9px;padding:10px 12px;margin-top:16px}.model-control small{display:block;font-size:10px;letter-spacing:.06em;text-transform:uppercase}.model-control code{font:12px/1.5 ui-monospace,monospace;overflow-wrap:anywhere}.model-control>div{min-width:0}.model-control button{white-space:nowrap;font-size:12px;padding:6px 10px}#modelDialog{max-width:580px}#modelSelect{width:100%;margin:8px 0}#modelStatus{font-size:12px;white-space:pre-wrap;min-height:20px}#modelDialog p{font-size:13px}@media(max-width:420px){.quota-windows{grid-template-columns:1fr}.model-control{align-items:flex-start;flex-wrap:wrap}}</style>
-<header><strong>◈ AI Worker Manager</strong><a href="http://127.0.0.1:8040/" id="orchestrator">← AI Orchestrator</a></header>
-<main><h1>Quản lý đội CLI của bạn</h1><p>Mỗi worker là một container, một CLI và một phiên tài khoản riêng. Image dùng chung; xóa worker sẽ xóa cả phiên đăng nhập.</p><form id="create"><label>Tên worker<input id="name" placeholder="Ví dụ: Antigravity BA" required maxlength="100"></label><label>Loại CLI<select id="provider"><option value="codex">Codex · ChatGPT</option><option value="antigravity">Antigravity · Google</option></select></label><button class="primary" id="createButton">＋ Tạo worker</button></form><div id="notice" role="status"></div><div id="cards" class="grid"></div><div id="empty" hidden>Chưa có worker. Chọn CLI và tạo worker đầu tiên.</div><p><small>Container đang chạy ≠ đã đăng nhập. Bấm Đăng nhập, hoàn tất trên trang chính thức, đóng phiên đăng nhập rồi Kiểm tra. Chỉ quản lý worker do ứng dụng này tạo.</small></p></main>
+<style>*{box-sizing:border-box}body{margin:0;font:14px/1.6 system-ui;background:#f5f7fb;color:#243048}header{background:#fff;padding:20px 5%;border-bottom:1px solid #e1e5ef;display:flex;justify-content:space-between;align-items:center}main{max-width:1200px;margin:auto;padding:32px 24px}.mgr-tabs{display:flex;gap:8px;margin:18px 0 22px;border-bottom:1px solid #e1e5ef;padding-bottom:12px}.mgr-tab{background:#fff;border:1px solid #d9e0ec;padding:8px 16px;border-radius:8px;font-weight:600;color:#42526e}.mgr-tab.active{background:#625ce1;color:#fff;border-color:#625ce1}.api-layout{display:grid;grid-template-columns:minmax(320px,420px) 1fr;gap:22px;align-items:start}.api-form{display:flex;flex-direction:column;gap:12px;padding:0}.api-form label{display:grid;gap:5px;font-size:12px}.api-form input,.api-form select{width:100%;min-width:0}@media(max-width:860px){.api-layout{grid-template-columns:1fr}}h1{margin:0;font-size:30px}h2{font-size:18px}p,small{color:#708098}button,input,select{font:inherit;border:1px solid #d9e0ec;padding:9px 13px;border-radius:8px;background:white}button{cursor:pointer}button:disabled{opacity:.5;cursor:wait}a{color:#625ce1}.primary{background:#625ce1;color:#fff;border-color:#625ce1}.danger{color:#b33344}form{display:flex;gap:12px;flex-wrap:wrap;padding:20px 0}label{display:grid;gap:5px;font-size:12px}label input{min-width:250px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:18px}.card{background:white;border:1px solid #e1e5ef;border-radius:14px;padding:22px}.card h2{margin:0}.badge{display:inline-block;background:#eef1f7;padding:3px 9px;border-radius:20px;font-size:12px}.running{background:#ddf6e9;color:#176942}.actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:16px}.detail{overflow-wrap:anywhere;font-size:12px;white-space:pre-wrap}.detail-log{margin:10px 0 0;padding:10px 12px;border-radius:8px;background:#fff5f4;border:1px solid #f2dcd8;color:#9d2d37;font:12px/1.5 ui-monospace,monospace;max-height:170px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;user-select:text}.worker-note{margin:8px 0 0;padding:8px 10px;border-radius:8px;background:#f3f5fa;color:#42526e;font-size:12px;white-space:pre-wrap;overflow-wrap:anywhere}.worker-note.error{background:#fff5f4;border:1px solid #f2dcd8;color:#9d2d37}.worker-note.ok{background:#edf9f3;color:#176942}.status-error{color:#b33344}.status-ok{color:#176942}button[data-action="logs"]{opacity:1!important;cursor:pointer!important}dialog{width:min(850px,calc(100% - 24px));max-height:90vh;padding:24px;border:1px solid #dce0eb;border-radius:15px}dialog::backdrop{background:#17213599}pre{background:#152034;color:#d6e7fa;border-radius:10px;padding:16px;white-space:pre-wrap;overflow-wrap:anywhere;max-height:48vh;overflow:auto;font:12px/1.5 monospace}#terminalButtons{display:flex;gap:6px;flex-wrap:wrap}.terminal-input{display:flex;gap:10px;margin-top:12px}.terminal-input input{flex:1;min-width:0}.dialog-actions{display:flex;gap:10px;justify-content:flex-end;margin-top:18px}#notice{color:#b33344;white-space:pre-wrap}#empty{padding:40px;text-align:center;border:1px dashed #ccd5e3;border-radius:14px}#deleteName{width:100%}[hidden]{display:none!important}#terminalOutput{user-select:text;cursor:text;overflow-anchor:none}.terminal-toolbar{display:flex;gap:8px;flex-wrap:wrap;align-items:center}.auth-help{background:#eef0ff;border-radius:10px;padding:12px 16px}.auth-help ol{padding-left:20px;margin:8px 0}.auth-link{margin:12px 0}.auth-link textarea{width:100%;min-height:64px;font:12px/1.5 monospace;border:1px solid #d9e0ec;border-radius:8px;padding:10px;resize:vertical}#copyState{color:#48627d;font-size:12px}.quota-panel{border-top:1px solid #e1e5ef;margin-top:16px;padding-top:14px}.quota-panel h3{font-size:14px;margin:0 0 8px}.quota-row{margin:10px 0}.quota-line{display:flex;justify-content:space-between;gap:8px}.quota-panel progress{display:block;width:100%;height:10px;margin:6px 0;accent-color:#625ce1}.quota-panel small{display:block}.login-result{padding:12px;border-radius:8px;background:#eef1f7;white-space:pre-wrap}#endLogin{background:#625ce1;color:white}.quota-panel{margin-top:18px;padding-top:18px}.quota-panel h3{display:flex;align-items:center;gap:8px;margin-bottom:14px}.quota-plan{font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:.04em;background:#eef0ff;color:#625ce1;border-radius:5px;padding:2px 7px}.quota-group{margin:0 0 16px}.quota-group h4{font-size:12px;font-weight:650;margin:0 0 8px;color:#53617a}.quota-windows{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.quota-tile{padding:12px;background:#f7faf9;border:1px solid #e4ece8;border-radius:10px;min-width:0}.quota-window{font-size:12px;color:#53617a}.quota-number{display:flex;align-items:baseline;gap:5px;margin:5px 0 8px}.quota-number strong{font-size:24px;line-height:1.1;letter-spacing:-.7px;color:#16765a}.quota-number span{font-size:11px;color:#708098}.quota-tile progress{appearance:none;-webkit-appearance:none;height:5px;margin:0 0 9px;border:0;border-radius:8px;background:#e5ebe8;overflow:hidden;accent-color:#269779}.quota-tile progress::-webkit-progress-bar{background:#e5ebe8;border-radius:8px}.quota-tile progress::-webkit-progress-value{background:#269779;border-radius:8px}.quota-tile progress::-moz-progress-bar{background:#269779;border-radius:8px}.quota-tile.low{background:#fffaf0;border-color:#f0e6ca}.quota-tile.low strong{color:#9c7017}.quota-tile.low progress{accent-color:#c9982b}.quota-tile.low progress::-webkit-progress-value{background:#c9982b}.quota-tile.low progress::-moz-progress-bar{background:#c9982b}.quota-tile.critical{background:#fff5f4;border-color:#f2dcd8}.quota-tile.critical strong{color:#b34f40}.quota-tile.critical progress{accent-color:#cc6a59}.quota-tile.critical progress::-webkit-progress-value{background:#cc6a59}.quota-tile.critical progress::-moz-progress-bar{background:#cc6a59}.quota-reset{font-size:11px;line-height:1.55;color:#708098}.quota-footer{border-top:1px solid #edf0f5;padding-top:10px;font-size:10px;line-height:1.65;color:#8792a4}.quota-footer span{display:block}.quota-empty{background:#f7f8fc;border:1px dashed #dce2ec;border-radius:9px;padding:12px;color:#708098;font-size:12px}.model-control{display:flex;align-items:center;justify-content:space-between;gap:12px;background:#f7f8fc;border-radius:9px;padding:10px 12px;margin-top:16px}.model-control small{display:block;font-size:10px;letter-spacing:.06em;text-transform:uppercase}.model-control code{font:12px/1.5 ui-monospace,monospace;overflow-wrap:anywhere}.model-control>div{min-width:0}.model-control button{white-space:nowrap;font-size:12px;padding:6px 10px}#modelDialog{max-width:580px}#modelSelect{width:100%;margin:8px 0}#modelStatus{font-size:12px;white-space:pre-wrap;min-height:20px}#modelDialog p{font-size:13px}@media(max-width:420px){.quota-windows{grid-template-columns:1fr}.model-control{align-items:flex-start;flex-wrap:wrap}}</style>
+<header><strong>◈ AI Worker &amp; Connection Manager</strong><div style="display:flex;gap:10px;align-items:center"><button type="button" id="tabWorkersBtn" class="primary">CLI Workers (Docker)</button><button type="button" id="tabApisBtn">Kết nối API (Keys)</button><a href="http://127.0.0.1:8040/" id="orchestrator" style="margin-left:8px">← AI Orchestrator</a></div></header>
+<main>
+<section id="panelWorkers">
+<h1>Quản lý đội CLI của bạn</h1><p>Mỗi worker là một container, một CLI và một phiên tài khoản riêng. Image dùng chung; xóa worker sẽ xóa cả phiên đăng nhập. Tạo xong sẽ tự động đồng bộ sang tab <b>Đội ngũ AI</b> ở Orchestrator.</p><form id="create"><label>Tên worker<input id="name" placeholder="Ví dụ: Antigravity BA" required maxlength="100"></label><label>Loại CLI<select id="provider"><option value="codex">Codex · ChatGPT</option><option value="antigravity">Antigravity · Google</option></select></label><button class="primary" id="createButton">＋ Tạo worker</button></form><div id="notice" role="status"></div><div id="cards" class="grid"></div><div id="empty" hidden>Chưa có worker. Chọn CLI và tạo worker đầu tiên.</div><p><small>Container đang chạy ≠ đã đăng nhập. Bấm Đăng nhập, hoàn tất trên trang chính thức, đóng phiên đăng nhập rồi Kiểm tra. Chỉ quản lý worker do ứng dụng này tạo.</small></p>
+</section>
+<section id="panelApis" hidden>
+<h1>Quản lý Kết nối API (Gemini · OpenAI · Anthropic · Groq · Compatible)</h1>
+<p>Thêm, kiểm tra và gỡ các kết nối API Key tại đây. API Key được mã hóa bằng Fernet vault trên Orchestrator và tự động hiện bên tab <b>Đội ngũ AI</b> để phân công vai trò.</p>
+<div class="card" style="margin:18px 0">
+  <h2 style="margin-bottom:10px">Thêm kết nối API mới</h2>
+  <form id="apiCreateForm" style="padding:4px 0;align-items:flex-end">
+    <label>Nhà cung cấp
+      <select id="apiProvider"></select>
+    </label>
+    <label>Tên hiển thị
+      <input id="apiName" required placeholder="VD: Gemini 2.5 Pro · QA" maxlength="100">
+    </label>
+    <label id="apiEndpointWrap" hidden>Base URL
+      <input id="apiEndpoint" placeholder="http://127.0.0.1:11434/v1">
+    </label>
+    <label>API Key
+      <input id="apiKey" type="password" autocomplete="new-password" placeholder="Lưu mã hóa cục bộ">
+    </label>
+    <label id="apiModelInputWrap">Model ID
+      <input id="apiModel" placeholder="VD: gemini-2.5-pro">
+    </label>
+    <div id="apiModelPickWrap" hidden style="display:flex;gap:8px;align-items:flex-end">
+      <label>Chọn model từ API
+        <select id="apiModelSelect" style="min-width:240px"><option value="">Nhập key rồi bấm Tải model</option></select>
+      </label>
+      <button type="button" id="apiFetchModelsBtn">Tải model</button>
+    </div>
+    <button class="primary" id="apiSaveBtn" type="submit">＋ Lưu &amp; Kiểm tra</button>
+  </form>
+  <div id="apiFormGuide" class="detail" style="margin-top:6px;color:#53617a"></div>
+  <div id="apiNotice" class="detail status-error" style="margin-top:8px"></div>
+</div>
+<div id="apiCards" class="grid"></div>
+<div id="apiEmpty" hidden style="padding:36px;text-align:center;border:1px dashed #ccd5e3;border-radius:14px">Chưa có kết nối API nào. Thêm API key ở khung phía trên để sử dụng cùng CLI Workers.</div>
+</section>
+</main>
 <dialog id="terminalDialog"><h2 id="terminalTitle">Đăng nhập CLI</h2><p>URL/mã đăng nhập hiện ở bên dưới. Tự mở URL trên trình duyệt và đăng nhập nhà cung cấp. Antigravity: dùng ↑ ↓ và Enter khi CLI yêu cầu chọn; nếu hỏi xác thực, nhập mã vào ô rồi Gửi. Không nhập mật khẩu tài khoản vào terminal này.</p><div id="antigravityHelp" class="auth-help" hidden><strong>Đăng nhập Antigravity bằng tài khoản Google</strong><ol><li>Worker đã mở <code>agy</code>. Làm theo các bước thiết lập và lựa chọn đăng nhập do CLI hiển thị. Không dùng lệnh <code>/auth</code> của Gemini CLI cũ.</li><li>Khi hiện URL, nhấn <b>Copy link đăng nhập</b>, mở bằng trình duyệt của bạn và đăng nhập Google.</li><li>Nếu trình duyệt trả mã xác thực, dán mã vào ô bên dưới rồi nhấn <b>Gửi</b>. Chỉ dùng mã từ đúng phiên đăng nhập hiện tại.</li><li>Chờ CLI xác nhận hoàn tất rồi nhấn <b>Hoàn tất &amp; kiểm tra</b>. Hệ thống kiểm tra phiên và thử gọi model; chỉ dấu ✓ mới xác nhận gọi được model.</li></ol><p>Phiên Gemini CLI cũ không được chuyển tự động. Bạn cần đăng nhập mới. <a href="https://antigravity.google/docs/install?tab=cli" target="_blank" rel="noopener noreferrer">Hướng dẫn chính thức của Google ↗</a></p><button id="antigravityUsage" type="button">Xem /usage trong CLI</button><small>Nhấn sau khi đăng nhập xong để xem quota mà CLI cung cấp. Nút Làm mới hạn mức trên thẻ worker chỉ hiện số liệu nếu adapter đọc được từ nhà cung cấp.</small></div><div class="terminal-toolbar"><button id="copyTerminal" type="button">Copy nội dung</button><button id="pauseTerminal" type="button" aria-pressed="false">Tạm dừng cập nhật</button><span id="copyState" role="status"></span></div><div id="authLinkBox" class="auth-link" hidden><label>Link đăng nhập (chỉ chia sẻ với trình duyệt của bạn)<textarea id="authLink" readonly spellcheck="false" aria-label="Link đăng nhập"></textarea></label><button id="copyAuthLink" type="button">Copy link đăng nhập</button></div><pre id="terminalOutput" tabindex="0" aria-label="Nội dung terminal"></pre><div id="terminalButtons"><button data-key="up">↑</button><button data-key="down">↓</button><button data-key="enter">Enter</button><button data-key="escape">Esc</button><button data-key="ctrlc">Ctrl+C</button></div><form class="terminal-input" id="inputForm"><input id="terminalInput" placeholder="Mã xác thực hoặc câu trả lời CLI yêu cầu" autocomplete="off"><button>Gửi</button></form><p id="terminalState" role="status"></p><div id="loginResult" class="login-result" role="status" hidden></div><div class="dialog-actions"><button id="endLogin">Hoàn tất &amp; kiểm tra</button><button id="hideTerminal">Ẩn cửa sổ</button></div></dialog>
 <dialog id="logsDialog"><h2 id="logsTitle">Worker logs</h2><pre id="logsOutput"></pre><div class="dialog-actions"><button id="refreshLogs" type="button">Làm mới</button><button id="closeLogs" type="button">Đóng</button></div></dialog>
 <dialog id="deleteDialog"><h2>Xóa sạch worker?</h2><p>Container, credential volume và cấu hình worker sẽ bị xóa vĩnh viễn. Tạo mới phải đăng nhập lại. Image dùng chung vẫn được giữ.</p><strong id="deleteTarget"></strong><label>Nhập tên worker để xác nhận<input id="deleteName" autocomplete="off"></label><div class="dialog-actions"><button id="cancelDelete">Hủy</button><button id="confirmDelete" class="danger" disabled>Xóa container & tài khoản</button></div></dialog>
@@ -102,5 +141,102 @@ $('#hideTerminal').onclick=()=>{$('#terminalDialog').close();clearTimeout(poll)}
 
 $('#refreshLogs').onclick=()=>{if(logsWorkerId)openLogs(logsWorkerId)};$('#closeLogs').onclick=()=>{logsWorkerId=null;$('#logsDialog').close()};$('#logsDialog').addEventListener('close',()=>{logsWorkerId=null});$('#cancelDelete').onclick=()=>$('#deleteDialog').close();$('#deleteName').oninput=()=>$('#confirmDelete').disabled=$('#deleteName').value!==$('#deleteTarget').textContent;
 $('#confirmDelete').onclick=async()=>{$('#confirmDelete').disabled=true;try{await api('/'+deleteId,'DELETE',{confirmation:$('#deleteName').value});workerNotes.delete(deleteId);$('#deleteDialog').close();notice('Đã xóa container và credential volume.');await refresh()}catch(e){notice(e.message)}finally{$('#confirmDelete').disabled=false}};
-refresh().catch(e=>notice(e.message));setInterval(()=>{if(!document.hidden)refresh().catch(e=>notice(e.message))},5000);
+refresh().catch(e=>notice(e.message));setInterval(()=>{if(!document.hidden&&!$('#panelWorkers').hidden)refresh().catch(e=>notice(e.message))},5000);
+
+/* ==================== TAB 2: API CONNECTIONS MANAGEMENT ==================== */
+let apiCatalog=[],apiConns=[];
+const apiBusy=new Set();
+async function apiReq(url,method='GET',body){const r=await fetch(url,{method,headers:{'Content-Type':'application/json'},body:body===undefined?undefined:JSON.stringify(body)});const d=await r.json();if(!r.ok)throw Error(typeof d.detail==='string'?d.detail:JSON.stringify(d.detail));return d}
+function switchManagerTab(which){
+  const isWorkers=which==='workers';
+  $('#panelWorkers').hidden=!isWorkers;
+  $('#panelApis').hidden=isWorkers;
+  $('#tabWorkersBtn').className=isWorkers?'primary':'';
+  $('#tabApisBtn').className=isWorkers?'':'primary';
+  if(!isWorkers)loadApiConnections().catch(e=>{$('#apiNotice').textContent=e.message});
+}
+$('#tabWorkersBtn').onclick=()=>switchManagerTab('workers');
+$('#tabApisBtn').onclick=()=>switchManagerTab('apis');
+
+function syncApiProviderForm(){
+  const p=apiCatalog.find(x=>x.id===$('#apiProvider').value);
+  if(!p)return;
+  const listed=['gemini','openai','anthropic','groq'].includes(p.id);
+  $('#apiEndpointWrap').hidden=p.id!=='compatible';
+  $('#apiEndpoint').value=p.url||'';
+  $('#apiModelPickWrap').hidden=!listed;
+  $('#apiModelInputWrap').hidden=listed;
+  $('#apiKey').required=p.id!=='compatible';
+  $('#apiFormGuide').textContent=p.guide||'';
+  $('#apiModel').value='';
+  $('#apiModelSelect').innerHTML='<option value="">Nhập key rồi bấm Tải model</option>';
+}
+function renderApiCards(){
+  $('#apiEmpty').hidden=!!apiConns.length;
+  $('#apiCards').innerHTML=apiConns.map(c=>{
+    const waiting=apiBusy.has(c.id);
+    const pName=apiCatalog.find(p=>p.id===c.provider)?.name||c.provider;
+    const badge=c.status==='ok'?'<span class="badge running">✓ Hoạt động</span>':c.status==='error'?'<span class="badge" style="background:#fff5f4;color:#b33344">✕ Lỗi</span>':'<span class="badge">○ Chưa kiểm tra</span>';
+    return `<article class="card"><h2>${esc(c.name)}</h2><p>${esc(pName)} · <code>${esc(c.model||'—')}</code></p>${badge}${c.has_secret?' <span class="badge">Key đã mã hóa</span>':''}${c.status==='error'&&c.detail?`<div class="detail-log">${esc(c.detail)}</div>`:`<p class="detail">${esc(c.detail||'Sẵn sàng gán vai trò tại Orchestrator.')}</p>`}<div class="actions"><button type="button" data-api-test="${esc(c.id)}" ${waiting?'disabled':''}>${waiting?'Đang kiểm tra…':'Kiểm tra'}</button><button type="button" class="danger" data-api-del="${esc(c.id)}" ${waiting?'disabled':''}>Xóa</button></div></article>`;
+  }).join('');
+  document.querySelectorAll('[data-api-test]').forEach(b=>b.onclick=async()=>{
+    const id=b.dataset.apiTest;apiBusy.add(id);renderApiCards();$('#apiNotice').textContent='';
+    try{const res=await apiReq('/api/api-connections/'+id+'/test','POST');if(res.status!=='ok')$('#apiNotice').textContent='Kiểm tra lỗi: '+res.detail}
+    catch(e){$('#apiNotice').textContent=e.message}
+    finally{apiBusy.delete(id);await loadApiConnections()}
+  });
+  document.querySelectorAll('[data-api-del]').forEach(b=>b.onclick=async()=>{
+    const id=b.dataset.apiDel;const item=apiConns.find(x=>x.id===id);
+    if(!confirm('Xóa kết nối API "'+(item?.name||id)+'"?'))return;
+    apiBusy.add(id);renderApiCards();
+    try{await apiReq('/api/api-connections/'+id,'DELETE')}
+    catch(e){$('#apiNotice').textContent=e.message}
+    finally{apiBusy.delete(id);await loadApiConnections()}
+  });
+}
+async function loadApiConnections(){
+  const data=await apiReq('/api/api-connections');
+  apiCatalog=data.catalog||[];
+  apiConns=data.connections||[];
+  if(!$('#apiProvider').options.length&&apiCatalog.length){
+    $('#apiProvider').innerHTML=apiCatalog.map(p=>`<option value="${esc(p.id)}">${esc(p.name)}</option>`).join('');
+    syncApiProviderForm();
+  }
+  renderApiCards();
+}
+$('#apiProvider').onchange=syncApiProviderForm;
+$('#apiModelSelect').onchange=()=>{$('#apiModel').value=$('#apiModelSelect').value};
+$('#apiFetchModelsBtn').onclick=async()=>{
+  const provider=$('#apiProvider').value,key=$('#apiKey').value.trim();
+  if(!key){$('#apiNotice').textContent='Nhập API Key trước khi tải danh sách model.';return}
+  $('#apiFetchModelsBtn').disabled=true;$('#apiNotice').textContent='';
+  try{
+    const res=await apiReq('/api/api-providers/'+provider+'/models','POST',{api_key:key});
+    const list=res.models||[];
+    $('#apiModelSelect').innerHTML='<option value="">Chọn model ('+list.length+')</option>'+list.map(m=>`<option value="${esc(m.id)}">${esc(m.name||m.id)} · ${esc(m.id)}</option>`).join('');
+  }catch(e){$('#apiNotice').textContent=e.message}
+  finally{$('#apiFetchModelsBtn').disabled=false}
+};
+$('#apiCreateForm').onsubmit=async e=>{
+  e.preventDefault();
+  const provider=$('#apiProvider').value;
+  const listed=['gemini','openai','anthropic','groq'].includes(provider);
+  const model=(listed?$('#apiModelSelect').value:$('#apiModel').value).trim();
+  if(!model){$('#apiNotice').textContent='Hãy chọn hoặc nhập Model ID trước khi lưu.';return}
+  $('#apiSaveBtn').disabled=true;$('#apiNotice').textContent='';
+  try{
+    const res=await apiReq('/api/api-connections','POST',{
+      name:$('#apiName').value.trim(),
+      provider,
+      model,
+      endpoint:$('#apiEndpoint').value.trim(),
+      api_key:$('#apiKey').value.trim(),
+      worker_id:''
+    });
+    $('#apiName').value='';$('#apiKey').value='';
+    if(res.test&&res.test.status!=='ok')$('#apiNotice').textContent='Đã lưu nhưng kiểm tra thất bại: '+res.test.detail;
+    await loadApiConnections();
+  }catch(err){$('#apiNotice').textContent=err.message}
+  finally{$('#apiSaveBtn').disabled=false}
+};
 </script></html>

@@ -106,7 +106,8 @@
               <option value="semi_auto">Semi-Auto · Dừng Gate #2</option>
               <option value="autonomous">Autonomous · Tự lái 1 mạch</option>
             </select>
-            <span class="tag ok" id="liveEngineBadge">Live · Postgres</span>
+            <span class="tag ok" id="sseStatusTag" title="Trạng thái kết nối SSE thời gian thực">● Live</span>
+            <button class="btn sm ghost" id="syncNowBtn" type="button" title="Đồng bộ ngay trạng thái dự án">↻ Làm mới</button>
             <button class="btn sm ghost" id="dispatchBaBtn" type="button" title="Giao trực tiếp ticket cho phòng BA">Gọi BA</button>
             <button class="btn sm ghost" id="dispatchArchBtn" type="button" title="Giao trực tiếp ticket thiết kế cho Architect">Gọi Architect</button>
             <button class="btn sm" id="toggleDrawerBtn" type="button" aria-pressed="true">Ẩn ngữ cảnh</button>
@@ -339,72 +340,40 @@
       <section id="tab-ai" class="tab-view" hidden>
         <header class="view-header">
           <div class="view-header-left">
-            <h1 class="view-title">Đội ngũ AI &amp; Kết nối</h1>
-            <span class="view-meta">Cấu hình thật · API keys mã hóa Fernet &amp; Docker CLI Workers</span>
+            <h1 class="view-title">Đội ngũ AI &amp; Phân công vai trò</h1>
+            <span class="view-meta">Thêm/xóa CLI Worker &amp; API Key tại Worker Manager (:8060) · Tự động đồng bộ &amp; chặn gán model lỗi</span>
           </div>
           <div class="view-header-right">
-            <a class="btn sm" id="managerInlineLink" href="http://127.0.0.1:8060/" target="_blank" rel="noopener">Mở Worker Manager ↗</a>
+            <button class="btn sm" id="reloadAiConnectionsBtn" type="button">↻ Tải lại kết nối</button>
+            <button class="btn sm" id="testAllConnectionsBtn" type="button">Kiểm tra toàn bộ</button>
+            <a class="btn sm primary" id="managerInlineLink" href="http://127.0.0.1:8060/" target="_blank" rel="noopener">Quản lý Worker &amp; API (:8060) ↗</a>
           </div>
         </header>
 
         <div class="page-pad">
-          <div class="ai-grid">
-            <div style="display:flex;flex-direction:column;gap:20px">
-              <section class="card-surface">
-                <div class="drawer-section-head" style="margin-bottom:14px">
-                  <h4>Kết nối đã lưu (<span id="aiCount">0</span>)</h4>
+          <div style="display:flex;flex-direction:column;gap:20px;max-width:980px">
+            <section class="card-surface">
+              <div class="drawer-section-head" style="margin-bottom:6px">
+                <h4>Phân công theo 6 vai trò</h4>
+                <div style="display:flex;align-items:center;gap:8px">
+                  <span class="tag" id="rolesDirtyBadge" hidden>Chưa lưu thay đổi</span>
+                  <button class="btn sm primary" id="saveRolesBtn" type="button" disabled>Lưu cấu hình</button>
                 </div>
-                <div id="connections"></div>
-              </section>
-
-              <section class="card-surface">
-                <div class="drawer-section-head" style="margin-bottom:6px">
-                  <h4>Phân công theo 6 vai trò</h4>
-                </div>
-                <p class="muted" style="margin:0 0 14px">Khuyến nghị dùng tài khoản / model khác nhau giữa Coding và QA để đảm bảo kiểm thử độc lập.</p>
-                <div id="roles"></div>
-              </section>
-            </div>
-
-            <aside class="card-surface" id="configPanel">
-              <div class="drawer-section-head" style="margin-bottom:10px">
-                <h4>Thêm kết nối mới</h4>
               </div>
-              <form id="connectionForm">
-                <label class="field">Loại kết nối
-                  <select id="provider"></select>
-                </label>
-                <div class="guide-note" id="guide"></div>
-                <label class="field">Tên hiển thị
-                  <input id="name" required placeholder="Ví dụ: Antigravity · BA" maxlength="100">
-                </label>
-                <label class="field" id="workerLabel" hidden>Docker Worker
-                  <div style="display:flex;gap:6px">
-                    <select id="workerSelect" style="flex:1"><option value="">Chọn worker từ Manager</option></select>
-                    <button class="btn sm" type="button" id="reloadWorkers">Tải lại</button>
-                  </div>
-                </label>
-                <label class="field" id="modelLabel">Model ID
-                  <input id="model" placeholder="Nhập model ID">
-                </label>
-                <label class="field" id="endpointLabel">Base URL
-                  <input id="endpoint" placeholder="http://127.0.0.1:11434/v1">
-                </label>
-                <label class="field" id="keyLabel">API key
-                  <input id="key" type="password" autocomplete="new-password" placeholder="Lưu mã hóa cục bộ">
-                </label>
-                <div id="providerModelsBox" hidden style="margin:12px 0">
-                  <button class="btn sm" type="button" id="fetchModels">Tải danh sách model</button>
-                  <label class="field">Chọn model
-                    <select id="providerModelSelect"><option value="">Nhập API key rồi tải danh sách</option></select>
-                  </label>
-                  <p class="muted" id="modelHint"></p>
-                </div>
-                <p class="muted" id="cliNote" hidden>Tài khoản và hạn mức CLI được quản lý tách biệt tại Worker Manager.</p>
-                <div class="errorbox" id="formError" role="alert"></div>
-                <button class="btn primary" id="saveConnectionBtn" type="submit" style="width:100%;margin-top:4px">Lưu &amp; kiểm tra kết nối</button>
-              </form>
-            </aside>
+              <p class="muted" style="margin:0 0 14px">
+                Chỉ cho phép gắn các kết nối đang hoạt động (các kết nối báo lỗi / ngưng chạy sẽ bị khóa chọn). Khuyến nghị dùng model khác nhau giữa <b>Coding</b> và <b>QA</b> để kiểm thử phản biện khách quan.
+              </p>
+              <div id="roles"></div>
+              <div class="errorbox" id="rolesSaveError" role="alert" style="margin-top:10px"></div>
+            </section>
+
+            <section class="card-surface">
+              <div class="drawer-section-head" style="margin-bottom:14px">
+                <h4>Kết nối khả dụng (<span id="aiCount">0</span>)</h4>
+                <span class="muted" style="font-size:12px">Muốn thêm Container Worker hoặc API Key mới? Bấm <b>Quản lý Worker &amp; API (:8060) ↗</b> ở góc trên.</span>
+              </div>
+              <div id="connections"></div>
+            </section>
           </div>
         </div>
       </section>
@@ -535,6 +504,6 @@
   <div id="toast" role="status"></div>
 
   <script src="/static/vendor/mermaid.min.js"></script>
-  <script src="/static/app.js?v=13"></script>
+  <script src="/static/app.js?v=14"></script>
 </body>
 </html>
