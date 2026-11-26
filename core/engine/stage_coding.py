@@ -364,7 +364,10 @@ class CodingStageMixin:
             "repo_snapshot": repo_snapshot,
         }
         if is_bugfix:
-            raw_bugs = (bug_art["data_json"] or {}).get("bugs", []) if bug_art else payload.get("bugs", [])
+            # CRITICAL: Always prioritize explicit `payload["bugs"]` (e.g. user feature/change requests from PM)
+            # over any stale historical QA `bug_ticket` artifact!
+            explicit_bugs = payload.get("bugs") if isinstance(payload.get("bugs"), list) and payload.get("bugs") else None
+            raw_bugs = explicit_bugs if explicit_bugs is not None else ((bug_art["data_json"] or {}).get("bugs", []) if bug_art else [])
             # Deduplicate & prioritize critical/high bugs so Bugfix prompts stay crisp and focused
             dedup_bugs: list[dict[str, Any]] = []
             seen_bug_titles: set[str] = set()
@@ -381,15 +384,17 @@ class CodingStageMixin:
                         "id": b.get("id"),
                         "severity": b.get("severity"),
                         "title": b.get("title"),
-                        "repro_steps": str(b.get("repro_steps") or "")[:300],
-                        "expected": str(b.get("expected") or "")[:240],
-                        "actual": str(b.get("actual") or "")[:400],
+                        "repro_steps": str(b.get("repro_steps") or "")[:2000],
+                        "expected": str(b.get("expected") or "")[:500],
+                        "actual": str(b.get("actual") or "")[:600],
                         "affected_files": b.get("affected_files") or [],
                     }
                 )
                 if len(dedup_bugs) >= 10:
                     break
             context["bugs_to_fix"] = dedup_bugs
+            if payload.get("user_instruction"):
+                context["user_change_request"] = str(payload.get("user_instruction"))[:3000]
             context["qa_logs"] = str(payload.get("qa_logs") or "")[-2500:]
         else:
             context["current_task"] = task_info

@@ -173,7 +173,8 @@ class PMBAStageMixin:
                         title=f"Chỉnh sửa theo yêu cầu người dùng: {instr[:70]}",
                         payload={
                             "kind": "fix_bugs",
-                            "bugs": [{"id": f"REQ-{seq_num:02d}", "severity": "high", "title": instr[:140], "repro_steps": instr}],
+                            "user_instruction": instr,
+                            "bugs": [{"id": f"REQ-{seq_num:02d}", "severity": "high", "title": instr[:160], "repro_steps": instr}],
                             "qa_logs": "",
                         },
                     )

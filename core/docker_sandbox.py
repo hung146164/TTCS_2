@@ -16,20 +16,23 @@ from .runtime_stacks import FLUTTER_SANDBOX_IMAGE, QA_BROWSER_IMAGE
 # Bundle Flutter SDK's local Roboto TTF fonts into build/web/assets/FontManifest.json so
 # CanvasKit renders crisp text (including Vietnamese) 100% offline without fetching fonts.gstatic.com.
 FLUTTER_WEB_OFFLINE_FONT_CMD = (
-    'python3 -c "'
-    "import json, pathlib, shutil; "
-    "src=pathlib.Path('/sdks/flutter/bin/cache/artifacts/material_fonts'); "
-    "dst=pathlib.Path('build/web/assets/fonts'); "
-    "mf=pathlib.Path('build/web/assets/FontManifest.json'); "
-    "dst.mkdir(parents=True, exist_ok=True); "
-    "weights=[('Roboto-Regular.ttf',400),('Roboto-Medium.ttf',500),('Roboto-Bold.ttf',700),('Roboto-Black.ttf',900)]; "
-    "entries=[]; "
-    "[shutil.copy2(src/f, dst/f) or entries.append({'asset':'fonts/'+f,'weight':w}) for f,w in weights if (src/f).exists()]; "
-    "data=json.loads(mf.read_text()) if mf.exists() else []; "
-    "data=[x for x in data if x.get('family')!='Roboto']; "
-    "entries and data.insert(0,{'family':'Roboto','fonts':entries}); "
-    "mf.write_text(json.dumps(data)); "
-    '"'
+    "python3 -c \""
+    "import json, pathlib, shutil\n"
+    "src = pathlib.Path('/sdks/flutter/bin/cache/artifacts/material_fonts')\n"
+    "dst = pathlib.Path('build/web/assets/fonts')\n"
+    "mf = pathlib.Path('build/web/assets/FontManifest.json')\n"
+    "dst.mkdir(parents=True, exist_ok=True)\n"
+    "entries = []\n"
+    "for f, w in [('Roboto-Regular.ttf',400),('Roboto-Medium.ttf',500),('Roboto-Bold.ttf',700),('Roboto-Black.ttf',900)]:\n"
+    "    if (src / f).exists():\n"
+    "        shutil.copy2(src / f, dst / f)\n"
+    "        entries.append({'asset': 'fonts/' + f, 'weight': w})\n"
+    "data = json.loads(mf.read_text()) if mf.exists() else []\n"
+    "data = [x for x in data if x.get('family') != 'Roboto']\n"
+    "if entries:\n"
+    "    data.insert(0, {'family': 'Roboto', 'fonts': entries})\n"
+    "mf.write_text(json.dumps(data))\n"
+    "\""
 )
 
 

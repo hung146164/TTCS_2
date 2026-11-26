@@ -1494,3 +1494,101 @@ def test_flutter_qa_skips_python_pytest_even_if_helper_py_script_exists(tmp_path
     assert "flutter analyze --no-fatal-infos" in flat_cmds
 
 
+def test_flutter_web_offline_font_cmd_registers_roboto_in_font_manifest(tmp_path):
+    import json, subprocess
+    from core.docker_sandbox import FLUTTER_WEB_OFFLINE_FONT_CMD
+
+    # Simulate Flutter SDK material_fonts dir + build/web/assets/FontManifest.json
+    sdk_fonts = tmp_path / "sdk_fonts"
+    sdk_fonts.mkdir()
+    for fname in ("Roboto-Regular.ttf", "Roboto-Medium.ttf", "Roboto-Bold.ttf", "Roboto-Black.ttf"):
+        (sdk_fonts / fname).write_bytes(b"FAKE_TTF")
+
+    work = tmp_path / "proj"
+    assets = work / "build" / "web" / "assets"
+    assets.mkdir(parents=True)
+    (assets / "FontManifest.json").write_text(
+        json.dumps([{"family": "MaterialIcons", "fonts": [{"asset": "fonts/MaterialIcons-Regular.otf"}]}]),
+        encoding="utf-8",
+    )
+
+    cmd = FLUTTER_WEB_OFFLINE_FONT_CMD.replace("/sdks/flutter/bin/cache/artifacts/material_fonts", str(sdk_fonts))
+    res = subprocess.run(["/bin/sh", "-c", cmd], cwd=str(work), capture_output=True, text=True)
+    assert res.returncode == 0, res.stderr
+    manifest = json.loads((assets / "FontManifest.json").read_text(encoding="utf-8"))
+    assert manifest[0]["family"] == "Roboto"
+    assert len(manifest[0]["fonts"]) == 4
+    assert (assets / "fonts" / "Roboto-Regular.ttf").exists()
+
+
+def test_user_code_fix_request_uses_payload_bugs_not_stale_bug_ticket(tmp_path):
+    from core.contracts import CodingTaskResponseEnvelope, FileChangeItem
+    from core.workspace_git import ProjectWorkspaceManager
+
+    captured_prompts: list[str] = []
+    code_reply = CodingTaskResponseEnvelope(
+        summary="Added sound service",
+        files_to_write=[FileChangeItem(path="lib/sound_service.dart", content="// sound\n")],
+    )
+
+    class CaptureCodingRunner(FakeRunner):
+        async def invoke_text(self, *, role, system_prompt, user_prompt, timeout_seconds=240):
+            captured_prompts.append(user_prompt)
+            return code_reply.model_dump_json(), {"connection_name": "M", "provider": "managed", "model": "m", "usage": {}}
+
+    pm_reply = PMTurnResult(intent="note_only", reply_to_user="OK")
+    ba_reply = BAResponseEnvelope(
+        summary="BA",
+        requirement=RequirementArtifact(
+            product_type="mobile_app",
+            problem_statement="Game 2048 mobile",
+            requirements=[RequirementItem(id="FR-01", priority="P0", title="Core", acceptance_criteria=["AC-01: ok"])],
+            diagrams=[],
+        ),
+    )
+
+    wm = ProjectWorkspaceManager(tmp_path / "ws_fix")
+    sb = FakeSandbox()
+    store = CoreStore(build_engine(tmp_path / "fix_prio.db"))
+    engine = OrchestrationEngine(store, CaptureCodingRunner(pm_reply, ba_reply), workspace_mgr=wm, sandbox=sb)
+    proj = store.create_project(
+        name="Game2048",
+        product_type="Mobile / Desktop App",
+        workspace_path="",
+        verify_command="",
+        description="2048",
+        policy_json={"runtime_stack": "flutter-mobile"},
+    )
+    wm.ensure_repo(proj["id"], project_name="Game2048")
+    # Save a STALE old QA bug_ticket in DB
+    store.save_artifact(
+        proj["id"],
+        kind="bug_ticket",
+        title="Bug Ticket",
+        stage_label="Giai đoạn 4",
+        owner_role="QA",
+        status="draft",
+        data={"bugs": [{"id": "OLD-BUG-01", "severity": "critical", "title": "STALE_OLD_INDEX_HTML_BUG"}]},
+        diagrams=[],
+        validation={},
+        created_by="QA",
+    )
+    # Now enqueue a NEW user feature request from PM via payload["bugs"]
+    store.enqueue_job(
+        proj["id"],
+        role="Coding",
+        task_id="CODE-FIX-99",
+        title="Thêm hiệu ứng âm thanh",
+        payload={
+            "kind": "fix_bugs",
+            "user_instruction": "ADD_SOUND_EFFECTS_AND_MUTE_BUTTON",
+            "bugs": [{"id": "REQ-99", "severity": "high", "title": "ADD_SOUND_EFFECTS_AND_MUTE_BUTTON", "repro_steps": "Add WebAudio + Android ToneGenerator"}],
+        },
+    )
+    asyncio.run(engine.process_one_now())
+    assert captured_prompts, "Coding runner should have been invoked"
+    assert "ADD_SOUND_EFFECTS_AND_MUTE_BUTTON" in captured_prompts[0]
+    assert "STALE_OLD_INDEX_HTML_BUG" not in captured_prompts[0]
+
+
+
