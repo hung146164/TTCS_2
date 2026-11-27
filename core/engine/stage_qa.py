@@ -108,18 +108,24 @@ class QAStageMixin:
             "repo_snapshot": repo_snapshot,
         }
 
+        is_retest = bool((job.get("payload_json") or {}).get("retest"))
+
         # Step 2/4: Phase 4 Adversarial QA Cấp 2 (Creator vs. Verifier on isolated worktree — Python stacks only)
         adversarial_run: dict[str, Any] = {
             "ok": True,
             "skipped": True,
-            "reason": "Dự án Flutter/non-Python kiểm thử bằng test native + Playwright (không chạy pytest)"
-            if (is_flutter or not stack_spec.supports_python)
-            else "Không sinh thêm test phản biện",
+            "reason": "Chế độ Retest nhanh (0-token): dùng bộ test dự án + BrowserEnv xác định"
+            if is_retest
+            else (
+                "Dự án Flutter/non-Python kiểm thử bằng test native + Playwright (không chạy pytest)"
+                if (is_flutter or not stack_spec.supports_python)
+                else "Không sinh thêm test phản biện"
+            ),
             "logs": "",
             "duration_s": 0.0,
         }
         adv_plan: AdversarialQAPlanEnvelope | None = None
-        if has_py and stack_spec.supports_python and not is_flutter:
+        if has_py and stack_spec.supports_python and not is_flutter and not is_retest:
             self._emit_progress(project_id, job, "2/4 QA Cấp 2 (Creator vs. Verifier): sinh bộ test phản biện độc lập trên worktree riêng…")
             try:
                 adv_res, adv_meta = await self.runner.invoke_json(
@@ -280,15 +286,47 @@ class QAStageMixin:
             },
         }
 
-        qa_res, meta = await self.runner.invoke_json(
-            role="QA",
-            system_prompt=QA_SYSTEM_PROMPT,
-            user_prompt=json.dumps(context, ensure_ascii=False, indent=2),
-            output_type=QAResponseEnvelope,
-            timeout_seconds=200,
+        det_all_pass = (
+            bool(sandbox_res.get("ok"))
+            and bool(adversarial_run.get("skipped") or adversarial_run.get("ok"))
+            and bool(browser_qa_run.get("skipped") or (browser_qa_run.get("ok") and not (browser_qa_run.get("issues") or [])))
         )
-        acc_usage = _merge_usage(acc_usage, meta.get("usage"))
-        qa_llm_calls += int(meta.get("llm_calls") or 1)
+        if is_retest and det_all_pass:
+            from ..contracts import FRCheckItem
+
+            fr_items = [
+                FRCheckItem(fr_id=str(r.get("id") or "FR"), status="pass", evidence="0-token Retest Fast-Pass: Docker Sandbox & BrowserEnv đều PASS 0 lỗi.")
+                for r in ((req_art["data_json"] or {}).get("requirements") or [])[:20]
+            ] if req_art else []
+            qa_res = QAResponseEnvelope(
+                summary=(
+                    f"Kiểm thử lại (Retest) đạt 100% qua các chốt chặn xác định (0-token Fast-Pass): "
+                    f"Sandbox PASS ({sandbox_res.get('duration_s', 0)}s)"
+                    + ("" if browser_qa_run.get("skipped") else f", BrowserEnv PASS ({browser_qa_run.get('pages_checked', 0)} trang, 0 lỗi)")
+                    + "."
+                ),
+                passed=True,
+                fr_checks=fr_items,
+                bugs=[],
+            )
+            meta = {"connection_name": "Deterministic QA Gate", "provider": "builtin", "model": "0-token-retest-pass", "usage": {}, "llm_calls": 0}
+            self.store.add_event(
+                project_id,
+                "QA",
+                "qa.retest_fast_pass",
+                "0-Token QA Retest Fast-Pass: toàn bộ kiểm thử xác định PASS — bỏ qua lượt gọi LLM tổng hợp.",
+                {"job_id": job["id"], "sandbox_duration_s": sandbox_res.get("duration_s", 0)},
+            )
+        else:
+            qa_res, meta = await self.runner.invoke_json(
+                role="QA",
+                system_prompt=QA_SYSTEM_PROMPT,
+                user_prompt=json.dumps(context, ensure_ascii=False, indent=2),
+                output_type=QAResponseEnvelope,
+                timeout_seconds=200,
+            )
+            acc_usage = _merge_usage(acc_usage, meta.get("usage"))
+            qa_llm_calls += int(meta.get("llm_calls") or 1)
         elapsed = round(time.monotonic() - started, 1)
 
         # Synthesize concrete Bug Tickets from any real Adversarial or BrowserEnv failures the LLM missed

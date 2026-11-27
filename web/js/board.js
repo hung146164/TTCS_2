@@ -145,7 +145,7 @@ function renderTelemetryPanel() {
         <div class="kpi-card">
           <small>Tổng Token đã dùng</small>
           <strong>${esc(fmtTokens(t.total_tokens))}</strong>
-          <span>In ${esc(fmtTokens(t.input_tokens))} · Out ${esc(fmtTokens(t.output_tokens))}${t.thinking_tokens ? ' · Think ' + esc(fmtTokens(t.thinking_tokens)) : ''}</span>
+          <span>In ${esc(fmtTokens(t.input_tokens))} · Out ${esc(fmtTokens(t.output_tokens))}${t.thinking_tokens ? ' · Think ' + esc(fmtTokens(t.thinking_tokens)) : ''}${t.wasted_tokens ? ' · <b style="color:var(--warn)">Lãng phí ' + esc(fmtTokens(t.wasted_tokens)) + '</b>' : ''}</span>
         </div>
         <div class="kpi-card">
           <small>Tổng thời gian xử lý AI</small>
@@ -172,7 +172,7 @@ function renderTelemetryPanel() {
               <tr>
                 <td><strong>${esc(r.role)}</strong></td>
                 <td>${r.completed}/${r.jobs}${r.failed ? ` <span class="tag danger">${r.failed} lỗi</span>` : ''}</td>
-                <td><code>${esc(fmtTokens(r.total_tokens))}</code> <span class="muted">(${esc(fmtTokens(r.input_tokens))} / ${esc(fmtTokens(r.output_tokens))}${r.thinking_tokens ? ' / ' + esc(fmtTokens(r.thinking_tokens)) : ''})</span></td>
+                <td><code>${esc(fmtTokens(r.total_tokens))}</code> <span class="muted">(${esc(fmtTokens(r.input_tokens))} / ${esc(fmtTokens(r.output_tokens))}${r.thinking_tokens ? ' / ' + esc(fmtTokens(r.thinking_tokens)) : ''})</span>${r.wasted_tokens ? ` <span class="tag warn" title="Token từ các lần chạy lỗi/bị chặn">lãng phí ${esc(fmtTokens(r.wasted_tokens))}</span>` : ''}</td>
                 <td>${esc(r.duration_s)}s</td>
                 <td class="muted">${esc(r.avg_duration_s)}s</td>
                 <td><span class="tag ${r.first_pass_rate >= 80 ? 'ok' : 'warn'}">${esc(r.first_pass_rate)}%</span></td>
@@ -214,19 +214,20 @@ function renderBoard() {
           const m = j.metrics_json || {};
           const tok = m.total_tokens ? ` · ${fmtTokens(m.total_tokens)} tok` : '';
           const dur = (m.duration_s || j.result_json?.duration_s) ? ` · ${m.duration_s || j.result_json?.duration_s}s` : '';
+          const hasCheckpoint = ['failed', 'blocked'].includes(j.status) && Boolean(m.checkpoint_sha);
           return `
           <div class="job-row">
             <code>${esc(j.task_id)}</code>
             <span class="muted">${esc(j.role)}</span>
             <div style="min-width:0">
-              <strong style="display:block;font-weight:550">${esc(j.title)}</strong>
+              <strong style="display:block;font-weight:550">${esc(j.title)} ${hasCheckpoint ? '<span class="tag brand" title="Bấm Thử lại để tiếp tục từ mã nguồn đã viết (không làm lại từ đầu)">💾 Checkpoint sẵn sàng</span>' : ''}</strong>
               ${j.last_error ? `<div class="error-detail" style="margin-top:2px">${esc(j.last_error.slice(0, 180))}</div>` : ''}
             </div>
             <span class="muted hide-md">${esc(j.worker_name || '—')}${j.model_used ? ' · ' + esc(j.model_used) : ''}${esc(tok)}${esc(dur)}</span>
             <span class="status-indicator">${statusDot(j.status)}<span>${esc(j.status)}${j.status === 'running' ? ' · ' + elapsedSince(j.started_at) : ''}</span></span>
             <div style="display:flex;gap:4px;justify-content:flex-end">
               ${['pending', 'running'].includes(j.status) ? `<button class="btn sm ghost-danger" type="button" data-job-cancel="${esc(j.id)}">Hủy</button>` : ''}
-              ${['failed', 'blocked'].includes(j.status) ? `<button class="btn sm" type="button" data-job-retry="${esc(j.id)}">Thử lại</button>` : ''}
+              ${['failed', 'blocked'].includes(j.status) ? `<button class="btn sm" type="button" data-job-retry="${esc(j.id)}">${hasCheckpoint ? 'Chạy tiếp' : 'Thử lại'}</button>` : ''}
               <button class="btn sm ghost" type="button" data-job-view="${esc(j.id)}">Chi tiết</button>
             </div>
           </div>`;
@@ -243,16 +244,20 @@ function renderBoard() {
       const items = jobs.filter((j) => col.key === 'blocked' ? ['blocked', 'failed'].includes(j.status) : j.status === col.key);
       return `<section class="k-col">
         <div class="k-col-head"><span>${col.label}</span><span class="muted">${items.length}</span></div>
-        ${items.map((j) => `
+        ${items.map((j) => {
+          const hasCheckpoint = ['failed', 'blocked'].includes(j.status) && Boolean((j.metrics_json || {}).checkpoint_sha);
+          return `
           <article class="k-card" data-job-view="${esc(j.id)}">
             <div style="display:flex;justify-content:space-between;align-items:center">
               <code style="font-size:11.5px">${esc(j.task_id)}</code>
               <span class="muted">${esc(j.role)}</span>
             </div>
             <h4>${esc(j.title)}</h4>
+            ${hasCheckpoint ? '<div style="margin:4px 0"><span class="tag brand">💾 Checkpoint sẵn sàng</span></div>' : ''}
             <div class="muted">${esc(j.worker_name || '—')} · Lần ${j.attempt}/${j.max_attempts}</div>
           </article>
-        `).join('') || '<div class="muted" style="text-align:center;padding:24px 0">Trống</div>'}
+        `;
+        }).join('') || '<div class="muted" style="text-align:center;padding:24px 0">Trống</div>'}
       </section>`;
     }).join('')}</div>`;
   }

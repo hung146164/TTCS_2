@@ -2156,6 +2156,173 @@ def test_checkpoint_resumable_worktree_preserves_progress_without_touching_main(
     assert ws.has_task_checkpoint("p_cp", "T-01") is False
 
 
+def test_zero_token_deploy_templates_and_codex_usage_parser():
+    """Nhóm 1: 0-token standard Deploy templates (Flutter/FastAPI/Node) & Codex CLI stderr token parser."""
+    import importlib.util
+    from core.deploy_templates import build_deterministic_deploy_envelope
+
+    fl = build_deterministic_deploy_envelope(project_name="AppLn", file_tree=["pubspec.yaml", "lib/main.dart"], stack_id="flutter-mobile")
+    assert fl is not None and "build/web" in fl.start_command and "Dockerfile" not in fl.extra_files
+
+    py = build_deterministic_deploy_envelope(project_name="DemoAPI", file_tree=["app/main.py", "requirements.txt"], stack_id="python-fastapi")
+    assert py is not None and "uvicorn app.main:app" in py.start_command and "8000" in py.dockerfile
+
+    nd = build_deterministic_deploy_envelope(project_name="ViteApp", file_tree=["package.json", "src/App.tsx"], stack_id="node-react-vite")
+    assert nd is not None and "node:22-alpine" in nd.dockerfile
+
+    unk = build_deterministic_deploy_envelope(project_name="RustSvc", file_tree=["Cargo.toml"], stack_id="custom-rust")
+    assert unk is None
+
+    spec = importlib.util.spec_from_file_location("worker_mod", Path(__file__).parent / "docker" / "worker.py")
+    assert spec and spec.loader
+    worker_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(worker_mod)
+    assert worker_mod.parse_codex_usage("thinking...\ntokens used\n14,820\n") == {
+        "input_tokens": 0, "output_tokens": 0, "thinking_tokens": 0, "total_tokens": 14820,
+    }
+    assert worker_mod.parse_codex_usage("\x1b[2mtokens used\x1b[0m\n3,210") == {
+        "input_tokens": 0, "output_tokens": 0, "thinking_tokens": 0, "total_tokens": 3210,
+    }
+    assert worker_mod.parse_codex_usage("no usage line") == {}
+
+
+def test_zero_token_qa_retest_fast_pass_and_flutter_dart_fix_prefixer(tmp_path):
+    """Nhóm 1: 0-token QA Retest Fast-Pass skips LLM when deterministic gates pass; Flutter `dart fix --apply` saves 1 autofix round."""
+    from core.contracts import CodingTaskResponseEnvelope, QABugItem, QAResponseEnvelope
+    from core.workspace_git import ProjectWorkspaceManager
+
+    store = CoreStore(build_engine(tmp_path / "turbo.db"))
+    ws = ProjectWorkspaceManager(tmp_path / "ws")
+
+    # --- Part A: 0-Token QA Retest Fast-Pass ---
+    proj = store.create_project(name="QaFast", product_type="web_app", workspace_path="", verify_command="", description="QA fast pass")
+    pid = proj["id"]
+    store.update_project(pid, policy_json={"allow_browser_qa": "deny"})
+    store.save_artifact(pid, kind="requirement", stage_label="BA", owner_role="BA", title="Req", data={"problem_statement": "p", "requirements": [{"id": "FR-01", "title": "t"}]}, status="approved")
+    ws.commit_direct(pid, [{"path": "app.py", "content": "def ok(): return True\n"}, {"path": "tests/test_ok.py", "content": "from app import ok\ndef test_ok(): assert ok()\n"}], "init")
+
+    llm_calls_qa: list[str] = []
+
+    class CountingQARunner(RoleLLMRunner):
+        def __init__(self):
+            pass
+
+        async def invoke_json(self, *, role, system_prompt, user_prompt, output_type, timeout_seconds=180):
+            llm_calls_qa.append(role)
+            return (
+                QAResponseEnvelope(
+                    summary="Found real failure",
+                    passed=False,
+                    fr_checks=[],
+                    bugs=[QABugItem(id="BUG-01", severity="high", title="Broken test", repro_steps="pytest", expected="pass", actual="fail", affected_files=["app.py"])],
+                ),
+                {"connection_name": "mock", "model": "mock-m", "usage": {"total_tokens": 500}},
+            )
+
+    class SwitchSandbox(FakeSandbox):
+        def __init__(self, ok: bool):
+            super().__init__()
+            self._ok = ok
+
+        def run_verify(self, *, project_id, workdir_rel, commands, timeout_seconds=90, image=None, execution_id=""):
+            return {"ok": self._ok, "exit_code": 0 if self._ok else 1, "logs": "1 passed" if self._ok else "1 failed", "duration_s": 0.2, "mode": "fake"}
+
+    # Retest + PASS -> 0 LLM calls!
+    store.enqueue_job(pid, task_id="QA-RETEST-PASS", role="QA", title="Retest pass", payload={"kind": "qa_verify", "retest": True})
+    job_pass = store.claim_next_job()
+    eng_pass = OrchestrationEngine(store, CountingQARunner(), workspace_mgr=ws, sandbox=SwitchSandbox(ok=True))
+    asyncio.run(eng_pass._run_qa_job(job_pass))
+    assert llm_calls_qa == [], f"Expected 0 LLM calls on passing QA retest, got {llm_calls_qa}"
+    evs = [e["event_type"] for e in store.list_events(pid)]
+    assert "qa.retest_fast_pass" in evs
+
+    # Retest + FAIL -> MUST call LLM once to generate Bug Ticket!
+    store.enqueue_job(pid, task_id="QA-RETEST-FAIL", role="QA", title="Retest fail", payload={"kind": "qa_verify", "retest": True})
+    job_fail = store.claim_next_job()
+    eng_fail = OrchestrationEngine(store, CountingQARunner(), workspace_mgr=ws, sandbox=SwitchSandbox(ok=False))
+    asyncio.run(eng_fail._run_qa_job(job_fail))
+    assert llm_calls_qa == ["QA"]
+
+    # --- Part B: 0-Token Flutter `dart fix --apply` Mechanical Pre-Fixer ---
+    p_fl = store.create_project(name="FlutterFix", product_type="mobile_app", workspace_path="", verify_command="", description="Flutter dart fix")
+    fpid = p_fl["id"]
+    store.update_project(fpid, policy_json={"runtime_stack": "flutter-mobile", "auto_autofix": 2})
+    task_def = {
+        "id": "T-01",
+        "wave": 1,
+        "title": "Build widget",
+        "allowed_files": ["lib/*"],
+        "verify_commands": ["flutter analyze --no-pub"],
+        "requirement_ids": ["FR-01"],
+    }
+    store.save_artifact(fpid, kind="requirement", stage_label="BA", owner_role="BA", title="Req", data={"problem_statement": "p", "requirements": [{"id": "FR-01", "title": "t"}]}, status="approved")
+    store.save_artifact(fpid, kind="adr", stage_label="Architect", owner_role="Architect", title="ADR", data={"stack_summary": "Flutter 3"}, status="approved")
+    store.save_artifact(fpid, kind="api_contract", stage_label="Architect", owner_role="Architect", title="API", data={"endpoints": [], "data_entities": []}, status="approved")
+    store.save_artifact(
+        fpid,
+        kind="task_contract",
+        stage_label="Architect",
+        owner_role="Architect",
+        title="Tasks",
+        data={"tasks": [task_def]},
+        status="approved",
+    )
+    ws.commit_direct(fpid, [{"path": "pubspec.yaml", "content": "name: app\n"}, {"path": "android/AndroidManifest.xml", "content": "<manifest/>\n"}], "init flutter")
+
+    coding_llm_calls = 0
+
+    class OneShotFlutterRunner(RoleLLMRunner):
+        def __init__(self):
+            pass
+
+        async def invoke_json(self, *, role, system_prompt, user_prompt, output_type, timeout_seconds=180):
+            nonlocal coding_llm_calls
+            coding_llm_calls += 1
+            return (
+                CodingTaskResponseEnvelope(
+                    summary="Wrote lib/main.dart",
+                    files_to_write=[{"path": "lib/main.dart", "content": "void main() { int x = 1; }\n"}],
+                ),
+                {"connection_name": "mock", "model": "mock-m", "usage": {"total_tokens": 1000}},
+            )
+
+    seen_verify_cmds: list[list[str]] = []
+
+    class DartFixSandbox(FakeSandbox):
+        enabled = True
+
+        def run_verify(self, *, project_id, workdir_rel, commands, timeout_seconds=90, image=None, execution_id=""):
+            seen_verify_cmds.append(list(commands))
+            if commands and commands[0] == "dart fix --apply":
+                # Simulate `dart fix --apply` editing lib/main.dart and then passing analyze!
+                (ws.root / workdir_rel / "lib" / "main.dart").write_text("void main() {}\n", encoding="utf-8")
+                return {"ok": True, "exit_code": 0, "logs": "Applied 1 fix. No issues found!", "duration_s": 0.4, "mode": "fake-flutter"}
+            return {
+                "ok": False,
+                "exit_code": 1,
+                "logs": "error • The argument type 'int' can't be assigned • lib/main.dart:1:20 • argument_type_not_assignable",
+                "duration_s": 0.3,
+                "mode": "fake-flutter",
+            }
+
+    created_cjob = store.enqueue_job(fpid, task_id="CODE-T-01", role="Coding", title="Build widget", payload={"kind": "code_task", "task_id": "T-01", "task": task_def})
+    cjob = None
+    while True:
+        cand = store.claim_next_job()
+        assert cand is not None
+        if cand["id"] == created_cjob["id"]:
+            cjob = cand
+            break
+        store.complete_job(cand["id"], worker_name="skip", model_used="skip", result={})
+    eng_fl = OrchestrationEngine(store, OneShotFlutterRunner(), workspace_mgr=ws, sandbox=DartFixSandbox())
+    asyncio.run(eng_fl._run_coding_job(cjob))
+    assert coding_llm_calls == 1, f"Expected 0 autofix LLM calls after dart fix --apply, got {coding_llm_calls}"
+    assert any(cmds and cmds[0] == "dart fix --apply" for cmds in seen_verify_cmds)
+    assert "coding.mechanical_prefixed" in [e["event_type"] for e in store.list_events(fpid)]
+    assert ws.read_file(fpid, "lib/main.dart").strip() == "void main() {}"
+
+
+
 
 
 

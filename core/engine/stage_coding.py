@@ -676,8 +676,8 @@ class CodingStageMixin:
             verify_cmds = _compose_verify_commands(code_res.verify_commands_override)
             verify_timeout = 180 if stack_spec.supports_flutter else 90
 
-            async def _execute_verify(cmds: list[str]) -> dict[str, Any]:
-                has_custom_override = cmds != mandatory_verify_cmds
+            async def _execute_verify(cmds: list[str], *, allow_mutation: bool = False) -> dict[str, Any]:
+                has_custom_override = (cmds != mandatory_verify_cmds) and not allow_mutation
                 tree_before = await asyncio.to_thread(self.workspace_mgr.get_tree_hash, wt_dir) if has_custom_override else ""
                 sig_v = inspect.signature(self.sandbox.run_verify)
                 kw_v: dict[str, Any] = {
@@ -724,6 +724,27 @@ class CodingStageMixin:
                     f"3/5 Đang chạy kiểm thử chính thức trong Docker Sandbox (--network none · {stack_spec.id}): {' && '.join(verify_cmds)[:120]}",
                 )
                 sandbox_res = await _execute_verify(verify_cmds)
+
+            # 0-Token Mechanical Pre-Fixer (Flutter `dart fix --apply`) on first collect/analyze failure before waking LLM Autofix!
+            if (
+                not sandbox_res["ok"]
+                and stack_spec.supports_flutter
+                and self.sandbox.enabled
+                and sandbox_res.get("mode") != "micro_gate:0_token"
+            ):
+                pre_cls = classify_failure(int(sandbox_res.get("exit_code") or 1), str(sandbox_res.get("logs") or ""), commands=verify_cmds)
+                if pre_cls.get("route") == "APP_FAIL" and pre_cls.get("stage") == "collect_build":
+                    self._emit_progress(project_id, job, "3.5/5 Chạy 0-token `dart fix --apply` tự sửa lint/cú pháp cơ học trước khi gọi AI…")
+                    mech_res = await _execute_verify(["dart fix --apply", *verify_cmds], allow_mutation=True)
+                    if mech_res.get("ok"):
+                        sandbox_res = mech_res
+                        self.store.add_event(
+                            project_id,
+                            "Coding",
+                            "coding.mechanical_prefixed",
+                            f"0-token `dart fix --apply` tự sửa thành công lỗi analyze cho {task_id} — tiết kiệm 1 vòng AI Autofix!",
+                            {"job_id": job["id"], "task_id": task_id},
+                        )
 
             # Sprint 2B-1: 0-Token Failure Classifier + Ordered-Stage Escalation State Machine (Dev -> Coding:lead)
             weakening_warning = ""

@@ -220,7 +220,13 @@ function renderDecisionCards() {
   const qaRunning = activeJobs.some((j) => j.role === 'QA');
   const deployRunning = activeJobs.some((j) => j.role === 'Deploy');
 
-  if (taskArt && taskArt.status === 'approved' && proj.stage === 3) {
+  if (
+    taskArt &&
+    taskArt.status === 'approved' &&
+    proj.stage === 3 &&
+    !(reqArt && reqArt.status === 'in_review') &&
+    !(adrArt && adrArt.status === 'in_review')
+  ) {
     const totalTasks = (taskArt.data_json?.tasks || []).length;
     const doneTasks = (srcArt?.data_json?.completed_tasks || []).length;
     const allCoded = totalTasks > 0 && doneTasks >= totalTasks;

@@ -95,9 +95,23 @@ def health():
         'ready': True,
         'provider': provider,
         'worker_version': WORKER_PROTOCOL_VERSION,
-        'supports_usage': provider in ('antigravity', 'claude_code'),
+        'supports_usage': provider in ('antigravity', 'claude_code', 'codex'),
         'agentic_workspace': os.path.isdir('/workspaces'),
     }
+
+
+def parse_codex_usage(stderr_text: str) -> dict[str, int]:
+    """Parse token usage reported by `codex exec` on stderr (best-effort)."""
+    if not stderr_text:
+        return {}
+    clean = re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', stderr_text)
+    m = re.search(r'tokens\s+used\s*[:\r\n]+\s*([0-9][0-9,]*)', clean, re.IGNORECASE)
+    if not m:
+        return {}
+    total = int(m.group(1).replace(',', ''))
+    if total <= 0:
+        return {}
+    return {'input_tokens': 0, 'output_tokens': 0, 'thinking_tokens': 0, 'total_tokens': total}
 
 @app.post('/probe')
 async def probe(body: Probe):
@@ -533,7 +547,14 @@ async def run_prompt(body: RunTask):
         if process.returncode != 0 or not text:
             err_msg = (stderr or stdout).decode(errors='replace')
             raise HTTPException(502, 'Codex lỗi thực thi: ' + safe_cli_text(err_msg))
-        return {'status': 'ok', 'text': text, 'model': body.model, 'provider': provider, 'duration_s': elapsed}
+        return {
+            'status': 'ok',
+            'text': text,
+            'model': body.model,
+            'provider': provider,
+            'duration_s': elapsed,
+            'usage': parse_codex_usage(stderr.decode(errors='replace')),
+        }
 
 
 @app.post('/run-agentic')
@@ -662,6 +683,7 @@ async def run_agentic_task(body: RunAgenticTask):
             'model': body.model,
             'provider': provider,
             'duration_s': elapsed,
+            'usage': parse_codex_usage(stderr.decode(errors='replace')),
             'num_turns': 1,
             'mode': 'agentic_workspace',
         }

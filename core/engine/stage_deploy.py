@@ -12,8 +12,10 @@ import time
 from typing import Any
 
 from ..contracts import DeployResponseEnvelope
+from ..deploy_templates import build_deterministic_deploy_envelope
 from ..docker_sandbox import deterministic_preview_port
 from ..github_ci import run_github_ci_apk_build
+from ..llm_runner import RoleLLMRunner
 from ..runtime_stacks import get_runtime_stack
 from .helpers import _build_metrics
 from .prompts import DEPLOY_SYSTEM_PROMPT
@@ -43,14 +45,30 @@ class DeployStageMixin:
             "repo_snapshot": repo_snapshot,
         }
 
-        self._emit_progress(project_id, job, "1/3 Đang gọi AI Deploy tạo Dockerfile, compose.yaml và lệnh khởi chạy local…")
-        dep_res, meta = await self.runner.invoke_json(
-            role="Deploy",
-            system_prompt=DEPLOY_SYSTEM_PROMPT,
-            user_prompt=json.dumps(context, ensure_ascii=False, indent=2),
-            output_type=DeployResponseEnvelope,
-            timeout_seconds=180,
+        policy = proj.get("policy_json") or {}
+        stack_spec = get_runtime_stack(policy.get("runtime_stack"))
+        tpl_dep = (
+            build_deterministic_deploy_envelope(
+                project_name=proj["name"],
+                file_tree=repo_snapshot.get("file_tree") or [],
+                stack_id=stack_spec.id,
+            )
+            if type(self.runner) is RoleLLMRunner
+            else None
         )
+        if tpl_dep is not None:
+            dep_res = tpl_dep
+            meta = {"connection_name": "Deterministic Template", "provider": "builtin", "model": "0-token-deploy", "usage": {}, "llm_calls": 0}
+            self._emit_progress(project_id, job, f"1/3 Dùng mẫu đóng gói chuẩn 0-token ({stack_spec.id}) — bỏ qua gọi LLM thừa…")
+        else:
+            self._emit_progress(project_id, job, "1/3 Đang gọi AI Deploy tạo Dockerfile, compose.yaml và lệnh khởi chạy local…")
+            dep_res, meta = await self.runner.invoke_json(
+                role="Deploy",
+                system_prompt=DEPLOY_SYSTEM_PROMPT,
+                user_prompt=json.dumps(context, ensure_ascii=False, indent=2),
+                output_type=DeployResponseEnvelope,
+                timeout_seconds=180,
+            )
         self._emit_progress(project_id, job, f"2/3 Đang commit hồ sơ đóng gói & khởi chạy container Docker Preview (`{dep_res.start_command}`)…")
 
         # Commit Dockerfile, compose.yaml, README_RUN.md, and any helper entrypoint into the isolated repo
@@ -91,8 +109,6 @@ class DeployStageMixin:
             "url": f"http://127.0.0.1:{preview_port}",
             "logs": "",
         }
-        policy = proj.get("policy_json") or {}
-        stack_spec = get_runtime_stack(policy.get("runtime_stack"))
         is_flutter = bool(stack_spec.supports_flutter or "pubspec.yaml" in (repo_snapshot.get("file_tree") or []))
         flutter_build_res: dict[str, Any] | None = None
         eff_start_cmd = dep_res.start_command
