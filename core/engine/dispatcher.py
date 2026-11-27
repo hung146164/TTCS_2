@@ -54,8 +54,27 @@ class OrchestrationEngine(
         self._task: asyncio.Task[None] | None = None
         self._active_tasks: set[asyncio.Task[Any]] = set()
         self._active_job_ids: set[str] = set()
+        self._job_tasks: dict[str, asyncio.Task[Any]] = {}
         self._git_locks: dict[str, asyncio.Lock] = {}
         self._stop = False
+
+    async def cancel_running_job(self, job_id: str, *, role: str = "", execution_id: str = "") -> bool:
+        """Immediately stop an in-flight job's coroutine, sandbox container, and CLI worker subprocess."""
+        if execution_id and hasattr(self.sandbox, "cancel_execution"):
+            try:
+                await asyncio.to_thread(self.sandbox.cancel_execution, execution_id)
+            except Exception:
+                pass
+        if role and hasattr(self.runner, "cancel_execution"):
+            try:
+                await self.runner.cancel_execution(role=role, execution_id=execution_id or job_id)
+            except Exception:
+                pass
+        task = self._job_tasks.get(job_id)
+        if task and not task.done():
+            task.cancel()
+            return True
+        return False
 
     def _git_lock(self, project_id: str) -> asyncio.Lock:
         lock = self._git_locks.get(project_id)
@@ -211,6 +230,8 @@ class OrchestrationEngine(
         execution_id = str(job.get("execution_id") or "")
         self._active_job_ids.add(job_id)
         current_task = asyncio.current_task()
+        if current_task is not None:
+            self._job_tasks[job_id] = current_task
         hb_task = asyncio.create_task(
             self._lease_heartbeat(job_id, lease_token, current_task, role=role, execution_id=execution_id)
         )
@@ -272,6 +293,7 @@ class OrchestrationEngine(
             except asyncio.CancelledError:
                 pass
             self._active_job_ids.discard(job_id)
+            self._job_tasks.pop(job_id, None)
 
     def _emit_progress(self, project_id: str, job: dict[str, Any], step: str, detail: str = "") -> None:
         try:

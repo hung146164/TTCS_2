@@ -110,6 +110,9 @@ class PMBAStageMixin:
             user_prompt=json.dumps(context, ensure_ascii=False, indent=2),
             output_type=PMTurnResult,
         )
+        # Fencing check: if user cancelled this PM ticket while LLM was generating, do NOT post ghost reply or dispatch!
+        if not self.store.verify_job_lease(job["id"], job.get("lease_token")):
+            return
         elapsed = round(time.monotonic() - started, 1)
 
         actions = [f"{meta['connection_name']} · {meta['model']} · {elapsed}s", f"pm.intent={pm_result.intent}"]
@@ -232,6 +235,7 @@ class PMBAStageMixin:
             model_used=meta["model"],
             result={**pm_result.model_dump(mode="json"), "duration_s": elapsed},
             metrics=_build_metrics(meta, elapsed),
+            lease_token=job.get("lease_token"),
         )
 
     async def _run_ba_job(self, job: dict[str, Any]) -> None:
@@ -277,6 +281,9 @@ class PMBAStageMixin:
         )
         if not validation["valid"]:
             raise RuntimeError("Validator từ chối Requirement: " + "; ".join(validation["errors"]))
+
+        if not self.store.verify_job_lease(job["id"], job.get("lease_token")):
+            return
 
         req_data = envelope.requirement.model_dump(mode="json")
         diagrams = req_data.pop("diagrams", [])
@@ -365,4 +372,5 @@ class PMBAStageMixin:
             model_used=meta["model"],
             result={"artifact_id": saved["id"], "version": saved["version"], "validation": validation, "duration_s": elapsed},
             metrics=_build_metrics(meta, elapsed),
+            lease_token=job.get("lease_token"),
         )

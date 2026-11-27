@@ -315,10 +315,15 @@ def register_gate_routes(
         return job
 
     @router.post("/projects/{project_id}/jobs/{job_id}/cancel")
-    def cancel_job(project_id: str, job_id: str):
+    async def cancel_job(project_id: str, job_id: str):
         require_project(project_id)
         job = store.cancel_job(project_id, job_id)
         if not job:
             raise HTTPException(409, "Ticket không đang chạy hoặc chờ để hủy")
+        await engine.cancel_running_job(
+            job_id,
+            role=str(job.get("role") or ""),
+            execution_id=str(job.get("execution_id") or ""),
+        )
         return job
 

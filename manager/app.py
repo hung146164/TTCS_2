@@ -192,9 +192,14 @@ async def cancel_worker_execution(wid: str, execution_id: str):
             r = await http.post(f'http://{obj.name}:8090/cancel/{execution_id}')
             if r.status_code == 200:
                 return r.json()
+            if r.status_code == 404:
+                # Worker container runs older protocol (<2.6): restart container cleanly (keeps OAuth volume intact) to kill lingering CLI!
+                await asyncio.to_thread(obj.restart, timeout=2)
+                return {'ok': True, 'found': True, 'stopped': True, 'restarted': True}
             return {'ok': False, 'found': False, 'stopped': False, 'status_code': r.status_code}
     except httpx.HTTPError:
-        return {'ok': False, 'found': False, 'stopped': False}
+        await asyncio.to_thread(obj.restart, timeout=2)
+        return {'ok': True, 'found': True, 'stopped': True, 'restarted': True}
 
 
 @app.post('/api/workers/{wid}/run-agentic')
