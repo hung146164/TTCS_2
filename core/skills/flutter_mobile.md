@@ -41,8 +41,12 @@ Quy chuẩn thực chiến rút ra từ vận hành thật (BẮT BUỘC tuân t
        final text = recognizer.getResult(stream).text;
        stream.free();
        ```
-       - Khi chạy trên Android: sao chép 4 tệp từ `rootBundle` (`assets/models/zipformer_vi/...`) ra `getApplicationSupportDirectory()` 1 lần duy nhất rồi nạp vào `OfflineRecognizer` (chạy decode trong `Isolate` hoặc luồng nền để không giật 60fps!).
-       - **Thu âm PCM 16kHz trên Android (`MainActivity.kt`)**: dùng native `android.media.AudioRecord` (`SAMPLE_RATE=16000`, `CHANNEL_IN_MONO`, `ENCODING_PCM_16BIT`), tính `rmsDb` thực đẩy sóng mic về Flutter và gửi mảng PCM float32/bytes về cho `sherpa_onnx` giải mã thuần âm học mỗi khi người chơi nói xong (VAD/nút bấm/cửa sổ đọc)!
+       - Khi chạy trên Android: sao chép 4 tệp từ `rootBundle` (`assets/models/zipformer_vi/...`) ra `getApplicationSupportDirectory()` 1 lần duy nhất rồi nạp vào `OfflineRecognizer` (chạy decode trong `Isolate` hoặc luồng nền để không giật 60fps!). **Nạp sớm ngay từ màn Home/Test Mic và KHÔNG dùng `catch (_)` nuốt lỗi** — luôn lưu & hiển thị chuỗi `lastError` cụ thể nếu thiếu tệp/FFI lỗi.
+       - **Thu âm PCM 16kHz & Xin quyền chuẩn trên Android (`MainActivity.kt`)**:
+         - **Quyền `RECORD_AUDIO` bất đồng bộ**: BẮT BUỘC override `onRequestPermissionsResult` và hỗ trợ `checkMicPermission`/`requestMicPermission`; TUYỆT ĐỐI KHÔNG bắn `permission_denied` ngay khoảnh khắc vừa mở popup xin quyền (chỉ bắn khi người dùng thực sự từ chối, còn khi Cho phép thì tự tiếp tục thu âm ngay).
+         - **Thu âm `AudioRecord` + VAD động**: `SAMPLE_RATE=16000`, `CHANNEL_IN_MONO`, `ENCODING_PCM_16BIT`, tự hiệu chuẩn `noiseFloor` trong 200ms đầu (`dynamicThreshold = max(0.006, noiseFloor * 2.5)`) thay vì ngưỡng cứng, gửi `rmsDb` thực về Flutter, hỗ trợ chế độ `manualStop` và luôn flush gửi PCM khi dừng (không vứt bỏ oan khi đã có tiếng).
+         - **Màn hình/Hộp thoại Test Mic trên Home**: Bắt buộc có nút **Kiểm tra Micro & Giọng nói** trước khi vào chơi (kiểm tra/cấp quyền mic, trạng thái nạp model, thanh sóng `rmsDb` nhảy trực tiếp, nút nói thử in ra nguyên văn chữ nhận dạng + độ trễ ms).
+         - **Gọn nhẹ APK**: khai báo `ndk { abiFilters += listOf("arm64-v8a") }` trong `android/app/build.gradle.kts` (`release`) để APK không phình gấp đôi do kéo thêm `armeabi-v7a`/`x86_64`.
        - **Fallback an toàn**: nếu chưa có tệp `.onnx` trong `assets/models/zipformer_vi/` (khi chạy unit test hoặc máy không tải được model), tự động fallback sạch sang Android `SpeechRecognizer` (`preferOffline = false`, `EXTRA_MAX_RESULTS = 5`) và trên Web dùng Web Speech API (`onend` đầy đủ) + nút Tập thử bấm tay!
 
 4. **Nhận dạng Giọng nói Fallback (Android `SpeechRecognizer` + Web Speech API)**:
