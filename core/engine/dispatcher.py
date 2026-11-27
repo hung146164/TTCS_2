@@ -78,7 +78,11 @@ class OrchestrationEngine(
             if not task_id:
                 continue
             try:
-                sha = self.workspace_mgr.find_task_merge_commit(row["project_id"], task_id)
+                exec_id = str(row.get("execution_id") or "")
+                sha = self.workspace_mgr.find_task_merge_commit(row["project_id"], task_id, execution_id=exec_id)
+                if not sha and exec_id:
+                    # Legacy fallback for commits created before execution_id trailers existed
+                    sha = self.workspace_mgr.find_task_merge_commit(row["project_id"], task_id)
             except Exception:
                 sha = None
             if sha:
@@ -165,6 +169,9 @@ class OrchestrationEngine(
         job_id: str,
         lease_token: str | None,
         owner_task: asyncio.Task[Any] | None = None,
+        *,
+        role: str = "",
+        execution_id: str = "",
     ) -> None:
         try:
             while True:
@@ -177,6 +184,16 @@ class OrchestrationEngine(
                 )
                 if not ok:
                     logger.warning("Lease lost for job %s (fenced out) — cancelling active execution", job_id)
+                    if execution_id and hasattr(self.sandbox, "cancel_execution"):
+                        try:
+                            await asyncio.to_thread(self.sandbox.cancel_execution, execution_id)
+                        except Exception:
+                            pass
+                    if execution_id and role and hasattr(self.runner, "cancel_execution"):
+                        try:
+                            await self.runner.cancel_execution(role=role, execution_id=execution_id)
+                        except Exception:
+                            pass
                     if owner_task and not owner_task.done():
                         owner_task.cancel()
                     return
@@ -191,9 +208,12 @@ class OrchestrationEngine(
         project_id = job["project_id"]
         job_id = job["id"]
         lease_token = job.get("lease_token")
+        execution_id = str(job.get("execution_id") or "")
         self._active_job_ids.add(job_id)
         current_task = asyncio.current_task()
-        hb_task = asyncio.create_task(self._lease_heartbeat(job_id, lease_token, current_task))
+        hb_task = asyncio.create_task(
+            self._lease_heartbeat(job_id, lease_token, current_task, role=role, execution_id=execution_id)
+        )
         try:
             if role == "PM":
                 await self._run_pm_job(job)

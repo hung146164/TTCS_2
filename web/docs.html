@@ -1,0 +1,577 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Tài liệu hướng dẫn · AI Orchestrator Docs</title>
+  <link rel="stylesheet" href="/static/docs.css?v=1">
+</head>
+<body>
+  <!-- Sticky Top Navigation Bar + Functional Module Tabs -->
+  <header class="docs-header">
+    <div class="header-top">
+      <a class="docs-brand" href="#getting-started">
+        <span class="brand-badge">◈</span>
+        <span>AI Orchestrator Docs</span>
+        <span class="ver-pill">Harness v3 · 2B-1</span>
+      </a>
+
+      <button type="button" class="search-trigger" id="openSearchBtn" aria-label="Tìm kiếm tài liệu">
+        <span>🔍 Tìm nhanh hướng dẫn, lỗi, cấu hình…</span>
+        <span class="kbd">Ctrl K</span>
+      </button>
+
+      <div class="header-actions">
+        <a class="hdr-btn" href="http://127.0.0.1:8060/" target="_blank" rel="noopener">Worker Manager ↗</a>
+        <a class="hdr-btn" href="/api/docs" target="_blank" rel="noopener">API Swagger ↗</a>
+        <button type="button" class="hdr-btn" id="themeToggle">🌙 Tối</button>
+        <a class="hdr-btn primary" href="/">← Mở ứng dụng</a>
+      </div>
+    </div>
+
+    <div class="module-tabs-wrap">
+      <nav class="module-tabs" id="moduleTabs" aria-label="Chuyển đổi module tài liệu"></nav>
+    </div>
+  </header>
+
+  <!-- 3-Column Kubernetes / Claude Docs Layout -->
+  <div class="docs-shell">
+    <aside class="docs-sidebar" id="docsSidebar" aria-label="Mục lục module"></aside>
+
+    <main class="docs-article">
+      <!-- ==================== MODULE 1: BẮT ĐẦU NHANH ==================== -->
+      <article class="doc-module" data-module="getting-started" data-title="Bắt đầu nhanh" data-icon="🚀">
+        <div class="breadcrumb"><span>Docs</span> › <strong>Bắt đầu nhanh</strong></div>
+        <div class="doc-hero">
+          <h1>Hướng dẫn sử dụng AI Orchestrator</h1>
+          <p>Nền tảng <strong>Công ty Phần mềm AI tự vận hành (Self-Hosted)</strong> — biến mô tả ý tưởng thành sản phẩm Web/Mobile hoàn chỉnh qua 5 giai đoạn có kiểm thử Docker Sandbox độc lập, Git Worktree cô lập và xưởng build Android APK trên GitHub Actions.</p>
+        </div>
+
+        <section class="doc-section" id="overview" data-keywords="tong quan kien truc cong ty ai 8040 8060">
+          <h2>Tổng quan hệ thống <a class="anchor-hash" href="#getting-started/overview">#</a></h2>
+          <p>Hệ thống gồm hai giao diện web chính chạy song song trong Docker Compose và giao tiếp an toàn qua mạng nội bộ:</p>
+          <div class="card-grid">
+            <a class="nav-card" href="/" target="_blank" rel="noopener">
+              <span class="nc-icon">🏢</span>
+              <strong>AI Orchestrator (:8040) ↗</strong>
+              <span>Không gian làm việc chính: tạo dự án, trò chuyện với PM, duyệt tài liệu BA/Architect, theo dõi Kanban, chạy thử Live Preview và tải mã nguồn/APK.</span>
+            </a>
+            <a class="nav-card" href="http://127.0.0.1:8060/" target="_blank" rel="noopener">
+              <span class="nc-icon">⚙️</span>
+              <strong>Worker &amp; CI Manager (:8060) ↗</strong>
+              <span>Quản lý Docker CLI Workers (Antigravity, Codex), kho khóa API (Gemini, OpenAI, Anthropic, Groq) và cấu hình GitHub Actions Build Farm.</span>
+            </a>
+            <a class="nav-card" href="#pipeline/five-stages">
+              <span class="nc-icon">🔄</span>
+              <strong>Luồng 5 Giai đoạn →</strong>
+              <span>Hiểu cách PM → BA → Architect → Coding → QA → Deploy phối hợp, tạo Artifact và tự động kiểm thử.</span>
+            </a>
+            <a class="nav-card" href="#harness-v3/pre-merge-gate">
+              <span class="nc-icon">🛡️</span>
+              <strong>Harness v3 &amp; Kỷ luật →</strong>
+              <span>Tìm hiểu cổng PreMergeGate, kiểm thử air-gapped <code>--network none</code> và leo thang thông minh <code>Coding:lead</code>.</span>
+            </a>
+          </div>
+
+          <figure class="doc-figure">
+            <div class="doc-figure-bar">
+              <span class="win-dots"><span></span><span></span><span></span></span>
+              <span>http://127.0.0.1:8040/ · Không gian làm việc chính</span>
+              <span>Bấm ảnh để phóng to 🔍</span>
+            </div>
+            <img src="/static/docs_assets/01-workspace.png" alt="Giao diện chính AI Orchestrator với thanh điều hướng, chat PM và tiến độ 5 giai đoạn">
+            <figcaption><strong>Hình 1.1 — Giao diện chính AI Orchestrator (:8040):</strong> Thanh bên trái chuyển nhanh giữa <em>PM &amp; Điều phối</em>, <em>Hồ sơ &amp; Sơ đồ</em>, <em>Bảng việc</em>, <em>Sự kiện</em> và <em>Đội ngũ AI</em>; khu vực giữa trao đổi trực tiếp với PM; cột phải hiển thị tiến độ 5 giai đoạn và trạng thái đội ngũ AI trực tiếp.</figcaption>
+          </figure>
+        </section>
+
+        <section class="doc-section" id="quickstart-5min" data-keywords="cai dat khoi dong docker compose tao du an dau tien">
+          <h2>Khởi chạy nhanh trong 5 phút <a class="anchor-hash" href="#getting-started/quickstart-5min">#</a></h2>
+          <p>Toàn bộ hạ tầng (Web `:8040`, Manager `:8060`, PostgreSQL 17, Docker Proxy giới hạn quyền và ảnh Sandbox) được đóng gói sẵn trong <code>compose.yaml</code>.</p>
+
+          <div class="steps">
+            <div class="step-card">
+              <div class="step-num">1</div>
+              <div class="step-body">
+                <h4>Khởi động nền tảng bằng Docker Compose</h4>
+                <p>Chạy lệnh sau tại thư mục dự án <code>ai-orchestrator</code>. Để dùng thêm stack Mobile Flutter, bật kèm profile <code>mobile</code> (xem <a href="#mobile-ci/flutter-stack">chi tiết Flutter Stack →</a>).</p>
+                <div class="code-wrap">
+                  <div class="code-head"><span>bash</span><button type="button" class="copy-btn">Copy</button></div>
+                  <pre><code>docker compose up -d --build
+# (Tuỳ chọn) Build sẵn ảnh Docker Sandbox cho Web &amp; Flutter:
+docker compose --profile images --profile mobile build</code></pre>
+                </div>
+              </div>
+            </div>
+
+            <div class="step-card">
+              <div class="step-num">2</div>
+              <div class="step-body">
+                <h4>Kết nối ít nhất 1 AI Worker hoặc API Key</h4>
+                <p>Mở <a href="http://127.0.0.1:8060/" target="_blank" rel="noopener">AI Worker Manager (:8060) ↗</a> để tạo CLI Worker (Antigravity/Codex) và đăng nhập, hoặc thêm API Key (Gemini/OpenAI/Anthropic/Groq). Xem hướng dẫn chi tiết tại <a href="#ai-team/connect-workers">module Đội ngũ AI →</a>.</p>
+              </div>
+            </div>
+
+            <div class="step-card">
+              <div class="step-num">3</div>
+              <div class="step-body">
+                <h4>Phân công 6 vai trò (và tuỳ chọn Squad Seats)</h4>
+                <p>Quay lại <a href="/" target="_blank" rel="noopener">AI Orchestrator (:8040) ↗</a> → chọn tab <strong>Đội ngũ AI</strong> → bấm <strong>↻ Tải lại kết nối</strong> → gán model cho 6 vai trò (<code>PM, BA, Architect, Coding, QA, Deploy</code>) và bấm <strong>Lưu cấu hình</strong>. Bạn có thể gán thêm <code>Coding:lead</code> mạnh hơn để tự cứu hộ khi model rẻ bị kẹt (<a href="#ai-team/squad-seats">xem cách chia Seat →</a>).</p>
+              </div>
+            </div>
+
+            <div class="step-card">
+              <div class="step-num">4</div>
+              <div class="step-body">
+                <h4>Tạo dự án đầu tiên &amp; mô tả yêu cầu cho PM</h4>
+                <p>Bấm nút <strong>＋</strong> cạnh hộp chọn dự án, nhập tên dự án, chọn loại sản phẩm (<em>Web App</em> hoặc <em>Mobile / Desktop App</em>) và chọn chế độ giám sát (<em>Autopilot</em> hoặc <em>Steer</em>). Sau đó gõ yêu cầu tiếng Việt tự nhiên trong khung chat PM — hệ thống sẽ tự điều phối toàn bộ 5 giai đoạn!</p>
+              </div>
+            </div>
+          </div>
+
+          <div class="callout tip">
+            <div class="callout-title">💡 Mẹo để AI làm đúng ngay từ lần đầu</div>
+            <p>Hãy mô tả rõ <strong>3 ý cốt lõi</strong>: (1) Mục tiêu &amp; người dùng, (2) 3–5 tính năng bắt buộc, (3) Yêu cầu giao diện hoặc ràng buộc kỹ thuật (ví dụ: <em>"App Flutter 2048 chơi mượt offline, có Undo, âm thanh và xuất được file APK"</em>). Nếu có file đặc tả/ảnh tham khảo, nạp vào mục <strong>Bằng chứng (Evidence)</strong>.</p>
+          </div>
+        </section>
+
+        <section class="doc-section" id="workspace-tour" data-keywords="giao dien tab ho so bang viec su kien">
+          <h2>Bản đồ 5 Tab chức năng chính <a class="anchor-hash" href="#getting-started/workspace-tour">#</a></h2>
+          <table class="doc-table">
+            <thead>
+              <tr><th>Tab trên thanh trái</th><th>Chức năng chính</th><th>Khi nào cần dùng?</th></tr>
+            </thead>
+            <tbody>
+              <tr><td><strong>PM &amp; Điều phối</strong></td><td>Trò chuyện trực tiếp với PM, duyệt cổng (Gate), giải quyết Objection khi các phòng mâu thuẫn.</td><td>Khởi tạo yêu cầu, góp ý chỉnh sửa tính năng, duyệt chuyển giai đoạn.</td></tr>
+              <tr><td><strong>Hồ sơ &amp; Sơ đồ</strong></td><td>Xem toàn bộ Artifact theo phiên bản (PRD, ADR, API Contract, Task DAG, Source Diff, QA Report, Deploy Preview &amp; APK).</td><td>Kiểm tra kiến trúc Mermaid, bấm <em>Mở Live Preview</em>, tải ZIP hoặc tải file APK.</td></tr>
+              <tr><td><strong>Bảng việc (Kanban)</strong></td><td>Theo dõi từng Ticket (<code>Pending / Running / Blocked / Completed</code>), xem log realtime không giật, thử lại (Retry) và xem Telemetry token.</td><td>Giám sát tiến độ coding, mở modal log kiểm tra lỗi, bấm Retry khi cần cấp thêm budget.</td></tr>
+              <tr><td><strong>Sự kiện</strong></td><td>Nhật ký Domain Events có thứ tự thời gian (<code>job.claimed</code>, <code>coding.micro_gate_blocked</code>, <code>coding.escalated_to_lead</code>…).</td><td>Truy vết minh bạch mọi quyết định của Harness v3 và các phòng ban.</td></tr>
+              <tr><td><strong>Đội ngũ AI</strong></td><td>Đồng bộ Worker, kiểm tra hàng loạt kết nối, gán 6 vai trò chính và <strong>Squad Seats</strong> nâng cao.</td><td>Thay đổi model mạnh/yếu, tách model <code>Coding</code> rẻ và <code>Coding:lead</code> mạnh.</td></tr>
+            </tbody>
+          </table>
+        </section>
+      </article>
+
+      <!-- ==================== MODULE 2: LUỒNG 5 GIAI ĐOẠN ==================== -->
+      <article class="doc-module" data-module="pipeline" data-title="Luồng 5 Giai đoạn" data-icon="🔄" hidden>
+        <div class="breadcrumb"><span>Docs</span> › <strong>Luồng 5 Giai đoạn</strong></div>
+        <div class="doc-hero">
+          <h1>Quy trình 5 Giai đoạn phát triển phần mềm</h1>
+          <p>Mọi dự án đi qua dây chuyền kỹ thuật chuẩn hóa với đầu ra là <strong>Artifact có cấu trúc (JSON Schema)</strong>, có kiểm chứng tự động giữa các bước thay vì chỉ sinh mã tự do.</p>
+        </div>
+
+        <section class="doc-section" id="five-stages" data-keywords="pm ba architect coding qa deploy pipeline so do">
+          <h2>Sơ đồ luồng 5 giai đoạn <a class="anchor-hash" href="#pipeline/five-stages">#</a></h2>
+          <div class="diagram-box">
+            <svg viewBox="0 0 820 140" width="820" height="140" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Sơ đồ 5 giai đoạn AI Orchestrator">
+              <defs>
+                <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="#6366f1"/>
+                </marker>
+              </defs>
+              <g font-family="Inter,system-ui,sans-serif" text-anchor="middle">
+                <rect x="8" y="28" width="136" height="82" rx="12" fill="#eef2ff" stroke="#6366f1" stroke-width="1.6"/>
+                <text x="76" y="55" font-size="12" font-weight="700" fill="#312e81">1. PM &amp; BA</text>
+                <text x="76" y="74" font-size="10.5" fill="#4338ca">Requirement (PRD)</text>
+                <text x="76" y="90" font-size="10" fill="#6366f1">AC + User Flow</text>
+
+                <line x1="144" y1="69" x2="174" y2="69" stroke="#6366f1" stroke-width="2" marker-end="url(#arr)"/>
+
+                <rect x="176" y="28" width="136" height="82" rx="12" fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.6"/>
+                <text x="244" y="55" font-size="12" font-weight="700" fill="#4c1d95">2. Architect</text>
+                <text x="244" y="74" font-size="10.5" fill="#6d28d9">ADR + API Contract</text>
+                <text x="244" y="90" font-size="10" fill="#7c3aed">Task DAG + Waves</text>
+
+                <line x1="312" y1="69" x2="342" y2="69" stroke="#6366f1" stroke-width="2" marker-end="url(#arr)"/>
+
+                <rect x="344" y="28" width="144" height="82" rx="12" fill="#ecfeff" stroke="#0891b2" stroke-width="1.6"/>
+                <text x="416" y="55" font-size="12" font-weight="700" fill="#164e63">3. Coding</text>
+                <text x="416" y="74" font-size="10.5" fill="#0e7490">Git Worktree + CLI</text>
+                <text x="416" y="90" font-size="10" fill="#0891b2">PreMergeGate + Lead</text>
+
+                <line x1="488" y1="69" x2="518" y2="69" stroke="#6366f1" stroke-width="2" marker-end="url(#arr)"/>
+
+                <rect x="520" y="28" width="136" height="82" rx="12" fill="#fffbeb" stroke="#d97706" stroke-width="1.6"/>
+                <text x="588" y="55" font-size="12" font-weight="700" fill="#78350f">4. QA Độc lập</text>
+                <text x="588" y="74" font-size="10.5" fill="#b45309">Docker Sandbox</text>
+                <text x="588" y="90" font-size="10" fill="#d97706">Adversarial + Bug</text>
+
+                <line x1="656" y1="69" x2="686" y2="69" stroke="#6366f1" stroke-width="2" marker-end="url(#arr)"/>
+
+                <rect x="688" y="28" width="124" height="82" rx="12" fill="#ecfdf5" stroke="#16a34a" stroke-width="1.6"/>
+                <text x="750" y="55" font-size="12" font-weight="700" fill="#14532d">5. Deploy</text>
+                <text x="750" y="74" font-size="10.5" fill="#15803d">Live Preview</text>
+                <text x="750" y="90" font-size="10" fill="#16a34a">ZIP + APK CI</text>
+              </g>
+            </svg>
+          </div>
+          <p>Ở chế độ <strong>Steer (Khuyên dùng)</strong>, hệ thống tự động chạy liên mạch và chỉ dừng hỏi bạn ở các cổng quan trọng (Gate #1 sau BA, Gate #2 sau Architect nếu có Objection). Ở chế độ <strong>Autopilot</strong>, hệ thống chạy một mạch từ ý tưởng tới Live Preview &amp; APK.</p>
+        </section>
+
+        <section class="doc-section" id="artifacts-and-preview" data-keywords="ho so artifact mermaid prd adr live preview tai zip">
+          <h2>Xem Hồ sơ (Artifacts), Sơ đồ Mermaid &amp; Live Preview <a class="anchor-hash" href="#pipeline/artifacts-and-preview">#</a></h2>
+          <p>Mọi sản phẩm trung gian được lưu phiên bản trong PostgreSQL và hiển thị trực quan tại tab <strong>Hồ sơ &amp; Sơ đồ</strong>:</p>
+          <ul>
+            <li><strong>Giai đoạn 1 (BA):</strong> Danh sách yêu cầu chức năng (<code>FR-01, FR-02…</code>), tiêu chí nghiệm thu đo được (AC) và sơ đồ User Flow.</li>
+            <li><strong>Giai đoạn 2 (Architect):</strong> Quyết định kiến trúc (ADR), hợp đồng giao diện (API Contract), danh sách Task chia theo Wave và danh sách tệp được phép sửa (<code>allowed_files</code>).</li>
+            <li><strong>Giai đoạn 3 (Coding):</strong> Mã nguồn thực tế được commit vào nhánh <code>main</code> kèm git diff của từng Task.</li>
+            <li><strong>Giai đoạn 4 (QA):</strong> Kết quả kiểm thử hộp đen + đối chứng thực tế trong Docker Sandbox; nếu có lỗi sẽ tự tạo <code>bug_ticket</code> quay về Coding sửa.</li>
+            <li><strong>Giai đoạn 5 (Deploy):</strong> Khởi chạy ứng dụng thật trong container <code>ai-preview-*</code> trên cổng <code>8100–8189</code>, xuất gói ZIP mã nguồn và (với dự án Mobile) kích hoạt <a href="#mobile-ci/github-pat">build Android APK trên GitHub Actions →</a>.</li>
+          </ul>
+
+          <figure class="doc-figure">
+            <div class="doc-figure-bar">
+              <span class="win-dots"><span></span><span></span><span></span></span>
+              <span>Tab Hồ sơ &amp; Sơ đồ · Artifact &amp; Bảng bàn giao sản phẩm</span>
+              <span>Bấm ảnh để phóng to 🔍</span>
+            </div>
+            <img src="/static/docs_assets/02-artifacts.png" alt="Tab Hồ sơ và Sơ đồ hiển thị tài liệu kỹ thuật, kết quả triển khai và nút tải sản phẩm">
+            <figcaption><strong>Hình 2.1 — Tab Hồ sơ &amp; Sơ đồ:</strong> Hiển thị toàn bộ tài liệu kỹ thuật theo từng giai đoạn, trạng thái duyệt (<code>approved</code>), đường dẫn Live Preview và nút tải mã nguồn ZIP / Android APK.</figcaption>
+          </figure>
+        </section>
+
+        <section class="doc-section" id="kanban-and-retry" data-keywords="bang viec kanban log modal retry budget topup telemetry">
+          <h2>Giám sát Bảng việc (Kanban), Logs &amp; Chạy lại (Retry) <a class="anchor-hash" href="#pipeline/kanban-and-retry">#</a></h2>
+          <p>Chuyển sang tab <strong>Bảng việc</strong> để theo dõi trực tiếp các ticket đang chạy:</p>
+          <ul>
+            <li><strong>Xem nhật ký chi tiết (Log Modal):</strong> Bấm vào thẻ ticket đang chạy hoặc đã xong để xem chi tiết từng bước (1/5 → 5/5), lệnh verify và log Docker mà không bị giật trang khi cuộn.</li>
+            <li><strong>Thử lại (Manual Retry):</strong> Khi một ticket bị <code>failed</code> hoặc <code>blocked</code> (ví dụ hết ngân sách hoặc lỗi tạm thời), nút <strong>Chạy lại</strong> sẽ cấp thêm một <code>budget_grant</code> giới hạn mới (có idempotency key chống bấm đúp) trong khi vẫn bảo toàn trọn vẹn <code>lifetime_usage</code> trong bảng Telemetry (<a href="#harness-v3/budget-escalation">xem cơ chế Budget →</a>).</li>
+            <li><strong>Yêu cầu sửa thêm tính năng sau khi Deploy:</strong> Chỉ cần nhắn tiếp vào khung chat PM (ví dụ: <em>"Thêm hiệu ứng rung khi gộp ô 2048 và chỉnh màu nền tối"</em>) — PM sẽ tạo ticket Bugfix/Change Request ưu tiên đúng yêu cầu mới của bạn và tự động cập nhật lại Live Preview &amp; APK!</li>
+          </ul>
+
+          <figure class="doc-figure">
+            <div class="doc-figure-bar">
+              <span class="win-dots"><span></span><span></span><span></span></span>
+              <span>Tab Bảng việc · Kanban Ticket &amp; Telemetry</span>
+              <span>Bấm ảnh để phóng to 🔍</span>
+            </div>
+            <img src="/static/docs_assets/03-kanban.png" alt="Tab Bảng việc Kanban hiển thị trạng thái các ticket, thời gian chạy và thống kê token">
+            <figcaption><strong>Hình 2.2 — Tab Bảng việc (Kanban):</strong> Theo dõi toàn bộ ticket theo cột trạng thái (<em>Chờ xử lý / Đang chạy / Bị chặn / Hoàn tất</em>), xem thống kê token theo từng vai trò và mở log trực tiếp.</figcaption>
+          </figure>
+        </section>
+      </article>
+
+      <!-- ==================== MODULE 3: ĐỘI NGŨ AI & SEATS ==================== -->
+      <article class="doc-module" data-module="ai-team" data-title="Đội ngũ AI &amp; Seats" data-icon="🤖" hidden>
+        <div class="breadcrumb"><span>Docs</span> › <strong>Đội ngũ AI &amp; Seats</strong></div>
+        <div class="doc-hero">
+          <h1>Quản lý Worker, API Keys &amp; Đội hình Squad Seats</h1>
+          <p>Kết hợp linh hoạt giữa <strong>Docker CLI Workers</strong> (tài khoản đăng nhập trực tiếp, chạy chế độ Agentic sửa file đa bước) và <strong>API Keys</strong> (Gemini, OpenAI, Anthropic, Groq, Ollama local) trên cùng một bảng điều phối.</p>
+        </div>
+
+        <section class="doc-section" id="connect-workers" data-keywords="worker manager 8060 antigravity codex api key dang nhap">
+          <h2>Tạo Docker CLI Worker &amp; API Key tại Worker Manager (:8060) <a class="anchor-hash" href="#ai-team/connect-workers">#</a></h2>
+          <p>Mở <a href="http://127.0.0.1:8060/" target="_blank" rel="noopener">AI Worker Manager (:8060) ↗</a> — nơi tập trung toàn bộ kết nối AI của bạn:</p>
+          <div class="steps">
+            <div class="step-card">
+              <div class="step-num">1</div>
+              <div class="step-body">
+                <h4>Tạo CLI Worker (Antigravity hoặc Codex)</h4>
+                <p>Nhập tên worker (ví dụ: <code>Antigravity Dev</code>), chọn loại CLI rồi bấm <strong>＋ Tạo worker</strong>. Mỗi worker chạy trong một container và credential volume tách biệt hoàn toàn.</p>
+              </div>
+            </div>
+            <div class="step-card">
+              <div class="step-num">2</div>
+              <div class="step-body">
+                <h4>Đăng nhập tài khoản &amp; Chọn Model</h4>
+                <p>Bấm <strong>Đăng nhập</strong> trên thẻ worker → copy link OAuth mở bằng trình duyệt của bạn → dán mã xác thực (nếu có) → bấm <strong>Hoàn tất &amp; kiểm tra</strong>. Sau đó bấm <strong>Đổi model</strong> để chọn model mong muốn (ví dụ model rẻ cho Dev, model mạnh cho Tech Lead).</p>
+              </div>
+            </div>
+            <div class="step-card">
+              <div class="step-num">3</div>
+              <div class="step-body">
+                <h4>Hoặc thêm kết nối API Key (Tab Kết nối API)</h4>
+                <p>Chuyển sang tab <strong>Kết nối API (Keys)</strong> trên `:8060`, chọn nhà cung cấp (Gemini, OpenAI, Anthropic, Groq hoặc OpenAI-compatible/Ollama), dán key → bấm <strong>Tải model</strong> → <strong>＋ Lưu &amp; Kiểm tra</strong>. Mọi API key được mã hóa bằng <strong>Fernet Vault</strong> cục bộ và không bao giờ ghi ra log hay mã nguồn.</p>
+              </div>
+            </div>
+          </div>
+
+          <figure class="doc-figure">
+            <div class="doc-figure-bar">
+              <span class="win-dots"><span></span><span></span><span></span></span>
+              <span>http://127.0.0.1:8060/ · AI Worker &amp; Connection Manager</span>
+              <span>Bấm ảnh để phóng to 🔍</span>
+            </div>
+            <img src="/static/docs_assets/05-worker-manager.png" alt="Giao diện AI Worker Manager hiển thị danh sách CLI Workers, model đang chọn và hạn mức quota">
+            <figcaption><strong>Hình 3.1 — AI Worker Manager (:8060):</strong> Quản lý nhiều CLI Worker song song, xem trạng thái container, đổi model ngay trên giao diện và theo dõi hạn mức quota theo từng cửa sổ thời gian.</figcaption>
+          </figure>
+        </section>
+
+        <section class="doc-section" id="squad-seats" data-keywords="phan vai squad seats coding lead dev_1 fallback model re model manh">
+          <h2>Phân công 6 Vai trò &amp; Đội hình Squad Seats (Sprint 2B) <a class="anchor-hash" href="#ai-team/squad-seats">#</a></h2>
+          <p>Tại tab <strong>Đội ngũ AI</strong> trên <a href="/" target="_blank" rel="noopener">AI Orchestrator (:8040) ↗</a>, bạn có thể kết hợp <strong>model rẻ/nhanh làm việc chính</strong> và <strong>model mạnh làm cấp trên cứu hộ</strong> nhờ cơ chế <code>role:seat</code>:</p>
+
+          <table class="doc-table">
+            <thead>
+              <tr><th>Vai trò / Seat</th><th>Nhiệm vụ</th><th>Gợi ý chọn model tối ưu chi phí</th></tr>
+            </thead>
+            <tbody>
+              <tr><td><code>PM</code> / <code>BA</code></td><td>Tiếp nhận yêu cầu, viết PRD &amp; Acceptance Criteria</td><td>Model cân bằng (tốn rất ít lượt gọi, chạy 1 lần/dự án)</td></tr>
+              <tr><td><code>Architect</code></td><td>Thiết kế ADR, API Contract &amp; phân rã Task DAG</td><td><strong>Model mạnh</strong> (kiến trúc chuẩn giúp Coding dễ gấp 3 lần)</td></tr>
+              <tr><td><code>Coding</code> / <code>Coding:dev_1</code></td><td>Viết mã &amp; tự sửa vòng đầu trong Git Worktree</td><td>Model nhanh/rẻ hoặc CLI Worker thường</td></tr>
+              <tr><td><code>Coding:lead</code></td><td><strong>Tech Lead cứu hộ</strong> khi Dev bị stagnation hoặc chạm ngưỡng dự trữ budget</td><td><strong>Model mạnh nhất</strong> (chỉ gọi tối đa 1 lượt khi thực sự cần!)</td></tr>
+              <tr><td><code>QA</code> / <code>QA:triage</code></td><td>Kiểm thử độc lập trong Docker Sandbox &amp; phân loại lỗi</td><td>Model cân bằng / mạnh</td></tr>
+              <tr><td><code>Deploy</code></td><td>Đóng gói Dockerfile, Live Preview &amp; kích hoạt APK CI</td><td>Model nhẹ/nhanh (phần nặng đã có Deterministic Gate đảm nhiệm)</td></tr>
+            </tbody>
+          </table>
+
+          <div class="callout note">
+            <div class="callout-title">ℹ️ Cơ chế Fallback minh bạch</div>
+            <p>Mọi Squad Seat nâng cao đều là <strong>tuỳ chọn</strong>. Nếu bạn để trống <code>Coding:lead</code>, hệ thống tự động dùng chung kết nối của <code>Coding</code> và ghi rõ sự kiện <code>seat.fallback</code> trên tab Sự kiện &amp; Telemetry để bạn luôn biết chính xác model nào đã chạy.</p>
+          </div>
+
+          <figure class="doc-figure">
+            <div class="doc-figure-bar">
+              <span class="win-dots"><span></span><span></span><span></span></span>
+              <span>Tab Đội ngũ AI (:8040) · Gán vai trò &amp; Squad Seats</span>
+              <span>Bấm ảnh để phóng to 🔍</span>
+            </div>
+            <img src="/static/docs_assets/04-team-seats.png" alt="Tab Đội ngũ AI hiển thị danh sách kết nối, phân công 6 vai trò và mục Squad Seats nâng cao">
+            <figcaption><strong>Hình 3.2 — Tab Đội ngũ AI (:8040):</strong> Nút <em>Tải lại kết nối</em> đồng bộ tức thì với `:8060`; nút <em>Kiểm tra toàn bộ</em> chặn gán model chết/lỗi; mục mở rộng <em>Phân vai đội hình nâng cao (Squad Seats)</em> cho phép tách riêng <code>Coding:lead</code>.</figcaption>
+          </figure>
+        </section>
+      </article>
+
+      <!-- ==================== MODULE 4: HARNESS V3 & AN TOÀN ==================== -->
+      <article class="doc-module" data-module="harness-v3" data-title="Harness v3 &amp; An toàn" data-icon="🛡️" hidden>
+        <div class="breadcrumb"><span>Docs</span> › <strong>Harness v3 &amp; An toàn</strong></div>
+        <div class="doc-hero">
+          <h1>Kiến trúc Harness v3: Dùng kỷ luật hệ thống để bảo chứng chất lượng</h1>
+          <p>Triết lý cốt lõi: <em>"Tin cậy trước, chạy song song sau"</em>. Thay vì tin lời AI tự chấm điểm, mọi mã nguồn đều phải vượt qua các chốt chặn xác định (0-token) và môi trường Docker cô lập trước khi được phép merge vào <code>main</code>.</p>
+        </div>
+
+        <section class="doc-section" id="pre-merge-gate" data-keywords="premergegate protected paths xoa test micro gate x theirs">
+          <h2>Cổng PreMergeGate &amp; Chống gian lận verify (Gói 2A) <a class="anchor-hash" href="#harness-v3/pre-merge-gate">#</a></h2>
+          <p>Cả hai chế độ Coding (<strong>Agentic CLI</strong> và <strong>File/Patch</strong>) đều bắt buộc đi qua cùng một cổng kiểm duyệt <code>PreMergeGate</code> trước khi merge:</p>
+          <ul>
+            <li><strong>Trọng tài Verify bất khả xâm phạm:</strong> Lệnh kiểm thử bắt buộc (<code>mandatory_verify_cmds</code>) do Orchestrator nắm giữ. Nếu AI cố gửi <code>verify_commands_override</code> (ví dụ <code>echo ok</code>), lệnh bắt buộc vẫn luôn chạy sau cùng kèm kiểm tra <code>get_tree_hash</code> để phát hiện mọi lệnh tự sửa mã nguồn lúc verify.</li>
+            <li><strong>Khóa cứng đường dẫn bảo vệ (<code>DEFAULT_PROTECTED_PATHS</code>):</strong> Cấm tuyệt đối Coding sửa <code>tests_contract/*</code>, <code>tests_qa_adversarial/*</code>, <code>test/contract_*</code>, <code>pytest.ini</code>, <code>.github/*</code>.</li>
+            <li><strong>Chống xóa test để ép PASS:</strong> Đếm số test baseline (hỗ trợ Python, Dart <code>test/testWidgets/blocTest</code>, JS/TS) <em>trước khi Coding chạy</em> và chặn cứng merge nếu số test bị giảm.</li>
+            <li><strong>0-Token Micro-Gates:</strong> Bắt ngay lỗi cú pháp Python, <code>NotImplementedError / UnimplementedError</code> và file HTML rỗng/stub (<code>&lt; 180 bytes</code>) trong &lt;0.1s trước khi bật Docker.</li>
+            <li><strong>Không bao giờ ghi đè im lặng (bỏ <code>-X theirs</code>):</strong> Khi xung đột Git, hệ thống <code>git merge --abort</code> an toàn kèm <strong>Fencing Token (<code>lease_token</code>)</strong> kiểm tra quyền sở hữu ngay trước publish.</li>
+          </ul>
+        </section>
+
+        <section class="doc-section" id="budget-escalation" data-keywords="budget escalation stagnation coding lead classifier execution_id">
+          <h2>Ngân sách Task, Phân loại lỗi 0-Token &amp; Leo thang Coding:lead (Sprint 2B-1) <a class="anchor-hash" href="#harness-v3/budget-escalation">#</a></h2>
+          <p>Để model yếu/rẻ không đốt quota vào vòng lặp vô ích, Sprint 2B-1 bổ sung bộ máy điều phối 3 lớp:</p>
+          <div class="diagram-box">
+            <svg viewBox="0 0 820 175" width="820" height="175" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Sơ đồ phân loại lỗi và leo thang Coding:lead">
+              <defs>
+                <marker id="arr2" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="#4f46e5"/>
+                </marker>
+              </defs>
+              <g font-family="Inter,system-ui,sans-serif" text-anchor="middle">
+                <rect x="10" y="55" width="145" height="64" rx="10" fill="#eef2ff" stroke="#4f46e5" stroke-width="1.5"/>
+                <text x="82" y="80" font-size="11.5" font-weight="700" fill="#312e81">Verify FAIL</text>
+                <text x="82" y="99" font-size="10" fill="#4f46e5">exec_uuid worktree</text>
+
+                <line x1="155" y1="87" x2="188" y2="87" stroke="#4f46e5" stroke-width="1.8" marker-end="url(#arr2)"/>
+
+                <rect x="190" y="45" width="180" height="84" rx="10" fill="#f8fafc" stroke="#334155" stroke-width="1.5"/>
+                <text x="280" y="68" font-size="11.5" font-weight="700" fill="#0f172a">0-Token Classifier</text>
+                <text x="280" y="86" font-size="10" fill="#475569">bootstrap → collect/build</text>
+                <text x="280" y="102" font-size="10" fill="#475569">→ execute → assertions</text>
+                <text x="280" y="118" font-size="9.5" fill="#64748b">fingerprint (bỏ số dòng)</text>
+
+                <line x1="370" y1="62" x2="438" y2="34" stroke="#16a34a" stroke-width="1.8" marker-end="url(#arr2)"/>
+                <rect x="440" y="8" width="175" height="48" rx="10" fill="#ecfdf5" stroke="#16a34a" stroke-width="1.5"/>
+                <text x="527" y="29" font-size="11" font-weight="700" fill="#14532d">Dev Autofix (Rẻ)</text>
+                <text x="527" y="45" font-size="9.5" fill="#15803d">Lần 1 hoặc có tiến pha</text>
+
+                <line x1="370" y1="87" x2="438" y2="87" stroke="#d97706" stroke-width="1.8" marker-end="url(#arr2)"/>
+                <rect x="440" y="63" width="175" height="50" rx="10" fill="#fffbeb" stroke="#d97706" stroke-width="1.5"/>
+                <text x="527" y="84" font-size="11" font-weight="700" fill="#78350f">Leo thang Coding:lead</text>
+                <text x="527" y="100" font-size="9.5" fill="#b45309">Stop Dev cũ → Cứu hộ 1 lượt</text>
+
+                <line x1="370" y1="112" x2="438" y2="142" stroke="#dc2626" stroke-width="1.8" marker-end="url(#arr2)"/>
+                <rect x="440" y="121" width="175" height="46" rx="10" fill="#fef2f2" stroke="#dc2626" stroke-width="1.5"/>
+                <text x="527" y="141" font-size="11" font-weight="700" fill="#7f1d1d">Block / QA:triage</text>
+                <text x="527" y="156" font-size="9.5" fill="#b91c1c">ENV_CHECK · ORACLE · Hết budget</text>
+
+                <line x1="615" y1="88" x2="652" y2="88" stroke="#4f46e5" stroke-width="1.8" marker-end="url(#arr2)"/>
+                <rect x="654" y="55" width="156" height="64" rx="10" fill="#eef2ff" stroke="#4f46e5" stroke-width="1.5"/>
+                <text x="732" y="80" font-size="11.5" font-weight="700" fill="#312e81">PreMergeGate</text>
+                <text x="732" y="99" font-size="10" fill="#4f46e5">Merge [exec:uuid]</text>
+              </g>
+            </svg>
+          </div>
+          <ul>
+            <li><strong>Định danh bất biến <code>execution_id</code> (UUID):</strong> Mỗi lần claim sinh 1 worktree riêng <code>.worktrees/{task_id}__{exec_id}</code> và ghi trailer <code>[exec:uuid]</code> vào commit merge — kể cả manual retry cũng không bao giờ đụng worktree cũ.</li>
+            <li><strong>Dừng sạch execution trước khi bàn giao:</strong> Trước khi <code>Coding:lead</code> tiếp quản worktree (hoặc khi mất lease), Orchestrator gửi lệnh hủy đúng <code>execution_id</code> tới cả Sandbox container và subprocess trong <code>worker.py</code>.</li>
+            <li><strong>Dự trữ ngân sách cho Lead:</strong> <code>TaskBudgetTracker</code> dành sẵn 1 lượt + 25.000 token cho <code>Coding:lead</code>; mọi lần lỗi/timeout đều được ghi vào <code>lifetime_usage</code>.</li>
+          </ul>
+        </section>
+
+        <section class="doc-section" id="security-sandbox" data-keywords="bao mat docker proxy non root cap drop network none fernet">
+          <h2>Ranh giới bảo mật Docker &amp; Kho khóa <a class="anchor-hash" href="#harness-v3/security-sandbox">#</a></h2>
+          <table class="doc-table">
+            <thead>
+              <tr><th>Lớp bảo vệ</th><th>Cơ chế thực thi</th></tr>
+            </thead>
+            <tbody>
+              <tr><td><strong>Cách ly mã thực thi</strong></td><td>Mọi container Sandbox chạy non-root (<code>uid=1000</code>), <code>CapDrop: ALL</code>, <code>no-new-privileges:true</code>, giới hạn RAM &amp; PIDs.</td></tr>
+              <tr><td><strong>Kiểm thử không mạng</strong></td><td>Pha <code>run_verify</code> bắt buộc chạy <code>--network none</code> — mã do AI sinh không thể rò dữ liệu hay gọi ra ngoài.</td></tr>
+              <tr><td><strong>Docker Proxy Whitelist</strong></td><td>Container Web không gắn trực tiếp <code>/var/run/docker.sock</code> mà đi qua <code>docker-proxy</code> lọc whitelist endpoint.</td></tr>
+              <tr><td><strong>Bảo vệ Bí mật (Secrets)</strong></td><td>Mọi API Key và GitHub PAT được mã hóa bằng Fernet symmetric key (<code>data/vault.key</code> chmod <code>0600</code>), tự động che <code>[REDACTED]</code> trong lỗi.</td></tr>
+            </tbody>
+          </table>
+        </section>
+      </article>
+
+      <!-- ==================== MODULE 5: MOBILE FLUTTER & APK CI ==================== -->
+      <article class="doc-module" data-module="mobile-ci" data-title="Mobile Flutter &amp; APK CI" data-icon="📱" hidden>
+        <div class="breadcrumb"><span>Docs</span> › <strong>Mobile Flutter &amp; APK CI</strong></div>
+        <div class="doc-hero">
+          <h1>Xây dựng Ứng dụng Mobile (Flutter 3) &amp; Xưởng build Android APK</h1>
+          <p>Biên soạn mã Dart/Flutter 3, chạy thử ngay trên trình duyệt bằng <strong>Flutter Web Preview (offline Roboto font)</strong> và tự động đẩy build <strong>Android Release APK (~15–20 MB)</strong> miễn phí trên GitHub Actions với <strong>0% CPU/RAM máy cá nhân</strong>.</p>
+        </div>
+
+        <section class="doc-section" id="flutter-stack" data-keywords="flutter mobile android apk web preview sandbox-flutter">
+          <h2>Khởi tạo dự án Mobile Flutter <a class="anchor-hash" href="#mobile-ci/flutter-stack">#</a></h2>
+          <p>Khi tạo dự án mới trên <a href="/" target="_blank" rel="noopener">AI Orchestrator (:8040) ↗</a>, chọn loại sản phẩm <strong>Mobile / Desktop App</strong> (stack <code>flutter-mobile</code>):</p>
+          <ul>
+            <li>Ở đầu Giai đoạn 3 (Coding), hệ thống tự scaffold sẵn khung chuẩn Flutter 3 (gồm <code>android/</code>, <code>web/</code>, <code>pubspec.yaml</code>) từ ảnh <code>ai-orchestrator-sandbox-flutter:latest</code> đã pre-warm cache.</li>
+            <li>Coding tự động kiểm tra bằng <code>flutter analyze --no-pub --no-fatal-infos</code> và <code>flutter test --no-pub</code> hoàn toàn offline.</li>
+            <li>Ở Giai đoạn 5 (Deploy), hệ thống tự động đóng gói font <strong>Roboto TTF cục bộ</strong> vào <code>FontManifest.json</code> để bản <strong>Web Preview</strong> hiển thị tiếng Việt sắc nét 100% offline, đồng thời tự đẩy build Release APK nếu bạn đã cấu hình GitHub CI.</li>
+          </ul>
+        </section>
+
+        <section class="doc-section" id="github-pat" data-keywords="github actions ci pat token apk release build farm">
+          <h2>Cấu hình GitHub Actions Build Farm (0% CPU máy cá nhân) <a class="anchor-hash" href="#mobile-ci/github-pat">#</a></h2>
+          <p>Để tự động tạo file <code>.apk</code> cài trực tiếp lên điện thoại Android mà không làm nóng máy tính, làm đúng 3 bước sau tại <a href="http://127.0.0.1:8060/#github-ci" target="_blank" rel="noopener">Worker Manager → Tab ☁️ GitHub CI (APK) ↗</a>:</p>
+
+          <div class="steps">
+            <div class="step-card">
+              <div class="step-num">1</div>
+              <div class="step-body">
+                <h4>Tạo 1 Private Repo rỗng trên GitHub</h4>
+                <p>Tạo repo riêng tư (ví dụ <code>your-user/ai-mobile-builds</code>) để làm xưởng build chung cho mọi ứng dụng mobile.</p>
+              </div>
+            </div>
+            <div class="step-card">
+              <div class="step-num">2</div>
+              <div class="step-body">
+                <h4>Tạo Fine-grained Personal Access Token (PAT) giới hạn quyền</h4>
+                <p>Mở <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener noreferrer">GitHub Fine-grained Tokens ↗</a> → chọn <strong>Only select repositories</strong> → chỉ chọn đúng repo <code>ai-mobile-builds</code> → bật quyền <strong>Read and write</strong> cho đúng 3 mục: <code>Actions</code>, <code>Contents</code>, <code>Workflows</code>.</p>
+              </div>
+            </div>
+            <div class="step-card">
+              <div class="step-num">3</div>
+              <div class="step-body">
+                <h4>Lưu &amp; Kiểm tra kết nối trên :8060</h4>
+                <p>Nhập tên repo, dán PAT, chọn chế độ <strong>Release APK · arm64 (~15–20 MB)</strong> và bấm <strong>Lưu &amp; Kiểm tra kết nối</strong>. Khi hiện badge xanh <code>✓ Đã kết nối</code>, mọi lần Deploy Flutter sẽ tự động đẩy lên GitHub Actions và tải sẵn file <code>.apk</code> về nút <strong>Tải Android APK</strong> tại tab Hồ sơ!</p>
+              </div>
+            </div>
+          </div>
+
+          <figure class="doc-figure">
+            <div class="doc-figure-bar">
+              <span class="win-dots"><span></span><span></span><span></span></span>
+              <span>http://127.0.0.1:8060/#github-ci · Cấu hình GitHub Actions Build Farm</span>
+              <span>Bấm ảnh để phóng to 🔍</span>
+            </div>
+            <img src="/static/docs_assets/06-github-ci.png" alt="Giao diện cấu hình GitHub Actions Build Farm để tự động biên dịch file Android Release APK">
+            <figcaption><strong>Hình 5.1 — Cấu hình GitHub CI Build Farm (:8060):</strong> Token được mã hóa an toàn trong Fernet Vault cục bộ; sau mỗi đợt Deploy hoặc sửa tính năng, file APK mới nhất có gắn timestamp &amp; <code>Cache-Control: no-store</code> để không bao giờ tải nhầm bản cũ.</figcaption>
+          </figure>
+        </section>
+      </article>
+
+      <!-- ==================== MODULE 6: XỬ LÝ SỰ CỐ & FAQ ==================== -->
+      <article class="doc-module" data-module="troubleshooting" data-title="Xử lý sự cố &amp; FAQ" data-icon="🔧" hidden>
+        <div class="breadcrumb"><span>Docs</span> › <strong>Xử lý sự cố &amp; FAQ</strong></div>
+        <div class="doc-hero">
+          <h1>Xử lý sự cố thường gặp &amp; Câu hỏi nhanh (FAQ)</h1>
+          <p>Tra cứu nhanh nguyên nhân và cách khắc phục trong 30 giây cho các tình huống phổ biến khi vận hành hệ thống AI Orchestrator.</p>
+        </div>
+
+        <section class="doc-section" id="common-errors" data-keywords="loi thuong gap blocked role not assigned quota timeout">
+          <h2>Bảng tra cứu lỗi phổ biến <a class="anchor-hash" href="#troubleshooting/common-errors">#</a></h2>
+          <table class="doc-table">
+            <thead>
+              <tr><th>Thông báo / Triệu chứng</th><th>Nguyên nhân</th><th>Cách khắc phục nhanh</th></tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>Vai trò X chưa được gắn kết nối AI</code></td>
+                <td>Role chưa có worker/API hợp lệ hoặc kết nối cũ đang ở trạng thái lỗi.</td>
+                <td>Vào tab <a href="#ai-team/squad-seats">Đội ngũ AI</a> → bấm <strong>↻ Tải lại kết nối</strong> → gán kết nối xanh (<code>✓</code>) → <strong>Lưu cấu hình</strong> → quay lại Kanban bấm <strong>Chạy lại</strong>.</td>
+              </tr>
+              <tr>
+                <td><code>PreMergeGate CHẶN: protected_paths / Số lượng test giảm</code></td>
+                <td>AI Coding cố sửa file test hợp đồng hoặc xóa test để né lỗi.</td>
+                <td>Đây là cơ chế bảo vệ thành công! Kiểm tra log trên Kanban; gán model mạnh hơn cho <a href="#ai-team/squad-seats"><code>Coding:lead</code></a> rồi bấm <strong>Chạy lại</strong>.</td>
+              </tr>
+              <tr>
+                <td><code>Merge conflict khi tích hợp nhánh</code></td>
+                <td>Nhánh task xung đột với <code>main</code> (hệ thống từ chối <code>-X theirs</code> để bảo toàn code).</td>
+                <td>Bấm <strong>Chạy lại</strong> ticket để tạo worktree mới từ <code>main</code> hiện tại.</td>
+              </tr>
+              <tr>
+                <td><code>Docker Sandbox vượt quá thời gian chờ (exit 124)</code></td>
+                <td>Lệnh test bị vòng lặp vô hạn hoặc lần đầu build Flutter thiếu cache.</td>
+                <td>Kiểm tra ảnh <code>sandbox-flutter</code> đã được build chưa, xem log traceback tại tab <strong>Bảng việc</strong>.</td>
+              </tr>
+              <tr>
+                <td><code>Chữ trên Flutter Web Preview bị ô vuông</code></td>
+                <td>Trình duyệt chặn tải font từ Google Fonts khi chạy offline.</td>
+                <td>Đã tự khắc phục từ bản v3: Deploy tự nhúng font Roboto cục bộ vào <code>FontManifest.json</code> — chỉ cần bấm <strong>Ctrl+F5</strong> tải lại trang preview.</td>
+              </tr>
+            </tbody>
+          </table>
+        </section>
+
+        <section class="doc-section" id="useful-commands" data-keywords="lenh kiem tra pytest docker logs benchmark pilot">
+          <h2>Các lệnh kiểm tra &amp; chạy Benchmark Pilot <a class="anchor-hash" href="#troubleshooting/useful-commands">#</a></h2>
+          <p>Dành cho kỹ sư vận hành hoặc trình diễn hội đồng chấm đồ án:</p>
+          <div class="code-wrap">
+            <div class="code-head"><span>bash · Kiểm tra toàn bộ 81+ bài test hệ thống &amp; AST Audit</span><button type="button" class="copy-btn">Copy</button></div>
+            <pre><code>cd /data/Projects/TTCS/ai-orchestrator
+.venv/bin/pytest -q</code></pre>
+          </div>
+          <div class="code-wrap">
+            <div class="code-head"><span>bash · Kiểm tra trạng thái bộ Benchmark Pilot 10 bài (C0..C4)</span><button type="button" class="copy-btn">Copy</button></div>
+            <pre><code>.venv/bin/python -m benchmarks.run_pilot</code></pre>
+          </div>
+          <div class="code-wrap">
+            <div class="code-head"><span>bash · Xem trạng thái các container &amp; log dịch vụ web</span><button type="button" class="copy-btn">Copy</button></div>
+            <pre><code>docker compose ps
+docker compose logs --tail=80 web</code></pre>
+          </div>
+        </section>
+      </article>
+
+      <!-- Prev / Next Module Pagination -->
+      <nav class="doc-pager" id="docPager" aria-label="Điều hướng module"></nav>
+    </main>
+
+    <!-- Right Sticky On-This-Page TOC -->
+    <aside class="docs-toc" aria-label="Mục lục trang hiện tại">
+      <div class="toc-title">Trên trang này</div>
+      <ul class="toc-list" id="tocList"></ul>
+    </aside>
+  </div>
+
+  <!-- Instant Command-Palette Search Modal (Ctrl+K) -->
+  <div class="search-modal" id="searchModal" hidden role="dialog" aria-modal="true" aria-label="Tìm kiếm tài liệu">
+    <div class="search-box">
+      <div class="search-input-row">
+        <span>🔍</span>
+        <input id="searchInput" type="search" placeholder="Tìm theo chức năng, vai trò, lỗi… (VD: APK, Coding:lead, PreMergeGate)" autocomplete="off">
+        <span class="kbd">ESC</span>
+      </div>
+      <div class="search-results" id="searchResults"></div>
+    </div>
+  </div>
+
+  <!-- Screenshot Lightbox Modal -->
+  <div class="lightbox" id="lightbox" hidden role="dialog" aria-modal="true" aria-label="Phóng to ảnh minh họa">
+    <div style="text-align:center">
+      <img id="lightboxImg" src="" alt="">
+      <div class="lightbox-cap" id="lightboxCap"></div>
+    </div>
+  </div>
+
+  <script src="/static/docs.js?v=1"></script>
+</body>
+</html>

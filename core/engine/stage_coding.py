@@ -8,12 +8,14 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import json
 import re
 import time
 from pathlib import Path
 from typing import Any
 
+from ..budget_escalation import TaskBudgetTracker, classify_failure, decide_next_coding_action
 from ..contracts import (
     CodingTaskResponseEnvelope,
     parse_coding_response,
@@ -52,25 +54,44 @@ class CodingStageMixin:
             out.append(c)
         return out or ["flutter analyze --no-pub --no-fatal-infos", "flutter test --no-pub"]
 
-    async def _invoke_coding(self, *, user_prompt: str, timeout_seconds: int = 240) -> tuple[CodingTaskResponseEnvelope, dict[str, str]]:
+    async def _invoke_coding(
+        self,
+        *,
+        user_prompt: str,
+        timeout_seconds: int = 240,
+        seat: str | None = None,
+        execution_id: str = "",
+    ) -> tuple[CodingTaskResponseEnvelope, dict[str, Any]]:
         # Support test mocks that override invoke_json without overriding invoke_text
         if type(self.runner).invoke_text is RoleLLMRunner.invoke_text and type(self.runner).invoke_json is not RoleLLMRunner.invoke_json:
-            return await self.runner.invoke_json(
-                role="Coding",
-                system_prompt=CODING_SYSTEM_PROMPT,
-                user_prompt=user_prompt,
-                output_type=CodingTaskResponseEnvelope,
-                timeout_seconds=timeout_seconds,
-            )
+            sig = inspect.signature(self.runner.invoke_json)
+            kwargs: dict[str, Any] = {
+                "role": "Coding",
+                "system_prompt": CODING_SYSTEM_PROMPT,
+                "user_prompt": user_prompt,
+                "output_type": CodingTaskResponseEnvelope,
+                "timeout_seconds": timeout_seconds,
+            }
+            if "seat" in sig.parameters:
+                kwargs["seat"] = seat
+            if "execution_id" in sig.parameters:
+                kwargs["execution_id"] = execution_id
+            return await self.runner.invoke_json(**kwargs)
         last_err: Exception | None = None
         prompt = user_prompt
+        sig_text = inspect.signature(self.runner.invoke_text)
         for attempt in range(2):
-            raw_text, meta = await self.runner.invoke_text(
-                role="Coding",
-                system_prompt=CODING_SYSTEM_PROMPT,
-                user_prompt=prompt,
-                timeout_seconds=timeout_seconds,
-            )
+            kwargs_t: dict[str, Any] = {
+                "role": "Coding",
+                "system_prompt": CODING_SYSTEM_PROMPT,
+                "user_prompt": prompt,
+                "timeout_seconds": timeout_seconds,
+            }
+            if "seat" in sig_text.parameters:
+                kwargs_t["seat"] = seat
+            if "execution_id" in sig_text.parameters:
+                kwargs_t["execution_id"] = execution_id
+            raw_text, meta = await self.runner.invoke_text(**kwargs_t)
             try:
                 return parse_coding_response(raw_text), meta
             except Exception as exc:
@@ -303,6 +324,12 @@ class CodingStageMixin:
                         )
 
         allowed_files = ["*"] if is_bugfix else list(task_info.get("allowed_files") or ["*"])
+        execution_id = str(job.get("execution_id") or "")
+        budget = TaskBudgetTracker.from_dict((job.get("metrics_json") or {}).get("budget"), policy=policy)
+        active_seat = str(payload.get("seat") or "dev_1")
+        lead_used = False
+        failure_history: list[dict[str, Any]] = []
+        seat_fallback_seen = False
 
         async with self._git_lock(project_id):
             wt_dir, rel_workdir = await asyncio.to_thread(
@@ -310,6 +337,7 @@ class CodingStageMixin:
                 project_id,
                 task_id,
                 proj["name"],
+                execution_id=execution_id,
             )
             base_sha = await asyncio.to_thread(self.workspace_mgr.get_head_sha, wt_dir)
             baseline_tests = await asyncio.to_thread(self.workspace_mgr.count_test_cases, wt_dir)
@@ -472,19 +500,45 @@ class CodingStageMixin:
             return "\n".join(parts)
 
         try:
+            async def _call_agentic(*, prompt_txt: str, seat_name: str, timeout_s: int) -> tuple[str, dict[str, Any]]:
+                sig_a = inspect.signature(self.runner.invoke_agentic_workspace)
+                kw_a: dict[str, Any] = {
+                    "role": "Coding",
+                    "prompt": prompt_txt,
+                    "workdir_rel": rel_workdir,
+                    "timeout_seconds": timeout_s,
+                }
+                if "seat" in sig_a.parameters:
+                    kw_a["seat"] = seat_name
+                if "execution_id" in sig_a.parameters:
+                    kw_a["execution_id"] = execution_id
+                t0 = time.monotonic()
+                try:
+                    out_s, m_s = await self.runner.invoke_agentic_workspace(**kw_a)
+                    budget.record_attempt(
+                        calls=int(m_s.get("llm_calls") or 1),
+                        usage=m_s.get("usage"),
+                        wall_seconds=time.monotonic() - t0,
+                    )
+                    return out_s, m_s
+                except AgenticNotSupportedError:
+                    raise
+                except Exception:
+                    budget.record_attempt(calls=1, wall_seconds=time.monotonic() - t0, unknown_cost=True)
+                    raise
+
             can_try_agentic = type(self.runner) is RoleLLMRunner or bool(getattr(self.runner, "supports_agentic", False))
             if can_try_agentic:
                 self._emit_progress(
                     project_id,
                     job,
-                    f"1/5 Chế độ Agentic CLI thật trong Worktree (.worktrees/{task_id}) — AI tự đọc/sửa file & chạy test lặp nhiều bước…",
+                    f"1/5 Chế độ Agentic CLI thật trong Worktree ({rel_workdir}) — AI tự đọc/sửa file & chạy test lặp nhiều bước…",
                 )
                 try:
-                    agentic_summary, meta = await self.runner.invoke_agentic_workspace(
-                        role="Coding",
-                        prompt=_build_agentic_mission(),
-                        workdir_rel=rel_workdir,
-                        timeout_seconds=360,
+                    agentic_summary, meta = await _call_agentic(
+                        prompt_txt=_build_agentic_mission(),
+                        seat_name=active_seat,
+                        timeout_s=360,
                     )
                     agentic_mode = True
                     agentic_turns += int(meta.get("num_turns") or 1)
@@ -502,11 +556,23 @@ class CodingStageMixin:
                     agentic_mode = False
 
             if not agentic_mode:
-                self._emit_progress(project_id, job, f"1/5 Đã tạo Git Worktree cô lập (.worktrees/{task_id}) · Đang gọi AI Coding sinh mã nguồn…")
-                code_res, meta = await self._invoke_coding(
-                    user_prompt=json.dumps(context, ensure_ascii=False, indent=2),
-                    timeout_seconds=240,
-                )
+                self._emit_progress(project_id, job, f"1/5 Đã tạo Git Worktree cô lập ({rel_workdir}) · Đang gọi AI Coding sinh mã nguồn…")
+                t_call0 = time.monotonic()
+                try:
+                    code_res, meta = await self._invoke_coding(
+                        user_prompt=json.dumps(context, ensure_ascii=False, indent=2),
+                        timeout_seconds=240,
+                        seat=active_seat,
+                        execution_id=execution_id,
+                    )
+                    budget.record_attempt(
+                        calls=int(meta.get("llm_calls") or 1),
+                        usage=meta.get("usage"),
+                        wall_seconds=time.monotonic() - t_call0,
+                    )
+                except Exception:
+                    budget.record_attempt(calls=1, wall_seconds=time.monotonic() - t_call0, unknown_cost=True)
+                    raise
                 acc_usage = _merge_usage(acc_usage, meta.get("usage"))
                 llm_calls += int(meta.get("llm_calls") or 1)
 
@@ -567,14 +633,17 @@ class CodingStageMixin:
             async def _execute_verify(cmds: list[str]) -> dict[str, Any]:
                 has_custom_override = cmds != mandatory_verify_cmds
                 tree_before = await asyncio.to_thread(self.workspace_mgr.get_tree_hash, wt_dir) if has_custom_override else ""
-                res = await asyncio.to_thread(
-                    self.sandbox.run_verify,
-                    project_id=project_id,
-                    workdir_rel=rel_workdir,
-                    commands=cmds,
-                    timeout_seconds=verify_timeout,
-                    image=stack_spec.sandbox_image,
-                )
+                sig_v = inspect.signature(self.sandbox.run_verify)
+                kw_v: dict[str, Any] = {
+                    "project_id": project_id,
+                    "workdir_rel": rel_workdir,
+                    "commands": cmds,
+                    "timeout_seconds": verify_timeout,
+                    "image": stack_spec.sandbox_image,
+                }
+                if "execution_id" in sig_v.parameters:
+                    kw_v["execution_id"] = execution_id
+                res = await asyncio.to_thread(self.sandbox.run_verify, **kw_v)
                 if has_custom_override and res.get("ok"):
                     tree_after = await asyncio.to_thread(self.workspace_mgr.get_tree_hash, wt_dir)
                     if tree_before != tree_after:
@@ -610,62 +679,146 @@ class CodingStageMixin:
                 )
                 sandbox_res = await _execute_verify(verify_cmds)
 
-            # Policy-bounded multi-round auto-fix (Agentic OR Targeted Patch) + Stagnation Guard + Anti-Test-Weakening Guard
-            prev_err_sig = ""
+            # Sprint 2B-1: 0-Token Failure Classifier + Ordered-Stage Escalation State Machine (Dev -> Coding:lead)
             weakening_warning = ""
             all_extra_patch_files: set[str] = set()
-            for fix_round in range(1, max_autofix + 1):
+            cheap_rounds_used = 0
+            micro_gate_fails = 1 if not micro_gate["ok"] else 0
+            escalation_stop_reason = ""
+            max_total_recovery = max_autofix + 1  # allows up to max_autofix cheap rounds + 1 Coding:lead rescue turn
+
+            for fix_round in range(1, max_total_recovery + 1):
                 if sandbox_res["ok"]:
                     break
-                cur_err_sig = (sandbox_res["logs"] or "").strip()[-400:]
-                if fix_round > 1 and cur_err_sig and cur_err_sig == prev_err_sig:
-                    self._emit_progress(
-                        project_id,
-                        job,
-                        f"4/5 Stagnation Guard: lỗi lặp lại y hệt ở vòng tự sửa {fix_round}/{max_autofix} — dừng sớm tránh tốn quota.",
-                    )
-                    break
-                prev_err_sig = cur_err_sig
-                autofix_rounds_used = fix_round
 
+                cls = classify_failure(
+                    int(sandbox_res.get("exit_code") or 1),
+                    str(sandbox_res.get("logs") or ""),
+                    commands=verify_cmds,
+                )
+                decision = decide_next_coding_action(
+                    current_cls=cls,
+                    history=failure_history,
+                    budget=budget,
+                    lead_used=lead_used,
+                    max_cheap_autofix=max_autofix,
+                    cheap_rounds_used=cheap_rounds_used,
+                    micro_gate_repeated=micro_gate_fails >= 2,
+                )
+                failure_history.append(cls)
+                action = decision["action"]
+
+                if action in ("block", "block_budget", "block_env", "block_spec", "triage"):
+                    escalation_stop_reason = decision["reason"]
+                    self.store.add_event(
+                        project_id,
+                        "Coding",
+                        "coding.escalation_stopped",
+                        f"Dừng vòng tự sửa ({action}): {escalation_stop_reason}",
+                        {
+                            "job_id": job["id"],
+                            "task_id": task_id,
+                            "execution_id": execution_id,
+                            "action": action,
+                            "classification": cls,
+                            "budget": budget.to_dict(),
+                        },
+                    )
+                    self._emit_progress(project_id, job, f"4/5 {escalation_stop_reason}")
+                    break
+
+                if action == "escalate_lead":
+                    # Stop & confirm previous Dev execution before handing off worktree ownership to Coding:lead
+                    if execution_id and hasattr(self.sandbox, "cancel_execution"):
+                        await asyncio.to_thread(self.sandbox.cancel_execution, execution_id)
+                    if execution_id and hasattr(self.runner, "cancel_execution"):
+                        await self.runner.cancel_execution(role="Coding", seat=active_seat, execution_id=execution_id)
+                    active_seat = "lead"
+                    lead_used = True
+                    lead_seat_info: dict[str, Any] = {}
+                    if hasattr(self.runner, "resolve_seat"):
+                        _, lead_seat_info = self.runner.resolve_seat("Coding", "lead")
+                        if lead_seat_info.get("is_fallback"):
+                            seat_fallback_seen = True
+                            self.store.add_event(
+                                project_id,
+                                "Coding",
+                                "seat.fallback",
+                                "Coding:lead chưa được gán kết nối riêng — đang dùng cùng connection với Coding (không phải model mạnh hơn).",
+                                {"job_id": job["id"], "seat": lead_seat_info},
+                            )
+                    self.store.add_event(
+                        project_id,
+                        "Coding",
+                        "coding.escalated_to_lead",
+                        f"Leo thang {task_id} sang Coding:lead: {decision['reason']}",
+                        {
+                            "job_id": job["id"],
+                            "task_id": task_id,
+                            "execution_id": execution_id,
+                            "classification": cls,
+                            "seat": lead_seat_info,
+                            "budget": budget.to_dict(),
+                        },
+                    )
+                else:
+                    cheap_rounds_used += 1
+
+                autofix_rounds_used = fix_round
                 err_slice = await asyncio.to_thread(slice_sandbox_error, sandbox_res["logs"], wt_dir)
                 distilled_err = distill_failure_summary(
                     sandbox_res["logs"], exit_code=sandbox_res["exit_code"], commands=verify_cmds
                 )
+                seat_badge = "Coding:lead (Cứu hộ)" if active_seat == "lead" else f"Coding:{active_seat}"
                 self._emit_progress(
                     project_id,
                     job,
-                    f"4/5 Docker Sandbox báo lỗi (exit {sandbox_res['exit_code']}) — tự sửa {'Agentic CLI' if agentic_mode else 'Targeted Patch'} vòng {fix_round}/{max_autofix}…",
+                    f"4/5 [{cls['stage']}/{cls['category']}] {seat_badge} sửa lỗi vòng {fix_round}/{max_total_recovery}…",
                     distilled_err + "\n\n" + err_slice["compact_text"],
                 )
                 self.store.add_event(
                     project_id,
                     "Coding",
                     "coding.sandbox_retry",
-                    f"Docker Sandbox báo lỗi ở {task_id} (exit {sandbox_res['exit_code']}) — Coding tự sửa vòng {fix_round}/{max_autofix}",
-                    {"job_id": job["id"], "task_id": job["task_id"], "round": fix_round, "exit_code": sandbox_res["exit_code"], "logs": distilled_err + "\n" + err_slice["compact_text"][:1600]},
+                    f"Sandbox báo lỗi ở {task_id} ({cls['route']}/{cls['stage']}) — {seat_badge} sửa vòng {fix_round}",
+                    {
+                        "job_id": job["id"],
+                        "task_id": job["task_id"],
+                        "execution_id": execution_id,
+                        "seat": active_seat,
+                        "round": fix_round,
+                        "exit_code": sandbox_res["exit_code"],
+                        "classification": cls,
+                        "logs": distilled_err + "\n" + err_slice["compact_text"][:1600],
+                    },
                 )
 
                 if agentic_mode:
                     fix_note = (
-                        f"Lệnh verify chính thức (`{' && '.join(verify_cmds)}`) bị FAIL với exit_code={sandbox_res['exit_code']}.\n"
+                        f"Lệnh verify chính thức (`{' && '.join(verify_cmds)}`) bị FAIL với exit_code={sandbox_res['exit_code']} "
+                        f"[{cls['route']} · pha={cls['stage']} · {cls['fingerprint']}].\n"
                         f"{err_slice['compact_text']}\n\n"
                         "Hãy đọc file lỗi trong thư mục hiện tại, sửa tận gốc nguyên nhân và tự chạy lại lệnh verify cho tới khi PASS 100%. "
                         "NGHIÊM CẤM xóa test, làm yếu assertion hoặc chạm vào `tests_contract/`!"
                         + (f"\nCẢNH BÁO: {weakening_warning}" if weakening_warning else "")
                     )
-                    fix_summary, meta = await self.runner.invoke_agentic_workspace(
-                        role="Coding",
-                        prompt=_build_agentic_mission(fix_note),
-                        workdir_rel=rel_workdir,
-                        timeout_seconds=300,
-                    )
-                    agentic_turns += int(meta.get("num_turns") or 1)
-                    acc_usage = _merge_usage(acc_usage, meta.get("usage"))
-                    llm_calls += int(meta.get("llm_calls") or 1)
-                    code_res = CodingTaskResponseEnvelope(summary=fix_summary[:1500])
-                    applied_any = True
-                else:
+                    try:
+                        fix_summary, meta = await _call_agentic(
+                            prompt_txt=_build_agentic_mission(fix_note),
+                            seat_name=active_seat,
+                            timeout_s=300,
+                        )
+                        agentic_turns += int(meta.get("num_turns") or 1)
+                        acc_usage = _merge_usage(acc_usage, meta.get("usage"))
+                        llm_calls += int(meta.get("llm_calls") or 1)
+                        code_res = CodingTaskResponseEnvelope(summary=fix_summary[:1500])
+                        applied_any = True
+                    except AgenticNotSupportedError:
+                        # Lead seat may be an API model (e.g. Claude/OpenAI API) while Dev was CLI! Fall back cleanly to Patch mode.
+                        agentic_mode = False
+                        applied_any = False
+
+                if not agentic_mode:
                     live_tree = await asyncio.to_thread(self.workspace_mgr.list_dir_files, wt_dir)
                     changed_live = await asyncio.to_thread(self.workspace_mgr.get_changed_files_since, wt_dir, base_sha)
                     raw_extra = self._extract_traceback_files(sandbox_res["logs"], live_tree)
@@ -697,6 +850,8 @@ class CodingStageMixin:
                         "previous_summary": code_res.summary,
                         "previous_written_files": [f.path for f in code_res.files_to_write],
                         "autofix_round": fix_round,
+                        "active_seat": active_seat,
+                        "failure_classification": cls,
                         "extra_patchable_files_from_traceback": extra_patch_files,
                         "sandbox_failure": {
                             "commands": verify_cmds,
@@ -711,10 +866,22 @@ class CodingStageMixin:
                             + (f"\nCẢNH BÁO: {weakening_warning}" if weakening_warning else "")
                         ),
                     }
-                    fix_res, meta = await self._invoke_coding(
-                        user_prompt=json.dumps(fix_context, ensure_ascii=False, indent=2),
-                        timeout_seconds=240,
-                    )
+                    t_fix0 = time.monotonic()
+                    try:
+                        fix_res, meta = await self._invoke_coding(
+                            user_prompt=json.dumps(fix_context, ensure_ascii=False, indent=2),
+                            timeout_seconds=240,
+                            seat=active_seat,
+                            execution_id=execution_id,
+                        )
+                        budget.record_attempt(
+                            calls=int(meta.get("llm_calls") or 1),
+                            usage=meta.get("usage"),
+                            wall_seconds=time.monotonic() - t_fix0,
+                        )
+                    except Exception:
+                        budget.record_attempt(calls=1, wall_seconds=time.monotonic() - t_fix0, unknown_cost=True)
+                        raise
                     acc_usage = _merge_usage(acc_usage, meta.get("usage"))
                     llm_calls += int(meta.get("llm_calls") or 1)
                     applied_any = False
@@ -768,6 +935,7 @@ class CodingStageMixin:
                         supports_python=stack_spec.supports_python,
                     )
                     if not fix_mg["ok"]:
+                        micro_gate_fails += 1
                         sandbox_res = {
                             "ok": False,
                             "exit_code": 2,
@@ -779,16 +947,17 @@ class CodingStageMixin:
                         self._emit_progress(
                             project_id,
                             job,
-                            f"4.5/5 Đã áp dụng bản sửa vòng {fix_round}/{max_autofix} — chạy lại Docker Sandbox verify…",
+                            f"4.5/5 Đã áp dụng bản sửa ({seat_badge}) — chạy lại Docker Sandbox verify…",
                         )
                         sandbox_res = await _execute_verify(verify_cmds)
                 else:
                     break
 
             if not sandbox_res["ok"]:
-                self._emit_progress(project_id, job, f"Verify thất bại (exit {sandbox_res['exit_code']})", sandbox_res["logs"][-4000:])
+                extra_stop = f" [{escalation_stop_reason}]" if escalation_stop_reason else ""
+                self._emit_progress(project_id, job, f"Verify thất bại (exit {sandbox_res['exit_code']}){extra_stop}", sandbox_res["logs"][-4000:])
                 raise RuntimeError(
-                    f"Docker Sandbox verify thất bại cho {task_id} (exit {sandbox_res['exit_code']}):\n{sandbox_res['logs'][-1500:]}"
+                    f"Docker Sandbox verify thất bại cho {task_id} (exit {sandbox_res['exit_code']}){extra_stop}:\n{sandbox_res['logs'][-1500:]}"
                 )
 
             # Unified PreMergeGate (enforced identically for BOTH Agentic CLI and File/Patch paths)
@@ -867,9 +1036,23 @@ class CodingStageMixin:
                     project_id,
                     task_id,
                     f"{task_id}: {code_res.summary[:90]}",
+                    execution_id=execution_id,
                 )
         except Exception:
-            await asyncio.to_thread(self.workspace_mgr.cleanup_worktree, project_id, task_id)
+            try:
+                self.store.update_job_metrics(
+                    job["id"],
+                    {
+                        "budget": budget.to_dict(),
+                        "execution_id": execution_id,
+                        "escalated_to_lead": lead_used,
+                        "seat_fallback": seat_fallback_seen,
+                        "failure_classifications": failure_history[-6:],
+                    },
+                )
+            except Exception:
+                pass
+            await asyncio.to_thread(self.workspace_mgr.cleanup_worktree, project_id, task_id, execution_id=execution_id)
             raise
 
         elapsed = round(time.monotonic() - started, 1)
@@ -1008,7 +1191,15 @@ class CodingStageMixin:
                 meta,
                 elapsed,
                 usage_override=acc_usage,
-                extra={"llm_calls": llm_calls, "autofix_rounds": autofix_rounds_used, "patches_applied": patches_applied_total},
+                extra={
+                    "llm_calls": llm_calls,
+                    "autofix_rounds": autofix_rounds_used,
+                    "patches_applied": patches_applied_total,
+                    "execution_id": execution_id,
+                    "escalated_to_lead": lead_used,
+                    "seat_fallback": seat_fallback_seen,
+                    "budget": budget.to_dict(),
+                },
             ),
             lease_token=job.get("lease_token"),
         )

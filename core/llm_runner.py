@@ -166,6 +166,83 @@ class RoleLLMRunner:
             self._conn_locks[conn_key] = lock
         return lock
 
+    def resolve_seat(self, role: str, seat: str | None = None) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+        """
+        Resolve `(role, seat)` with transparent fallback:
+        `f"{role}:{seat}"` -> base `role`.
+        Always returns explicit fallback metadata so UI & telemetry never confuse fallback with true escalation.
+        """
+        resolver = getattr(self, "resolve_role_connection", None)
+        if not callable(resolver):
+            return None, {
+                "requested_seat": f"{role}:{seat}" if seat else role,
+                "resolved_seat": "",
+                "is_fallback": bool(seat),
+                "distinct_from_base_role": False,
+                "connection_id": "",
+            }
+        seat_clean = (seat or "").strip()
+        if seat_clean:
+            seat_key = f"{role}:{seat_clean}"
+            seat_conn = resolver(seat_key)
+            base_conn = resolver(role)
+            if seat_conn:
+                base_id = (base_conn or {}).get("id") or (base_conn or {}).get("name") or ""
+                seat_id = seat_conn.get("id") or seat_conn.get("name") or ""
+                distinct = bool(seat_id and seat_id != base_id)
+                return seat_conn, {
+                    "requested_seat": seat_key,
+                    "resolved_seat": seat_key,
+                    "is_fallback": False,
+                    "distinct_from_base_role": distinct,
+                    "connection_id": seat_id,
+                }
+            if base_conn:
+                base_id = base_conn.get("id") or base_conn.get("name") or ""
+                return base_conn, {
+                    "requested_seat": seat_key,
+                    "resolved_seat": role,
+                    "is_fallback": True,
+                    "distinct_from_base_role": False,
+                    "connection_id": base_id,
+                }
+            return None, {
+                "requested_seat": seat_key,
+                "resolved_seat": "",
+                "is_fallback": True,
+                "distinct_from_base_role": False,
+                "connection_id": "",
+            }
+        base_conn = resolver(role)
+        base_id = (base_conn or {}).get("id") or (base_conn or {}).get("name") or ""
+        return base_conn, {
+            "requested_seat": role,
+            "resolved_seat": role if base_conn else "",
+            "is_fallback": False,
+            "distinct_from_base_role": False,
+            "connection_id": base_id,
+        }
+
+    async def cancel_execution(self, *, role: str, seat: str | None = None, execution_id: str = "") -> bool:
+        """Ask the managed worker controlling `(role, seat)` to stop & confirm termination of `execution_id`."""
+        if not execution_id:
+            return True
+        conn, _ = self.resolve_seat(role, seat)
+        if not conn or conn.get("provider") != "managed":
+            return True
+        endpoint = conn.get("endpoint") or ""
+        if not endpoint:
+            return True
+        manager_url = os.environ.get("WORKER_MANAGER_URL", "http://127.0.0.1:8060").rstrip("/")
+        try:
+            async with httpx.AsyncClient(timeout=12) as http:
+                res = await http.post(f"{manager_url}/api/workers/{endpoint}/cancel/{execution_id}")
+                if res.status_code == 200:
+                    return bool(res.json().get("stopped", True))
+                return False
+        except Exception:
+            return False
+
     async def invoke_json(
         self,
         *,
@@ -174,11 +251,13 @@ class RoleLLMRunner:
         user_prompt: str,
         output_type: type[T],
         timeout_seconds: int = 180,
-    ) -> tuple[T, dict[str, str]]:
-        conn = self.resolve_role_connection(role)
+        seat: str | None = None,
+        execution_id: str = "",
+    ) -> tuple[T, dict[str, Any]]:
+        conn, seat_meta = self.resolve_seat(role, seat)
         if not conn:
             raise RoleNotAssignedError(
-                f"Vai trò {role} chưa được gắn kết nối AI. Hãy vào tab Đội ngũ AI để gán kết nối (API hoặc Worker) cho {role}."
+                f"Vai trò {seat_meta['requested_seat']} chưa được gắn kết nối AI. Hãy vào tab Đội ngũ AI để gán kết nối (API hoặc Worker) cho {role}."
             )
 
         provider = conn["provider"]
@@ -189,7 +268,7 @@ class RoleLLMRunner:
         lock_key = str(conn.get("worker_id") or conn.get("id") or conn_name)
 
         async with self._lock_for(lock_key):
-            return await self._invoke_json_locked(
+            parsed, meta = await self._invoke_json_locked(
                 role=role,
                 provider=provider,
                 model=model,
@@ -201,7 +280,10 @@ class RoleLLMRunner:
                 user_prompt=user_prompt,
                 output_type=output_type,
                 timeout_seconds=timeout_seconds,
+                execution_id=execution_id,
             )
+            meta["seat"] = seat_meta
+            return parsed, meta
 
     async def _invoke_json_locked(
         self,
@@ -217,7 +299,8 @@ class RoleLLMRunner:
         user_prompt: str,
         output_type: type[T],
         timeout_seconds: int,
-    ) -> tuple[T, dict[str, str]]:
+        execution_id: str = "",
+    ) -> tuple[T, dict[str, Any]]:
 
         repair_note = ""
         last_error: Exception | None = None
@@ -230,7 +313,7 @@ class RoleLLMRunner:
                     async with httpx.AsyncClient(timeout=timeout_seconds + 25) as http:
                         res = await http.post(
                             f"{manager_url}/api/workers/{endpoint}/run",
-                            json={"prompt": full_prompt, "timeout_seconds": timeout_seconds},
+                            json={"prompt": full_prompt, "timeout_seconds": timeout_seconds, "execution_id": execution_id},
                         )
                         if res.status_code != 200:
                             try:
@@ -289,12 +372,14 @@ class RoleLLMRunner:
         system_prompt: str,
         user_prompt: str,
         timeout_seconds: int = 240,
-    ) -> tuple[str, dict[str, str]]:
+        seat: str | None = None,
+        execution_id: str = "",
+    ) -> tuple[str, dict[str, Any]]:
         """Execute a raw text completion (used for delimiter-based multi-file coding outputs)."""
-        conn = self.resolve_role_connection(role)
+        conn, seat_meta = self.resolve_seat(role, seat)
         if not conn:
             raise RoleNotAssignedError(
-                f"Vai trò {role} chưa được gắn kết nối AI. Hãy vào tab Đội ngũ AI để gán kết nối (API hoặc Worker) cho {role}."
+                f"Vai trò {seat_meta['requested_seat']} chưa được gắn kết nối AI. Hãy vào tab Đội ngũ AI để gán kết nối (API hoặc Worker) cho {role}."
             )
 
         provider = conn["provider"]
@@ -320,7 +405,7 @@ class RoleLLMRunner:
                     async with httpx.AsyncClient(timeout=timeout_seconds + 25) as http:
                         res = await http.post(
                             f"{manager_url}/api/workers/{endpoint}/run",
-                            json={"prompt": full_prompt, "timeout_seconds": timeout_seconds},
+                            json={"prompt": full_prompt, "timeout_seconds": timeout_seconds, "execution_id": execution_id},
                         )
                         if res.status_code != 200:
                             try:
@@ -356,6 +441,7 @@ class RoleLLMRunner:
                         "model": used_model,
                         "usage": acc_usage,
                         "llm_calls": attempt + 1,
+                        "seat": seat_meta,
                     }
             raise ValueError("Model trả về nội dung rỗng")
 
@@ -366,12 +452,14 @@ class RoleLLMRunner:
         prompt: str,
         workdir_rel: str,
         timeout_seconds: int = 360,
+        seat: str | None = None,
+        execution_id: str = "",
     ) -> tuple[str, dict[str, Any]]:
         """Run a real multi-turn Agentic CLI coding session directly inside an isolated Docker worktree."""
-        conn = self.resolve_role_connection(role)
+        conn, seat_meta = self.resolve_seat(role, seat)
         if not conn:
             raise RoleNotAssignedError(
-                f"Vai trò {role} chưa được gắn kết nối AI. Hãy vào tab Đội ngũ AI để gán kết nối (API hoặc Worker) cho {role}."
+                f"Vai trò {seat_meta['requested_seat']} chưa được gắn kết nối AI. Hãy vào tab Đội ngũ AI để gán kết nối (API hoặc Worker) cho {role}."
             )
         provider = conn["provider"]
         if provider != "managed":
@@ -391,6 +479,7 @@ class RoleLLMRunner:
                         "prompt": prompt,
                         "workdir_rel": workdir_rel,
                         "timeout_seconds": timeout_seconds,
+                        "execution_id": execution_id,
                     },
                 )
                 if res.status_code in (404, 501):
@@ -413,4 +502,5 @@ class RoleLLMRunner:
                 "llm_calls": 1,
                 "num_turns": int(body.get("num_turns") or 1),
                 "mode": "agentic_workspace",
+                "seat": seat_meta,
             }

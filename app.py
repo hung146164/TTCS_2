@@ -32,6 +32,17 @@ if not KEY.exists():
         stream.write(Fernet.generate_key())
 vault = Fernet(KEY.read_bytes())
 ROLES = ['PM', 'BA', 'Architect', 'Coding', 'QA', 'Deploy']
+SQUAD_SEATS = [
+    'BA:challenger',
+    'Architect:auditor',
+    'Coding:dev_1',
+    'Coding:dev_2',
+    'Coding:lead',
+    'Coding:reviewer',
+    'QA:triage',
+    'Deploy:reviewer',
+]
+ALLOWED_ASSIGNMENT_KEYS = set(ROLES) | set(SQUAD_SEATS)
 CATALOG = [
     dict(id='managed', name='Docker Worker đã tạo', mode='cli', model='', url='', guide='Mở AI Worker Manager để tạo worker và đăng nhập, sau đó chọn worker tại đây.', link='http://127.0.0.1:8060/'),
     dict(id='groq', name='Groq API', mode='api', model='', url='https://api.groq.com/openai/v1', guide='Tạo key tại Groq Console, nhập key rồi tải danh sách model. Free tier có quota theo model; xem Limits trong Console. Chọn model sinh văn bản để dùng cho agent.', link='https://console.groq.com/keys'),
@@ -77,7 +88,12 @@ async def lifespan(_app: FastAPI):
     finally:
         await orchestration_engine.stop()
 
-app = FastAPI(title='AI Orchestrator · AI Management', lifespan=lifespan)
+app = FastAPI(
+    title='AI Orchestrator · AI Management',
+    lifespan=lifespan,
+    docs_url='/api/docs',
+    redoc_url='/api/redoc',
+)
 app.include_router(create_workspace_router(core_store, orchestration_engine))
 if (ROOT / 'web').is_dir():
     app.mount('/static', StaticFiles(directory=ROOT / 'web'), name='static')
@@ -162,6 +178,16 @@ def index():
         target = ROOT / 'index.html'
     return FileResponse(target, headers={'Cache-Control': 'no-store'})
 
+
+@app.get('/docs')
+@app.get('/guide')
+def user_docs_portal():
+    target = ROOT / 'web/docs.html'
+    if not target.is_file():
+        raise HTTPException(404, 'Trang tài liệu hướng dẫn chưa được tạo.')
+    return FileResponse(target, headers={'Cache-Control': 'no-store'})
+
+
 @app.get('/api/state')
 def state():
     catalog = [dict(item) for item in CATALOG]
@@ -178,6 +204,7 @@ def state():
             catalog=catalog,
             manager_url=os.environ.get('WORKER_MANAGER_PUBLIC_URL','http://127.0.0.1:8060/'),
             roles=ROLES,
+            seats=SQUAD_SEATS,
             connections=[public(r) for r in db.execute('SELECT * FROM connections')],
             assignments=dict(db.execute('SELECT role,connection_id FROM roles').fetchall()),
             github_ci=github_ci_store.get_public_config(),
@@ -279,12 +306,12 @@ class BatchRoleAssignments(BaseModel):
 
 @app.put('/api/roles')
 def assign_roles_batch(body: BatchRoleAssignments):
-    """Save all 6 role assignments atomically, blocking dead/error connections."""
+    """Save role & optional squad seat assignments atomically, blocking dead/error connections."""
     with connect() as db:
         conns = {r['id']: dict(r) for r in db.execute('SELECT * FROM connections')}
         for role, cid in body.assignments.items():
-            if role not in ROLES:
-                raise HTTPException(422, f'Vai trò không hợp lệ: {role}')
+            if role not in ALLOWED_ASSIGNMENT_KEYS:
+                raise HTTPException(422, f'Vai trò / Seat không hợp lệ: {role}')
             clean_cid = (cid or '').strip()
             if not clean_cid:
                 continue
@@ -296,7 +323,7 @@ def assign_roles_batch(body: BatchRoleAssignments):
                     409,
                     f"Không thể gắn kết nối đang lỗi/ngưng hoạt động ({row['name']}) cho vai trò {role}. Hãy kiểm tra lại hoặc chọn kết nối khác.",
                 )
-        for role in ROLES:
+        for role in [*ROLES, *SQUAD_SEATS]:
             if role not in body.assignments:
                 continue
             clean_cid = (body.assignments.get(role) or '').strip()

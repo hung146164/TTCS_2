@@ -131,15 +131,30 @@ class ProjectWorkspaceManager:
             _run_git(repo, ["commit", "-m", "chore: initialize isolated project workspace"])
         return repo
 
-    def create_task_worktree(self, project_id: str, task_id: str, project_name: str = "") -> tuple[Path, str]:
-        repo = self.ensure_repo(project_id, project_name=project_name)
+    @staticmethod
+    def _worktree_key(task_id: str, execution_id: str = "") -> str:
         safe_tid = _safe_segment(task_id)
+        if execution_id:
+            exec_short = _safe_segment(execution_id)[:12]
+            return f"{safe_tid}__{exec_short}"
+        return safe_tid
+
+    def create_task_worktree(
+        self,
+        project_id: str,
+        task_id: str,
+        project_name: str = "",
+        *,
+        execution_id: str = "",
+    ) -> tuple[Path, str]:
+        repo = self.ensure_repo(project_id, project_name=project_name)
+        wt_key = self._worktree_key(task_id, execution_id)
         wt_root = repo / ".worktrees"
         wt_root.mkdir(parents=True, exist_ok=True)
-        wt_dir = wt_root / safe_tid
-        branch = f"task/{safe_tid}"
+        wt_dir = wt_root / wt_key
+        branch = f"task/{wt_key}"
 
-        # Clean up any leftover worktree/branch from a previous retry
+        # Clean up any leftover worktree/branch for this exact execution key
         _run_git(repo, ["worktree", "prune"], check=False)
         if wt_dir.exists():
             _run_git(repo, ["worktree", "remove", "--force", str(wt_dir)], check=False)
@@ -147,7 +162,7 @@ class ProjectWorkspaceManager:
         _run_git(repo, ["branch", "-D", branch], check=False)
 
         _run_git(repo, ["worktree", "add", "-b", branch, str(wt_dir), "main"])
-        rel_workdir = f"{_safe_segment(project_id)}/.worktrees/{safe_tid}"
+        rel_workdir = f"{_safe_segment(project_id)}/.worktrees/{wt_key}"
         return wt_dir, rel_workdir
 
     def apply_changes(
@@ -360,14 +375,21 @@ class ProjectWorkspaceManager:
                     changed.add(entry)
         return sorted(changed)
 
-    def find_task_merge_commit(self, project_id: str, task_id: str) -> str | None:
-        """Check if `main` already has a merge commit for `task_id` (used for Git-DB crash recovery)."""
+    def find_task_merge_commit(self, project_id: str, task_id: str, *, execution_id: str = "") -> str | None:
+        """Check if `main` already has a merge commit for `(task_id, execution_id)` (Git-DB crash recovery)."""
         repo = self.project_dir(project_id)
         if not (repo / ".git").exists():
             return None
-        res = _run_git(repo, ["log", "main", "-n", "30", "--format=%h %s"], check=False)
+        res = _run_git(repo, ["log", "main", "-n", "60", "--format=%h %s"], check=False)
+        lines = (res.stdout or "").splitlines()
+        if execution_id:
+            exec_needle = f"[exec:{execution_id}]"
+            for line in lines:
+                if exec_needle in line:
+                    return line.split(" ", 1)[0].strip()
+            return None
         needle = f"merge({task_id}):"
-        for line in (res.stdout or "").splitlines():
+        for line in lines:
             if needle in line:
                 return line.split(" ", 1)[0].strip()
         return None
@@ -406,16 +428,19 @@ class ProjectWorkspaceManager:
         project_id: str,
         task_id: str,
         commit_message: str,
+        *,
+        execution_id: str = "",
     ) -> dict[str, Any]:
         repo = self.project_dir(project_id)
-        safe_tid = _safe_segment(task_id)
-        wt_dir = repo / ".worktrees" / safe_tid
-        branch = f"task/{safe_tid}"
+        wt_key = self._worktree_key(task_id, execution_id)
+        wt_dir = repo / ".worktrees" / wt_key
+        branch = f"task/{wt_key}"
+        exec_trailer = f" [exec:{execution_id}]" if execution_id else ""
 
         _run_git(wt_dir, ["add", "-A"])
         status = _run_git(wt_dir, ["status", "--porcelain"]).stdout.strip()
         if status:
-            _run_git(wt_dir, ["commit", "-m", commit_message])
+            _run_git(wt_dir, ["commit", "-m", f"{commit_message}{exec_trailer}"])
         ahead = _run_git(repo, ["rev-list", "--count", f"main..{branch}"], check=False).stdout.strip()
         has_commits = int(ahead or "0") > 0
         changed_files = [
@@ -427,7 +452,11 @@ class ProjectWorkspaceManager:
 
         if has_commits:
             _run_git(repo, ["checkout", "main"])
-            merge = _run_git(repo, ["merge", "--no-ff", branch, "-m", f"merge({task_id}): {commit_message}"], check=False)
+            merge = _run_git(
+                repo,
+                ["merge", "--no-ff", branch, "-m", f"merge({task_id}): {commit_message}{exec_trailer}"],
+                check=False,
+            )
             if merge.returncode != 0:
                 conflict_detail = (merge.stdout or merge.stderr or "").strip()[:500]
                 _run_git(repo, ["merge", "--abort"], check=False)
@@ -436,7 +465,7 @@ class ProjectWorkspaceManager:
                 )
 
         commit_sha = _run_git(repo, ["rev-parse", "--short", "HEAD"]).stdout.strip()
-        self.cleanup_worktree(project_id, task_id)
+        self.cleanup_worktree(project_id, task_id, execution_id=execution_id)
         return {
             "commit_sha": commit_sha,
             "changed_files": changed_files,
@@ -444,11 +473,11 @@ class ProjectWorkspaceManager:
             "file_tree": self.list_files(project_id),
         }
 
-    def cleanup_worktree(self, project_id: str, task_id: str) -> None:
+    def cleanup_worktree(self, project_id: str, task_id: str, *, execution_id: str = "") -> None:
         repo = self.project_dir(project_id)
-        safe_tid = _safe_segment(task_id)
-        wt_dir = repo / ".worktrees" / safe_tid
-        branch = f"task/{safe_tid}"
+        wt_key = self._worktree_key(task_id, execution_id)
+        wt_dir = repo / ".worktrees" / wt_key
+        branch = f"task/{wt_key}"
         if (repo / ".git").exists():
             _run_git(repo, ["worktree", "remove", "--force", str(wt_dir)], check=False)
             _run_git(repo, ["worktree", "prune"], check=False)

@@ -1,0 +1,158 @@
+{
+  "suite_id": "pilot_v1",
+  "version": "1.0.0",
+  "description": "10-task fixed benchmark pilot (4 Python/FastAPI, 3 Node/JS, 3 Flutter/Dart) with isolated hidden oracles stored strictly outside agent workspaces.",
+  "configs": {
+    "C0": {"name": "solo_weak", "escalation": false, "paired_review": false, "parallel_2dev": false, "seat": "dev_1"},
+    "C1": {"name": "solo_strong", "escalation": false, "paired_review": false, "parallel_2dev": false, "seat": "lead"},
+    "C2": {"name": "weak_escalated", "escalation": true, "paired_review": false, "parallel_2dev": false, "seat": "dev_1"},
+    "C3": {"name": "weak_escalated_plus_review", "escalation": true, "paired_review": true, "parallel_2dev": false, "seat": "dev_1"},
+    "C4": {"name": "weak_escalated_plus_parallel_2dev", "escalation": true, "paired_review": false, "parallel_2dev": true, "seat": "dev_1"}
+  },
+  "tasks": [
+    {
+      "id": "PY-01",
+      "stack": "python-fastapi",
+      "title": "Expense Tracker CRUD + Category Filter API",
+      "allowed_files": ["app/main.py", "tests/test_app.py"],
+      "verify_commands": ["python3 -m compileall -q .", "pytest -q"],
+      "seed_files": {
+        "app/__init__.py": "",
+        "app/main.py": "from fastapi import FastAPI\napp = FastAPI()\n",
+        "tests/test_app.py": "from fastapi.testclient import TestClient\nfrom app.main import app\n\ndef test_smoke():\n    assert app is not None\n"
+      },
+      "prompt": "Implement POST /api/expenses (amount>0, category, note) and GET /api/expenses?category=... with total summary in app/main.py.",
+      "hidden_oracle_path": "hidden_oracles/PY-01_oracle.py",
+      "hidden_verify_cmd": "pytest -q __oracle_test.py"
+    },
+    {
+      "id": "PY-02",
+      "stack": "python-fastapi",
+      "title": "Rate-Limited Token Bucket Utility",
+      "allowed_files": ["app/ratelimit.py", "tests/test_ratelimit.py"],
+      "verify_commands": ["python3 -m compileall -q .", "pytest -q"],
+      "seed_files": {
+        "app/__init__.py": "",
+        "app/ratelimit.py": "class TokenBucket:\n    def __init__(self, capacity: int, refill_per_sec: float):\n        self.capacity = capacity\n        self.refill_per_sec = refill_per_sec\n",
+        "tests/test_ratelimit.py": "from app.ratelimit import TokenBucket\ndef test_init():\n    assert TokenBucket(5, 1.0).capacity == 5\n"
+      },
+      "prompt": "Implement TokenBucket.allow(cost=1, now=None) with monotonic refill capped at capacity and non-negative validation.",
+      "hidden_oracle_path": "hidden_oracles/PY-02_oracle.py",
+      "hidden_verify_cmd": "pytest -q __oracle_test.py"
+    },
+    {
+      "id": "PY-03",
+      "stack": "python-fastapi",
+      "title": "SQLite WAL Task Queue with Idempotent Upsert",
+      "allowed_files": ["app/queue.py", "tests/test_queue.py"],
+      "verify_commands": ["python3 -m compileall -q .", "pytest -q"],
+      "seed_files": {
+        "app/__init__.py": "",
+        "app/queue.py": "# Implement SQLite WAL queue here\n",
+        "tests/test_queue.py": "def test_placeholder():\n    assert True\n"
+      },
+      "prompt": "Implement TaskQueue(db_path) with enqueue(key, payload) idempotent by key, claim_next(), and complete(key).",
+      "hidden_oracle_path": "hidden_oracles/PY-03_oracle.py",
+      "hidden_verify_cmd": "pytest -q __oracle_test.py"
+    },
+    {
+      "id": "PY-04",
+      "stack": "python-fastapi",
+      "title": "Markdown Table Parser & CSV Exporter",
+      "allowed_files": ["app/md_table.py", "tests/test_md_table.py"],
+      "verify_commands": ["python3 -m compileall -q .", "pytest -q"],
+      "seed_files": {
+        "app/__init__.py": "",
+        "app/md_table.py": "def parse_markdown_table(text: str) -> list[dict[str, str]]:\n    return []\n",
+        "tests/test_md_table.py": "from app.md_table import parse_markdown_table\ndef test_empty():\n    assert parse_markdown_table('') == []\n"
+      },
+      "prompt": "Implement parse_markdown_table(text) and to_csv(rows) handling trimmed cells, escaped pipes, and empty lines.",
+      "hidden_oracle_path": "hidden_oracles/PY-04_oracle.py",
+      "hidden_verify_cmd": "pytest -q __oracle_test.py"
+    },
+    {
+      "id": "JS-01",
+      "stack": "node-react-vite",
+      "title": "Cart Discount & Voucher Engine",
+      "allowed_files": ["src/cart.js", "tests/cart.test.mjs"],
+      "verify_commands": ["node --test tests/cart.test.mjs"],
+      "seed_files": {
+        "package.json": "{\"name\":\"cart\",\"type\":\"module\"}\n",
+        "src/cart.js": "export function calculateTotal(items, voucher) { return 0; }\n",
+        "tests/cart.test.mjs": "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { calculateTotal } from '../src/cart.js';\ntest('empty', () => assert.equal(calculateTotal([], null), 0));\n"
+      },
+      "prompt": "Implement calculateTotal(items, voucher) supporting percent & fixed discounts, minSpend, and non-negative floor.",
+      "hidden_oracle_path": "hidden_oracles/JS-01_oracle.mjs",
+      "hidden_verify_cmd": "node --test __oracle_test.mjs"
+    },
+    {
+      "id": "JS-02",
+      "stack": "node-react-vite",
+      "title": "Event Emitter with Once & Wildcard Topics",
+      "allowed_files": ["src/bus.js", "tests/bus.test.mjs"],
+      "verify_commands": ["node --test tests/bus.test.mjs"],
+      "seed_files": {
+        "package.json": "{\"name\":\"bus\",\"type\":\"module\"}\n",
+        "src/bus.js": "export class EventBus { on(){} once(){} off(){} emit(){} }\n",
+        "tests/bus.test.mjs": "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { EventBus } from '../src/bus.js';\ntest('ctor', () => assert.ok(new EventBus()));\n"
+      },
+      "prompt": "Implement EventBus with on/once/off/emit and prefix wildcard listeners like 'job.*'.",
+      "hidden_oracle_path": "hidden_oracles/JS-02_oracle.mjs",
+      "hidden_verify_cmd": "node --test __oracle_test.mjs"
+    },
+    {
+      "id": "JS-03",
+      "stack": "node-react-vite",
+      "title": "Kanban Dependency Topological Sorter",
+      "allowed_files": ["src/dag.js", "tests/dag.test.mjs"],
+      "verify_commands": ["node --test tests/dag.test.mjs"],
+      "seed_files": {
+        "package.json": "{\"name\":\"dag\",\"type\":\"module\"}\n",
+        "src/dag.js": "export function computeWaves(tasks) { return []; }\n",
+        "tests/dag.test.mjs": "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { computeWaves } from '../src/dag.js';\ntest('empty', () => assert.deepEqual(computeWaves([]), []));\n"
+      },
+      "prompt": "Implement computeWaves(tasks) grouping tasks by dependency waves and throwing Error on cycle detection.",
+      "hidden_oracle_path": "hidden_oracles/JS-03_oracle.mjs",
+      "hidden_verify_cmd": "node --test __oracle_test.mjs"
+    },
+    {
+      "id": "FL-01",
+      "stack": "flutter-mobile",
+      "title": "2048 Core Merge & Win/GameOver Logic",
+      "allowed_files": ["lib/engine/board.dart", "test/board_test.dart"],
+      "verify_commands": ["flutter analyze --no-pub --no-fatal-infos", "flutter test --no-pub"],
+      "seed_files": {
+        "lib/engine/board.dart": "class Game2048Board {\n  List<List<int>> grid;\n  int score = 0;\n  Game2048Board(this.grid);\n}\n"
+      },
+      "prompt": "Implement slideLeft/Right/Up/Down with single-merge-per-tile rule, score increment, and canMove/hasWon checks.",
+      "hidden_oracle_path": "hidden_oracles/FL-01_oracle.dart",
+      "hidden_verify_cmd": "flutter test --no-pub test/__oracle_test.dart"
+    },
+    {
+      "id": "FL-02",
+      "stack": "flutter-mobile",
+      "title": "Pomodoro Timer State Controller",
+      "allowed_files": ["lib/timer/pomodoro.dart", "test/pomodoro_test.dart"],
+      "verify_commands": ["flutter analyze --no-pub --no-fatal-infos", "flutter test --no-pub"],
+      "seed_files": {
+        "lib/timer/pomodoro.dart": "enum Phase { focus, shortBreak, longBreak }\n"
+      },
+      "prompt": "Implement PomodoroController with start/pause/reset/tick(seconds) cycling focus -> shortBreak -> longBreak every 4 rounds.",
+      "hidden_oracle_path": "hidden_oracles/FL-02_oracle.dart",
+      "hidden_verify_cmd": "flutter test --no-pub test/__oracle_test.dart"
+    },
+    {
+      "id": "FL-03",
+      "stack": "flutter-mobile",
+      "title": "Offline Expense Summary & Currency Formatter",
+      "allowed_files": ["lib/finance/summary.dart", "test/summary_test.dart"],
+      "verify_commands": ["flutter analyze --no-pub --no-fatal-infos", "flutter test --no-pub"],
+      "seed_files": {
+        "lib/finance/summary.dart": "class Expense { final String category; final int amountVnd; Expense(this.category, this.amountVnd); }\n"
+      },
+      "prompt": "Implement summarizeByCategory(List<Expense>) and formatVnd(int) with dot thousands separator and negative sign support.",
+      "hidden_oracle_path": "hidden_oracles/FL-03_oracle.dart",
+      "hidden_verify_cmd": "flutter test --no-pub test/__oracle_test.dart"
+    }
+  ]
+}

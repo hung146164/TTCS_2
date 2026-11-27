@@ -55,9 +55,21 @@ function renderLiveSidebars() {
 
 let draftRoleAssignments = null;
 
+const SEAT_DESC = {
+  'Coding:lead': 'Tech Lead cứu hộ khi Dev gặp stagnation / review rủi ro (fallback về Coding nếu bỏ trống)',
+  'Coding:dev_1': 'Dev chính thi công Task Worktree #1 (fallback về Coding)',
+  'Coding:dev_2': 'Dev song song thi công Task Worktree #2 (fallback về Coding)',
+  'Coding:reviewer': 'Peer Reviewer rà diff + AC + evidence (fallback về Coding)',
+  'BA:challenger': 'Phản biện kiểm tra mâu thuẫn & AC chưa đo được (fallback về BA)',
+  'Architect:auditor': 'Kiểm tra dependency ngữ nghĩa & bootstrap convention (fallback về Architect)',
+  'QA:triage': 'Phân loại APP_FAIL / TEST_FAIL / ENV_FAIL tránh bug giả (fallback về QA)',
+  'Deploy:reviewer': 'Chỉ kích hoạt chẩn đoán khi build/smoke FAIL (fallback về Deploy)',
+};
+
 function isRolesDirty() {
   if (!aiState || !draftRoleAssignments) return false;
-  return aiState.roles.some((r) => (draftRoleAssignments[r] || '') !== (aiState.assignments[r] || ''));
+  const allKeys = [...(aiState.roles || []), ...(aiState.seats || [])];
+  return allKeys.some((r) => (draftRoleAssignments[r] || '') !== (aiState.assignments[r] || ''));
 }
 
 function updateRolesSaveControls() {
@@ -101,19 +113,22 @@ function renderAI() {
       </div>`;
   }).join('') || '<div class="muted" style="padding:12px 0">Chưa có kết nối nào. Hãy mở <b>Quản lý Worker &amp; API (:8060)</b> để tạo Worker hoặc thêm API Key, rồi bấm <b>Tải lại kết nối</b>.</div>';
 
-  $('#roles').innerHTML = aiState.roles.map((role) => {
-    const selected = draftRoleAssignments[role] || '';
+  const seats = Array.isArray(aiState.seats) ? aiState.seats : [];
+  const renderRoleSelect = (roleKey, desc, isSeat = false) => {
+    const selected = draftRoleAssignments[roleKey] || '';
     const c = aiState.connections.find((x) => x.id === selected);
     const deadAssigned = Boolean(c && c.status === 'error');
+    const baseRole = roleKey.split(':')[0];
+    const defaultOpt = isSeat ? `Mặc định dùng chung (${baseRole})` : 'Chưa gắn AI';
     return `
       <div class="role-assign-row">
         <div>
-          <b>${esc(role)}</b>
-          <small>${esc(ROLE_DESC[role] || '')}</small>
+          <b>${esc(roleKey)}</b>
+          <small>${esc(desc || '')}</small>
           ${deadAssigned ? `<div style="color:var(--danger);font-size:11.5px;margin-top:2px">⚠ Kết nối đang lỗi — hãy kiểm tra lại hoặc chọn model khác!</div>` : ''}
         </div>
-        <select data-role="${esc(role)}">
-          <option value="">Chưa gắn AI</option>
+        <select data-role="${esc(roleKey)}">
+          <option value="">${esc(defaultOpt)}</option>
           ${aiState.connections.map((x) => {
             const isDead = x.status === 'error';
             const prefix = x.status === 'ok' ? '✓ ' : (isDead ? '✕ [LỖI] ' : '○ ');
@@ -121,9 +136,20 @@ function renderAI() {
             return `<option value="${x.id}" ${x.id === selected ? 'selected' : ''} ${isDead && x.id !== selected ? 'disabled' : ''}>${esc(label)}</option>`;
           }).join('')}
         </select>
-        <div style="display:grid;place-items:center">${statusDot(c?.status || '')}</div>
+        <div style="display:grid;place-items:center">${statusDot(c?.status || (isSeat ? 'ok' : ''))}</div>
       </div>`;
-  }).join('');
+  };
+
+  const seatAssignedCount = seats.filter((s) => draftRoleAssignments[s]).length;
+  $('#roles').innerHTML =
+    aiState.roles.map((role) => renderRoleSelect(role, ROLE_DESC[role] || '', false)).join('') +
+    (seats.length
+      ? `<details style="margin-top:16px;padding-top:12px;border-top:1px dashed var(--border)" ${seatAssignedCount ? 'open' : ''}>
+           <summary style="cursor:pointer;font-weight:600;font-size:13px;color:var(--accent)">⚡ Phân vai đội hình nâng cao (Squad Seats · ${seatAssignedCount}/${seats.length} gắn riêng)</summary>
+           <div class="muted" style="font-size:12px;margin:6px 0 10px">Gắn model mạnh riêng cho <code>Coding:lead</code> (cứu hộ) trong khi giữ model rẻ cho <code>Coding</code>. Bỏ trống sẽ tự fallback về vai trò gốc và ghi rõ trong telemetry.</div>
+           ${seats.map((s) => renderRoleSelect(s, SEAT_DESC[s] || '', true)).join('')}
+         </details>`
+      : '');
 
   $$('[data-test]').forEach((b) => { b.onclick = () => testConnection(b.dataset.test); });
   $$('[data-delete]').forEach((b) => { b.onclick = () => openRemoveDialog(b.dataset.delete); });
@@ -221,7 +247,8 @@ $('#saveRolesBtn')?.addEventListener('click', async () => {
   const errBox = $('#rolesSaveError');
   if (errBox) errBox.style.display = 'none';
   // Client-side guard against assigning dead/error connections
-  const deadRoles = aiState.roles.filter((r) => {
+  const allAssignKeys = [...(aiState.roles || []), ...(aiState.seats || [])];
+  const deadRoles = allAssignKeys.filter((r) => {
     const cid = draftRoleAssignments[r];
     if (!cid) return false;
     const c = aiState.connections.find((x) => x.id === cid);

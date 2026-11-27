@@ -171,12 +171,30 @@ def create(body: Create):
 class WorkerRunRequest(BaseModel):
     prompt: str = Field(min_length=1, max_length=120000)
     timeout_seconds: int = Field(default=150, ge=15, le=600)
+    execution_id: str = Field(default='', max_length=64)
 
 
 class WorkerAgenticRunRequest(BaseModel):
     prompt: str = Field(min_length=1, max_length=120000)
     workdir_rel: str = Field(min_length=1, max_length=300)
     timeout_seconds: int = Field(default=360, ge=30, le=900)
+    execution_id: str = Field(default='', max_length=64)
+
+
+@app.post('/api/workers/{wid}/cancel/{execution_id}')
+async def cancel_worker_execution(wid: str, execution_id: str):
+    row = worker(wid)
+    obj = container(row)
+    if obj.status != 'running':
+        return {'ok': True, 'found': False, 'stopped': True}
+    try:
+        async with httpx.AsyncClient(timeout=10) as http:
+            r = await http.post(f'http://{obj.name}:8090/cancel/{execution_id}')
+            if r.status_code == 200:
+                return r.json()
+            return {'ok': False, 'found': False, 'stopped': False, 'status_code': r.status_code}
+    except httpx.HTTPError:
+        return {'ok': False, 'found': False, 'stopped': False}
 
 
 @app.post('/api/workers/{wid}/run-agentic')
@@ -199,6 +217,7 @@ async def run_agentic_on_worker(wid: str, body: WorkerAgenticRunRequest):
                     'workdir_rel': body.workdir_rel,
                     'model': selected_model,
                     'timeout_seconds': body.timeout_seconds,
+                    'execution_id': body.execution_id,
                 },
             )
             if response.status_code != 200:
@@ -228,7 +247,12 @@ async def run_on_worker(wid: str, body: WorkerRunRequest):
         async with httpx.AsyncClient(timeout=body.timeout_seconds + 20) as http:
             response = await http.post(
                 'http://' + obj.name + ':8090/run',
-                json={'prompt': body.prompt, 'model': selected_model, 'timeout_seconds': body.timeout_seconds},
+                json={
+                    'prompt': body.prompt,
+                    'model': selected_model,
+                    'timeout_seconds': body.timeout_seconds,
+                    'execution_id': body.execution_id,
+                },
             )
             if response.status_code != 200:
                 try:

@@ -45,6 +45,7 @@ async def lifespan(app):
 
 app = FastAPI(lifespan=lifespan)
 gate = asyncio.Lock()
+active_executions: dict[str, asyncio.subprocess.Process] = {}
 
 class Probe(BaseModel):
     model: str = Field(default='', max_length=200)
@@ -54,6 +55,7 @@ class RunTask(BaseModel):
     prompt: str = Field(min_length=1, max_length=120000)
     model: str = Field(default='', max_length=200)
     timeout_seconds: int = Field(default=150, ge=15, le=600)
+    execution_id: str = Field(default='', max_length=64)
 
 
 class RunAgenticTask(BaseModel):
@@ -61,9 +63,29 @@ class RunAgenticTask(BaseModel):
     workdir_rel: str = Field(min_length=1, max_length=300)
     model: str = Field(default='', max_length=200)
     timeout_seconds: int = Field(default=360, ge=30, le=900)
+    execution_id: str = Field(default='', max_length=64)
 
 
-WORKER_PROTOCOL_VERSION = '2.5'
+WORKER_PROTOCOL_VERSION = '2.6'
+
+
+@app.post('/cancel/{execution_id}')
+async def cancel_execution(execution_id: str):
+    """Stop a running CLI subprocess group by execution_id and confirm termination before handoff."""
+    proc = active_executions.get(execution_id)
+    if not proc:
+        return {'ok': True, 'found': False, 'stopped': True}
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=5.0)
+    except asyncio.TimeoutError:
+        return {'ok': False, 'found': True, 'stopped': False}
+    finally:
+        active_executions.pop(execution_id, None)
+    return {'ok': True, 'found': True, 'stopped': True}
 
 
 @app.get('/health')
@@ -462,6 +484,8 @@ async def run_prompt(body: RunTask):
             stderr=asyncio.subprocess.PIPE,
             start_new_session=True,
         )
+        if body.execution_id:
+            active_executions[body.execution_id] = process
         try:
             stdout, stderr = await asyncio.wait_for(process.communicate(), body.timeout_seconds)
         except asyncio.TimeoutError:
@@ -472,6 +496,8 @@ async def run_prompt(body: RunTask):
             await process.communicate()
             raise HTTPException(504, f'CLI quá thời gian {body.timeout_seconds}s')
         finally:
+            if body.execution_id:
+                active_executions.pop(body.execution_id, None)
             if output_file and os.path.exists(output_file):
                 try:
                     captured_last = Path(output_file).read_text(encoding='utf-8', errors='replace')
@@ -572,6 +598,8 @@ async def run_agentic_task(body: RunAgenticTask):
             stderr=asyncio.subprocess.PIPE,
             start_new_session=True,
         )
+        if body.execution_id:
+            active_executions[body.execution_id] = process
         try:
             stdout, stderr = await asyncio.wait_for(process.communicate(), body.timeout_seconds)
         except asyncio.TimeoutError:
@@ -582,6 +610,8 @@ async def run_agentic_task(body: RunAgenticTask):
             await process.communicate()
             raise HTTPException(504, f'Agentic CLI quá thời gian {body.timeout_seconds}s')
         finally:
+            if body.execution_id:
+                active_executions.pop(body.execution_id, None)
             if output_file and os.path.exists(output_file):
                 try:
                     captured_last = Path(output_file).read_text(encoding='utf-8', errors='replace')

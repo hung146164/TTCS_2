@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 import time
 from typing import Any
 from urllib.parse import urlparse
@@ -90,6 +91,24 @@ class DockerSandboxRunner:
         self.base_url = (docker_base_url if docker_base_url is not None else _docker_base_url()).rstrip("/")
         self.sandbox_image = sandbox_image or os.environ.get("SANDBOX_IMAGE", "ai-orchestrator-sandbox:latest")
         self.workspace_volume = workspace_volume or os.environ.get("SANDBOX_WORKSPACE_VOLUME", "ai-orchestrator-workspaces")
+        self._exec_lock = threading.Lock()
+        self._active_containers: dict[str, str] = {}
+
+    def cancel_execution(self, execution_id: str) -> bool:
+        """Stop and remove the exact ephemeral sandbox container registered under `execution_id`."""
+        if not execution_id:
+            return True
+        with self._exec_lock:
+            cid = self._active_containers.pop(execution_id, "")
+        if not cid or not self.enabled:
+            return True
+        try:
+            with self._client(timeout=15.0) as client:
+                client.post(f"/containers/{cid}/stop?t=2")
+                client.delete(f"/containers/{cid}?force=1")
+            return True
+        except Exception:
+            return False
 
     @property
     def enabled(self) -> bool:
@@ -120,6 +139,7 @@ class DockerSandboxRunner:
         env_extra: list[str] | None = None,
         memory_bytes: int = 1073741824,
         pids_limit: int = 256,
+        execution_id: str = "",
     ) -> dict[str, Any]:
         started = time.monotonic()
         if ".." in workdir_rel or workdir_rel.startswith("/"):
@@ -189,6 +209,9 @@ class DockerSandboxRunner:
                 if cr.status_code >= 300:
                     raise RuntimeError(f"Tạo Docker Sandbox ({mode}) thất bại ({cr.status_code}): {cr.text[:400]}")
                 container_id = cr.json()["Id"]
+                if execution_id:
+                    with self._exec_lock:
+                        self._active_containers[execution_id] = container_id
 
                 st = client.post(f"/containers/{container_id}/start")
                 if st.status_code >= 300:
@@ -218,6 +241,9 @@ class DockerSandboxRunner:
                     "image": image,
                 }
             finally:
+                if execution_id:
+                    with self._exec_lock:
+                        self._active_containers.pop(execution_id, None)
                 if container_id:
                     try:
                         client.delete(f"/containers/{container_id}?force=1")
@@ -232,6 +258,7 @@ class DockerSandboxRunner:
         commands: list[str],
         timeout_seconds: int = 90,
         image: str | None = None,
+        execution_id: str = "",
     ) -> dict[str, Any]:
         """Run verification commands inside an ephemeral, non-root, --network none Docker container."""
         clean_cmds = [c.strip() for c in (commands or []) if c and c.strip()]
@@ -252,6 +279,7 @@ class DockerSandboxRunner:
             image=image or self.sandbox_image,
             network_mode="none",
             timeout_seconds=timeout_seconds,
+            execution_id=execution_id,
         )
 
     def run_install(

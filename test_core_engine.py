@@ -1892,6 +1892,202 @@ def test_goi2a_no_silent_theirs_fencing_token_and_startup_reconcile(tmp_path):
     assert cur_job_after["status"] == "completed"
 
 
+def test_sprint2b1_classifier_budget_topup_and_escalation_state_machine():
+    """Sprint 2B-1: 0-token Failure Classifier, Lead-Reserved Budget, Idempotent Manual Top-up & Ordered-Stage Escalation."""
+    from core.budget_escalation import TaskBudgetTracker, classify_failure, decide_next_coding_action
+
+    # 1. Classifier routes distinct error types & ordered stages accurately
+    c_env = classify_failure(127, "/bin/sh: flutter: command not found")
+    assert c_env["route"] == "ENV_CHECK" and c_env["confidence"] >= 0.80
+
+    c_oracle = classify_failure(2, "ERROR collecting tests_contract/test_api.py\nImportError: cannot import name 'x'")
+    assert c_oracle["route"] == "ORACLE_COLLECTION" and c_oracle["stage"] == "collect_build"
+
+    c_syn = classify_failure(1, "SyntaxError: invalid syntax at app/main.py line 12")
+    assert c_syn["route"] == "APP_FAIL" and c_syn["stage"] == "collect_build"
+
+    c_assert = classify_failure(1, "FAILED tests/test_app.py::test_sum\nAssertionError: 3 != 4")
+    assert c_assert["route"] == "APP_FAIL" and c_assert["stage"] == "assertions"
+
+    c_unk = classify_failure(42, "mysterious crash")
+    assert c_unk["route"] == "UNRESOLVED" and c_unk["confidence"] < 0.5
+
+    # 2. Budget reserves Lead slice upfront & idempotent manual top-up preserves lifetime_usage
+    budget = TaskBudgetTracker(max_calls=4, max_tokens=50_000, lead_reserve_calls=1, lead_reserve_tokens=15_000)
+    budget.record_attempt(calls=2, usage={"input_tokens": 20_000, "output_tokens": 10_000, "total_tokens": 30_000})
+    assert budget.can_run_cheap_autofix()[0] is True  # 20k left > 15k reserve
+    budget.record_attempt(calls=1, unknown_cost=True, estimated_unknown_tokens=6_000)
+    assert budget.lifetime_usage["unknown_cost_events"] == 1
+    assert budget.can_run_cheap_autofix()[0] is False  # 14k left <= 15k reserve!
+    assert budget.can_run_lead()[0] is True  # Lead CAN spend reserved slice!
+
+    t1 = budget.apply_manual_topup(idempotency_key="retry-1", added_calls=3, added_tokens=40_000)
+    t2 = budget.apply_manual_topup(idempotency_key="retry-1", added_calls=3, added_tokens=40_000)
+    assert t1["applied"] is True and t2["applied"] is False  # strictly idempotent!
+    assert budget.lifetime_usage["total_tokens"] == 36_000  # lifetime history never erased!
+
+    # 3. Escalation State Machine: ENV_CHECK & ORACLE_COLLECTION never dump onto Lead; stage progress allows round 2; stagnation escalates immediately
+    b2 = TaskBudgetTracker(max_calls=6, max_tokens=120_000)
+    assert decide_next_coding_action(current_cls=c_env, history=[], budget=b2)["action"] == "block_env"
+    assert decide_next_coding_action(current_cls=c_oracle, history=[], budget=b2)["action"] == "triage"
+
+    # First failure -> cheap autofix
+    d1 = decide_next_coding_action(current_cls=c_syn, history=[], budget=b2, cheap_rounds_used=0)
+    assert d1["action"] == "cheap_autofix"
+    # Stage progressed (collect_build -> assertions) -> allow cheap round 2
+    d2 = decide_next_coding_action(current_cls=c_assert, history=[c_syn], budget=b2, cheap_rounds_used=1)
+    assert d2["action"] == "cheap_autofix"
+    # Same error repeated (stagnation!) -> escalate to Coding:lead immediately
+    d3 = decide_next_coding_action(current_cls=c_assert, history=[c_assert], budget=b2, cheap_rounds_used=1)
+    assert d3["action"] == "escalate_lead"
+    # After Lead already tried -> hard block
+    d4 = decide_next_coding_action(current_cls=c_assert, history=[c_assert], budget=b2, lead_used=True)
+    assert d4["action"] == "block"
+
+
+def test_sprint2b1_seat_resolver_execution_uuid_and_lead_escalation_e2e(tmp_path):
+    """Sprint 2B-1 E2E: role:seat fallback transparency, execution_id worktree & commit trailer, cancel before Lead takeover, and manual retry top-up."""
+    from core.contracts import CodingTaskResponseEnvelope
+    from core.workspace_git import ProjectWorkspaceManager
+
+    # 1. Seat resolver transparency (distinct Lead vs fallback to base Coding)
+    conns = {
+        "Coding": {"id": "c-weak", "name": "CheapDev", "provider": "openai", "model": "mini"},
+        "Coding:lead": {"id": "c-lead", "name": "SeniorLead", "provider": "openai", "model": "pro"},
+    }
+    runner_seats = RoleLLMRunner(lambda key: conns.get(key))
+    conn_lead, meta_lead = runner_seats.resolve_seat("Coding", "lead")
+    assert conn_lead["id"] == "c-lead" and meta_lead["is_fallback"] is False and meta_lead["distinct_from_base_role"] is True
+
+    conn_rev, meta_rev = runner_seats.resolve_seat("Coding", "reviewer")
+    assert conn_rev["id"] == "c-weak" and meta_rev["is_fallback"] is True and meta_rev["resolved_seat"] == "Coding"
+
+    # 2. Full Coding Escalation E2E: dev_1 fails & stagnates -> cancels old execution_id -> escalates to lead -> merges with [exec:uuid]
+    store = CoreStore(build_engine(tmp_path / "s2b1_e2e.db"))
+    ws = ProjectWorkspaceManager(tmp_path / "ws")
+    proj = store.create_project(name="EscApp", product_type="web_app", workspace_path="", verify_command="", description="Escalation E2E")
+    pid = proj["id"]
+    ws.commit_direct(pid, [{"path": "app.py", "content": "def calc():\n    return 0\n"}], "seed")
+    task_info = {"id": "T-ESC", "title": "Fix calc", "wave": 1, "allowed_files": ["app.py"], "verify_commands": ["pytest -q"]}
+    store.save_artifact(
+        pid, kind="task_contract", title="Tasks", stage_label="Giai đoạn 2", owner_role="Architect",
+        status="approved", data={"tasks": [task_info]}, diagrams=[], validation={"valid": True}, created_by="test",
+    )
+
+    seats_called: list[str] = []
+    cancelled_execs: list[str] = []
+
+    class EscalatingRunner(RoleLLMRunner):
+        def __init__(self):
+            super().__init__(lambda key: conns.get(key))
+
+        async def cancel_execution(self, *, role: str, seat: str | None = None, execution_id: str = "") -> bool:
+            cancelled_execs.append(execution_id)
+            return True
+
+        async def invoke_json(self, *, role, system_prompt, user_prompt, output_type, timeout_seconds=180, seat=None, execution_id=""):
+            seats_called.append(str(seat or ""))
+            if seat == "lead":
+                return (
+                    CodingTaskResponseEnvelope(summary="Lead fixed calc", files_to_write=[{"path": "app.py", "content": "def calc():\n    return 42\n"}]),
+                    {"connection_name": "SeniorLead", "model": "pro", "usage": {"total_tokens": 500}},
+                )
+            return (
+                CodingTaskResponseEnvelope(summary="Weak attempt", files_to_write=[{"path": "app.py", "content": "def calc():\n    return 1\n"}]),
+                {"connection_name": "CheapDev", "model": "mini", "usage": {"total_tokens": 300}},
+            )
+
+    class CheckCalcSandbox:
+        enabled = True
+
+        def cancel_execution(self, execution_id: str) -> bool:
+            return True
+
+        def run_verify(self, *, project_id, workdir_rel, commands, timeout_seconds=90, image=None, execution_id=""):
+            txt = (ws.root / workdir_rel / "app.py").read_text(encoding="utf-8")
+            if "return 42" in txt:
+                return {"ok": True, "exit_code": 0, "logs": "1 passed", "duration_s": 0.1, "mode": "fake"}
+            return {"ok": False, "exit_code": 1, "logs": "FAILED tests/test_calc.py::test_val\nAssertionError: 1 != 42", "duration_s": 0.1, "mode": "fake"}
+
+    eng = OrchestrationEngine(store, EscalatingRunner(), workspace_mgr=ws, sandbox=CheckCalcSandbox())
+    store.enqueue_job(pid, task_id="CODE-T-ESC", role="Coding", title="Esc", payload={"kind": "code_task", "task_id": "T-ESC", "task": task_info})
+    claimed = store.claim_next_job()
+    exec_id = claimed["execution_id"]
+    assert exec_id and len(exec_id) == 32
+
+    asyncio.run(eng._run_coding_job(claimed))
+    assert seats_called == ["dev_1", "dev_1", "lead"]
+    assert exec_id in cancelled_execs
+    assert ws.find_task_merge_commit(pid, "T-ESC", execution_id=exec_id) is not None
+    assert ws.find_task_merge_commit(pid, "T-ESC", execution_id="different-exec-uuid") is None
+
+    # 3. Manual retry top-up preserves lifetime_usage and grants bounded extra budget
+    j_fail = store.enqueue_job(pid, task_id="CODE-T-FAIL", role="Coding", title="Fail", payload={"kind": "code_task", "task_id": "T-FAIL"})
+    c_fail = store.claim_next_job()
+    while c_fail and c_fail["id"] != j_fail["id"]:
+        store.complete_job(c_fail["id"], worker_name="skip", model_used="skip", result={})
+        c_fail = store.claim_next_job()
+    store.update_job_metrics(j_fail["id"], {"budget": {"lifetime_usage": {"calls": 5, "total_tokens": 90000}}})
+    store.fail_job(j_fail["id"], error="budget exhausted", block=True)
+    retried = store.retry_job(pid, j_fail["id"], idempotency_key="manual-1", topup_calls=3, topup_tokens=50000)
+    assert retried is not None and retried["status"] == "pending"
+    assert retried["metrics_json"]["budget"]["lifetime_usage"]["total_tokens"] == 90000
+    assert len(retried["metrics_json"]["budget"]["grants"]) == 1
+
+
+def test_sprint2b1_benchmark_pilot_suite_and_hidden_oracle_isolation(tmp_path):
+    """Sprint 2B-1 Benchmark Pilot: 10 fixed tasks, isolated hidden oracle evaluation (zero workspace leak), and C0..C4 metric math."""
+    from benchmarks.run_pilot import PILOT_DIR, evaluate_snapshot_with_hidden_oracle, load_pilot_suite, summarize_benchmark_runs
+
+    suite = load_pilot_suite()
+    assert len(suite["tasks"]) == 10
+    assert set(suite["configs"].keys()) == {"C0", "C1", "C2", "C3", "C4"}
+    for t in suite["tasks"]:
+        assert (PILOT_DIR / t["hidden_oracle_path"]).is_file(), f"Missing hidden oracle for {t['id']}"
+
+    # Evaluate a real Python solution for PY-02 without ever mutating agent_ws
+    agent_ws = tmp_path / "agent_ws"
+    (agent_ws / "app").mkdir(parents=True)
+    (agent_ws / "app" / "__init__.py").write_text("", encoding="utf-8")
+    (agent_ws / "app" / "ratelimit.py").write_text(
+        "import time\n"
+        "class TokenBucket:\n"
+        "    def __init__(self, capacity: int, refill_per_sec: float):\n"
+        "        self.capacity = capacity\n"
+        "        self.refill_per_sec = refill_per_sec\n"
+        "        self.tokens = float(capacity)\n"
+        "        self.last = None\n"
+        "    def allow(self, cost: int = 1, now=None) -> bool:\n"
+        "        t = time.monotonic() if now is None else float(now)\n"
+        "        if self.last is not None and t > self.last:\n"
+        "            self.tokens = min(float(self.capacity), self.tokens + (t - self.last) * self.refill_per_sec)\n"
+        "        self.last = t\n"
+        "        if self.tokens >= cost:\n"
+        "            self.tokens -= cost\n"
+        "            return True\n"
+        "        return False\n",
+        encoding="utf-8",
+    )
+    res = evaluate_snapshot_with_hidden_oracle(
+        agent_workspace_dir=agent_ws,
+        oracle_file=PILOT_DIR / "hidden_oracles" / "PY-02_oracle.py",
+        verify_cmd="pytest -q __oracle_test.py",
+    )
+    assert res["ok"] is True, res["logs"]
+    assert not (agent_ws / "__oracle_test.py").exists()  # zero leakage into agent workspace!
+
+    summary = summarize_benchmark_runs([
+        {"first_attempt_hidden_pass": True, "final_hidden_pass": True, "weak_tokens": 10000, "strong_tokens": 0, "duration_s": 12.0},
+        {"first_attempt_hidden_pass": False, "final_hidden_pass": True, "weak_tokens": 12000, "strong_tokens": 8000, "duration_s": 30.0},
+        {"first_attempt_hidden_pass": False, "final_hidden_pass": False, "weak_tokens": 20000, "strong_tokens": 10000, "duration_s": 45.0},
+    ])
+    assert summary["total_tokens_all_runs"] == 60000
+    assert summary["total_tokens_per_success"] == 30000.0  # includes failed run tokens in numerator!
+    assert summary["cost_per_success_usd"] is not None and summary["cost_per_success_usd"] > 0
+    assert summary["p95_latency_s"] == 45.0
+
+
+
 
 
 

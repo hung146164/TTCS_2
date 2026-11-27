@@ -186,6 +186,7 @@ execution_jobs = Table(
     Column("model_used", String(160), nullable=False, default=""),
     Column("attempt", Integer, nullable=False, default=0),
     Column("max_attempts", Integer, nullable=False, default=2),
+    Column("execution_id", String(64), nullable=True),
     Column("lease_token", String(64), nullable=True),
     Column("lease_expires_at", DateTime(timezone=True), nullable=True),
     Column("last_error", Text, nullable=False, default=""),
@@ -225,6 +226,8 @@ def _ensure_schema_migrations(engine: Engine) -> None:
             j_cols = {c["name"] for c in insp.get_columns("execution_jobs")}
             if "metrics_json" not in j_cols:
                 conn.execute(text(f"ALTER TABLE execution_jobs ADD COLUMN metrics_json JSON NOT NULL DEFAULT {json_default}"))
+            if "execution_id" not in j_cols:
+                conn.execute(text("ALTER TABLE execution_jobs ADD COLUMN execution_id VARCHAR(64)"))
 
 
 def build_engine(default_sqlite_path: Path) -> Engine:
@@ -797,6 +800,7 @@ class CoreStore:
             if not row:
                 return None
             lease_token = new_id()
+            execution_id = new_id()
             expires = now + timedelta(seconds=lease_seconds)
             res = conn.execute(
                 update(execution_jobs)
@@ -804,6 +808,7 @@ class CoreStore:
                 .values(
                     status="running",
                     attempt=row["attempt"] + 1,
+                    execution_id=execution_id,
                     lease_token=lease_token,
                     lease_expires_at=expires,
                     started_at=now,
@@ -818,7 +823,7 @@ class CoreStore:
                 row["role"],
                 "job.claimed",
                 f"Phòng {row['role']} nhận ticket {row['task_id']} (lần {row['attempt'] + 1}/{row['max_attempts']})",
-                {"job_id": row["id"], "task_id": row["task_id"], "dispatcher": dispatcher_id},
+                {"job_id": row["id"], "task_id": row["task_id"], "execution_id": execution_id, "dispatcher": dispatcher_id},
             )
             claimed = conn.execute(select(execution_jobs).where(execution_jobs.c.id == row["id"])).mappings().first()
             return self._ser_row(claimed)
@@ -969,6 +974,18 @@ class CoreStore:
         totals["first_pass_rate"] = round(100.0 * totals["first_pass"] / totals["completed"], 1) if totals["completed"] else 0.0
         return {"totals": totals, "by_role": role_rows}
 
+    def update_job_metrics(self, job_id: str, patch: dict[str, Any]) -> None:
+        """Persist incremental telemetry/budget state on a running or failed job (never drops lifetime_usage)."""
+        if not patch:
+            return
+        with self.engine.begin() as conn:
+            row = conn.execute(select(execution_jobs.c.metrics_json).where(execution_jobs.c.id == job_id)).mappings().first()
+            if not row:
+                return
+            merged = dict(row["metrics_json"] or {})
+            merged.update(patch)
+            conn.execute(update(execution_jobs).where(execution_jobs.c.id == job_id).values(metrics_json=merged))
+
     def fail_job(
         self,
         job_id: str,
@@ -977,6 +994,7 @@ class CoreStore:
         worker_name: str = "",
         block: bool = False,
         lease_token: str | None = None,
+        metrics: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         now = utc_now()
         with self.engine.begin() as conn:
@@ -992,12 +1010,16 @@ class CoreStore:
             conds = [execution_jobs.c.id == job_id]
             if lease_token:
                 conds.extend([execution_jobs.c.status == "running", execution_jobs.c.lease_token == lease_token])
+            merged_metrics = dict(row["metrics_json"] or {})
+            if metrics:
+                merged_metrics.update(metrics)
             res = conn.execute(
                 update(execution_jobs)
                 .where(*conds)
                 .values(
                     status=next_status,
                     worker_name=worker_name or row["worker_name"],
+                    metrics_json=merged_metrics,
                     last_error=error[:2000],
                     lease_token=None,
                     lease_expires_at=None,
@@ -1012,30 +1034,76 @@ class CoreStore:
                 row["role"],
                 f"job.{next_status}",
                 f"Ticket {row['task_id']} {next_status}: {error[:160]}",
-                {"job_id": job_id, "task_id": row["task_id"], "error": error[:1000], "attempt": row["attempt"]},
+                {
+                    "job_id": job_id,
+                    "task_id": row["task_id"],
+                    "execution_id": row.get("execution_id") or "",
+                    "error": error[:1000],
+                    "attempt": row["attempt"],
+                },
             )
             updated = conn.execute(select(execution_jobs).where(execution_jobs.c.id == job_id)).mappings().first()
             return self._ser_row(updated)
 
-    def retry_job(self, project_id: str, job_id: str) -> dict[str, Any] | None:
+    def retry_job(
+        self,
+        project_id: str,
+        job_id: str,
+        *,
+        idempotency_key: str = "",
+        topup_calls: int = 3,
+        topup_tokens: int = 60_000,
+        topup_wall_seconds: float = 300.0,
+        reason: str = "Manual user retry",
+    ) -> dict[str, Any] | None:
+        from .budget_escalation import TaskBudgetTracker
+
         with self.engine.begin() as conn:
             row = conn.execute(
                 select(execution_jobs).where(execution_jobs.c.id == job_id, execution_jobs.c.project_id == project_id)
             ).mappings().first()
             if not row or row["status"] not in ("failed", "blocked"):
                 return None
+            cur_metrics = dict(row["metrics_json"] or {})
+            budget = TaskBudgetTracker.from_dict(cur_metrics.get("budget"))
+            idem = (idempotency_key or "").strip() or f"retry:{job_id}:{len(budget.grants) + 1}"
+            topup = budget.apply_manual_topup(
+                idempotency_key=idem,
+                added_calls=topup_calls,
+                added_tokens=topup_tokens,
+                added_wall_seconds=topup_wall_seconds,
+                reason=reason,
+            )
+            cur_metrics["budget"] = budget.to_dict()
             conn.execute(
                 update(execution_jobs)
                 .where(execution_jobs.c.id == job_id)
-                .values(status="pending", attempt=0, last_error="", finished_at=None, lease_token=None, lease_expires_at=None)
+                .values(
+                    status="pending",
+                    attempt=0,
+                    last_error="",
+                    finished_at=None,
+                    lease_token=None,
+                    lease_expires_at=None,
+                    metrics_json=cur_metrics,
+                )
             )
+            if topup["applied"]:
+                self._append_event(
+                    conn,
+                    project_id,
+                    "User",
+                    "budget.manual_topup",
+                    f"Cấp thêm ngân sách cho {row['task_id']} (+{topup['grant']['added_calls']} lượt, +{topup['grant']['added_tokens']} tokens)",
+                    {"job_id": job_id, "task_id": row["task_id"], "grant": topup["grant"]},
+                )
             self._append_event(
                 conn,
                 project_id,
                 "User",
                 "job.retried",
                 f"Người dùng cho chạy lại ticket {row['task_id']}",
-                {"job_id": job_id, "task_id": row["task_id"]},
+                {"job_id": job_id, "task_id": row["task_id"], "idempotency_key": idem},
             )
             updated = conn.execute(select(execution_jobs).where(execution_jobs.c.id == job_id)).mappings().first()
             return self._ser_row(updated)
