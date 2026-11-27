@@ -249,16 +249,20 @@ function renderTestResultView(data, projId) {
   const brIssues = br.issues || [];
   const brPages = br.pages || [];
   const brShots = br.screenshots || [];
+  const visScore = data.visual_ux_score;
+  const visNotes = data.visual_ux_notes || '';
   return `
     <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:14px">
       <span class="tag ${passed ? 'ok' : 'danger'}">Kết luận QA: ${passed ? 'PASS' : 'FAIL'}</span>
-      <span class="tag ${sb.ok ? 'ok' : 'danger'}">Coding Pytest: exit ${esc(sb.exit_code ?? 0)} (${esc(sb.duration_s ?? 0)}s)</span>
+      <span class="tag ${sb.ok ? 'ok' : 'danger'}">Coding Tests: exit ${esc(sb.exit_code ?? 0)} (${esc(sb.duration_s ?? 0)}s)</span>
       <span class="tag ${adv.skipped ? '' : (adv.ok ? 'ok' : 'danger')}">QA Cấp 2 (Phản biện): ${adv.skipped ? 'SKIP' : (adv.ok ? 'PASS' : 'FAIL')}${adv.duration_s ? ` (${esc(adv.duration_s)}s)` : ''}</span>
       <span class="tag ${br.skipped ? '' : (br.ok ? 'ok' : 'danger')}">BrowserEnv (Playwright): ${br.skipped ? 'SKIP' : (br.ok ? 'PASS' : `${brIssues.length} lỗi`)}${br.pages_checked ? ` · ${br.pages_checked} trang` : ''}</span>
+      ${visScore != null ? `<span class="tag ${visScore >= 7 ? 'ok' : (visScore >= 6 ? 'warn' : 'danger')}">Visual/UX: ${esc(visScore)}/10</span>` : ''}
       <span class="tag">${esc(data.bug_count ?? 0)} Bug</span>
       <button class="btn sm" type="button" id="artRerunQaBtn" style="margin-left:auto">Chạy lại QA Cấp 2 &amp; BrowserEnv</button>
     </div>
     <p style="margin:0 0 14px;font-size:13.5px;color:var(--ink-secondary)">${esc(data.summary || '')}</p>
+    ${visNotes ? `<div class="card-surface" style="padding:10px 14px;margin-bottom:14px;font-size:13px"><strong>Đánh giá Visual &amp; UX (${visScore != null ? `${esc(visScore)}/10` : '—'}):</strong> ${esc(visNotes)}</div>` : ''}
     ${brIssues.length ? `
       <div class="section-block">
         <h4>Lỗi phát hiện bởi Trình duyệt thật · Playwright BrowserEnv (${brIssues.length})</h4>

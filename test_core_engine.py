@@ -2199,7 +2199,7 @@ def test_zero_token_qa_retest_fast_pass_and_flutter_dart_fix_prefixer(tmp_path):
     pid = proj["id"]
     store.update_project(pid, policy_json={"allow_browser_qa": "deny"})
     store.save_artifact(pid, kind="requirement", stage_label="BA", owner_role="BA", title="Req", data={"problem_statement": "p", "requirements": [{"id": "FR-01", "title": "t"}]}, status="approved")
-    ws.commit_direct(pid, [{"path": "app.py", "content": "def ok(): return True\n"}, {"path": "tests/test_ok.py", "content": "from app import ok\ndef test_ok(): assert ok()\n"}], "init")
+    ws.commit_direct(pid, [{"path": "main.py", "content": "def ok(): return True\n"}, {"path": "tests/test_ok.py", "content": "from main import ok\ndef test_ok(): assert ok()\n"}], "init")
 
     llm_calls_qa: list[str] = []
 
@@ -2320,6 +2320,135 @@ def test_zero_token_qa_retest_fast_pass_and_flutter_dart_fix_prefixer(tmp_path):
     assert any(cmds and cmds[0] == "dart fix --apply" for cmds in seen_verify_cmds)
     assert "coding.mechanical_prefixed" in [e["event_type"] for e in store.list_events(fpid)]
     assert ws.read_file(fpid, "lib/main.dart").strip() == "void main() {}"
+
+
+def test_real_app_craft_static_guards_and_visual_ux_qa_gate(tmp_path):
+    """Quality v4: 0-token guards catch hardcoded Android offline STT, missing Web Speech onend, synthetic 1-syllable datasets; Visual UX < 6 blocks QA PASS & prevents blind retest skip."""
+    import json
+    from core.contracts import QAResponseEnvelope
+    from core.harness_gates import run_static_micro_gates
+    from core.workspace_git import ProjectWorkspaceManager
+
+    # 1. Static micro-gates catch all 3 real-world App_ln defects at 0 tokens
+    wt = tmp_path / "wt"
+    (wt / "android" / "app" / "src" / "main" / "kotlin").mkdir(parents=True)
+    (wt / "lib" / "services").mkdir(parents=True)
+    (wt / "assets" / "data").mkdir(parents=True)
+
+    kt_bad = wt / "android" / "app" / "src" / "main" / "kotlin" / "MainActivity.kt"
+    kt_bad.write_text('val preferOffline = call.argument<Boolean>("preferOffline") ?: true\n// SpeechRecognizer\n', encoding="utf-8")
+
+    web_bad = wt / "lib" / "services" / "speech_service_web.dart"
+    web_bad.write_text("final ctor = globalContext['webkitSpeechRecognition'];\nrecognition['onresult'] = cb;\nrecognition['onerror'] = cb;\n", encoding="utf-8")
+
+    toy_json = wt / "assets" / "data" / "nl_sentences.json"
+    toy_json.write_text(json.dumps({"items": [{"id": f"i{i}", "text": "na"} for i in range(60)]}), encoding="utf-8")
+
+    res_bad = run_static_micro_gates(
+        wt,
+        changed_files=[
+            "android/app/src/main/kotlin/MainActivity.kt",
+            "lib/services/speech_service_web.dart",
+            "assets/data/nl_sentences.json",
+        ],
+        supports_flutter=True,
+        supports_python=False,
+    )
+    assert res_bad["ok"] is False
+    joined_v = "\n".join(res_bad["violations"])
+    assert "EXTRA_PREFER_OFFLINE" in joined_v
+    assert "onend" in joined_v
+    assert "1 tiếng đơn" in joined_v
+
+    # Clean versions pass 100%
+    kt_bad.write_text('val preferOffline = call.argument<Boolean>("preferOffline") ?: false\n// SpeechRecognizer\n', encoding="utf-8")
+    web_bad.write_text("final ctor = globalContext['webkitSpeechRecognition'];\nrecognition['onresult'] = cb;\nrecognition['onend'] = cb;\n", encoding="utf-8")
+    toy_json.write_text(json.dumps({"items": [{"id": f"i{i}", "text": "con nai vàng chạy nhanh"} for i in range(60)]}), encoding="utf-8")
+    res_good = run_static_micro_gates(
+        wt,
+        changed_files=[
+            "android/app/src/main/kotlin/MainActivity.kt",
+            "lib/services/speech_service_web.dart",
+            "assets/data/nl_sentences.json",
+        ],
+        supports_flutter=True,
+        supports_python=False,
+    )
+    assert res_good["ok"] is True, res_good["summary"]
+
+    # 2. Visual & UX QA Gate attaches `.qa_evidence/*.png`, blocks PASS when visual_ux_score < 6, and forces re-check on retest
+    store = CoreStore(build_engine(tmp_path / "vis_qa.db"))
+    ws = ProjectWorkspaceManager(tmp_path / "vis_ws")
+    proj = store.create_project(name="VisGame", product_type="mobile_app", workspace_path="", verify_command="", description="Game N/L")
+    pid = proj["id"]
+    store.update_project(pid, policy_json={"allow_browser_qa": "allow"})
+    store.save_artifact(pid, kind="requirement", stage_label="BA", owner_role="BA", title="Req", data={"problem_statement": "p", "requirements": [{"id": "FR-01", "title": "t"}]}, status="approved")
+    ws.commit_direct(pid, [{"path": "main.py", "content": "def ok(): return True\n"}, {"path": "tests/test_ok.py", "content": "from main import ok\ndef test_ok(): assert ok()\n"}], "init")
+    ev_dir = ws.root / pid / ".qa_evidence"
+    ev_dir.mkdir(parents=True, exist_ok=True)
+    # Minimal 1x1 PNG header bytes
+    (ev_dir / "01_home.png").write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
+
+    seen_images: list[list[str]] = []
+    scores_to_return = [4, 8]
+
+    class VisualQARunner(RoleLLMRunner):
+        def __init__(self):
+            pass
+
+        async def invoke_json(self, *, role, system_prompt, user_prompt, output_type, timeout_seconds=180, image_paths=None, image_rels=None):
+            if output_type is QAResponseEnvelope:
+                seen_images.append(list(image_paths or []))
+                sc = scores_to_return.pop(0)
+                return (
+                    QAResponseEnvelope(
+                        summary=f"Visual score {sc}",
+                        passed=True,  # Even if LLM forgets to set passed=False, score < 6 MUST hard-block!
+                        fr_checks=[],
+                        bugs=[],
+                        visual_ux_score=sc,
+                        visual_ux_notes="Khung chữ xếp dọc xấu" if sc < 6 else "Bố cục đẹp, cân đối",
+                    ),
+                    {"connection_name": "mock-vis", "model": "mock-v", "usage": {"total_tokens": 300}},
+                )
+            raise RuntimeError("skip adv")
+
+    class BrowserShotSandbox(FakeSandbox):
+        enabled = True
+
+        def run_verify(self, *, project_id, workdir_rel, commands, timeout_seconds=90, image=None, execution_id=""):
+            return {"ok": True, "exit_code": 0, "logs": "1 passed", "duration_s": 0.2, "mode": "fake"}
+
+        def run_browser_qa(self, **kwargs):
+            return {
+                "ok": True,
+                "skipped": False,
+                "pages_checked": 1,
+                "issues": [],
+                "pages": [{"route": "/", "screenshot": "01_home.png"}],
+                "screenshots": [{"filename": "01_home.png", "route": "/", "status": "200"}],
+            }
+
+    # First QA: score=4 -> MUST fail even though sandbox+browser passed & LLM returned passed=True!
+    store.enqueue_job(pid, task_id="QA-VIS-1", role="QA", title="QA Vis 1", payload={"kind": "qa_verify"})
+    j1 = store.claim_next_job()
+    eng = OrchestrationEngine(store, VisualQARunner(), workspace_mgr=ws, sandbox=BrowserShotSandbox())
+    asyncio.run(eng._run_qa_job(j1))
+    assert len(seen_images) == 1 and seen_images[0][0].endswith("01_home.png")
+    t1 = store.get_latest_artifact(pid, "test_result")
+    assert t1["data_json"]["passed"] is False
+    assert t1["data_json"]["visual_ux_score"] == 4
+    assert t1["data_json"]["bug_count"] >= 1
+
+    # Retest after Visual fail: MUST NOT 0-token fast-pass; MUST re-check screenshot -> now score=8 -> PASS!
+    store.enqueue_job(pid, task_id="QA-VIS-2", role="QA", title="QA Vis 2", payload={"kind": "qa_verify", "retest": True})
+    j2 = store.claim_next_job()
+    asyncio.run(eng._run_qa_job(j2))
+    assert len(seen_images) == 2
+    t2 = store.get_latest_artifact(pid, "test_result")
+    assert t2["data_json"]["passed"] is True
+    assert t2["data_json"]["visual_ux_score"] == 8
+
 
 
 

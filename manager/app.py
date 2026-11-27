@@ -172,6 +172,7 @@ class WorkerRunRequest(BaseModel):
     prompt: str = Field(min_length=1, max_length=120000)
     timeout_seconds: int = Field(default=150, ge=15, le=600)
     execution_id: str = Field(default='', max_length=64)
+    image_rels: list[str] = Field(default_factory=list, max_length=4)
 
 
 class WorkerAgenticRunRequest(BaseModel):
@@ -272,6 +273,7 @@ async def run_on_worker(wid: str, body: WorkerRunRequest):
                     'model': selected_model,
                     'timeout_seconds': body.timeout_seconds,
                     'execution_id': body.execution_id,
+                    'image_rels': body.image_rels,
                 },
             )
             if response.status_code != 200:

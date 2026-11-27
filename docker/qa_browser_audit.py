@@ -142,6 +142,25 @@ def _inspect_dom(page: Any, route: str) -> dict[str, Any]:
                 }
             }
 
+            // Visual density & layout balance telemetry (catches blank screens & oversized sparse cards)
+            const canvasCount = document.querySelectorAll('canvas, flt-glass-pane, flt-scene-host').length;
+            const sparseContainers = [];
+            for (const el of document.querySelectorAll('section, article, .card, div')) {
+                if (el.children.length > 6) continue;
+                const r = el.getBoundingClientRect();
+                if (r.height < 220 || r.width < 180 || r.height > window.innerHeight * 0.9) continue;
+                if (el.querySelector('canvas, svg, img, video, table, form')) continue;
+                const txt = (el.innerText || '').trim();
+                if (txt.length > 0 && txt.length <= 24) {
+                    const bg = window.getComputedStyle(el).backgroundColor;
+                    if (bg && bg !== 'rgba(0, 0, 0, 0)' && bg !== 'transparent') {
+                        sparseContainers.push({height: Math.round(r.height), width: Math.round(r.width), text: txt});
+                        if (sparseContainers.length >= 3) break;
+                    }
+                }
+            }
+            const isBlankScreen = bodyText.length < 10 && canvasCount === 0 && mediaEls.length === 0;
+
             return {
                 title: document.title || '',
                 text_length: bodyText.length,
@@ -154,6 +173,11 @@ def _inspect_dom(page: Any, route: str) -> dict[str, Any]:
                 horizontal_overflow: horizontalOverflow,
                 overlaps: overlaps,
                 zero_count_tabs: zeroCountTabs,
+                visual_metrics: {
+                    canvas_count: canvasCount,
+                    sparse_containers: sparseContainers,
+                    is_blank_screen: isBlankScreen,
+                },
             };
         }""",
         route,
@@ -409,6 +433,19 @@ def run_audit(config: dict[str, Any]) -> dict[str, Any]:
                             }
                         )
 
+                    if (dom.get("visual_metrics") or {}).get("is_blank_screen"):
+                        msg = f"Trang `{clean_route}` render gần như trắng trơn (0 canvas/media, {dom['text_length']} ký tự)"
+                        page_issues.append(msg)
+                        issues.append(
+                            {
+                                "severity": "high",
+                                "kind": "blank_screen",
+                                "route": clean_route,
+                                "title": f"Màn hình trắng/rỗng trên {clean_route}",
+                                "detail": msg,
+                            }
+                        )
+
                 new_console = console_errors[page_console_start:]
                 if new_console:
                     issues.append(
@@ -446,6 +483,7 @@ def run_audit(config: dict[str, Any]) -> dict[str, Any]:
                         "console_errors": len(new_console),
                         "failed_requests": len(failed_requests) - page_req_start,
                         "screenshot": shot_name,
+                        "visual_metrics": dom.get("visual_metrics") or {},
                         "issues": page_issues,
                     }
                 )

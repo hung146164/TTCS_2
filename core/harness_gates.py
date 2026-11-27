@@ -26,6 +26,12 @@ _HARD_STUB_PATTERNS = [
 ]
 _TODO_PATTERN = re.compile(r"(?:#|//)\s*TODO\b", re.I)
 _FLUTTER_WEB_ONLY_IMPORT = re.compile(r"""^\s*import\s+['"](?:dart:html|dart:js_interop|dart:js|package:web/)""", re.M)
+_ANDROID_HARDCODED_OFFLINE_STT = re.compile(
+    r"(?:EXTRA_PREFER_OFFLINE\s*,\s*true\b|preferOffline[\"']?\s*\)?\s*(?:\?:|=)\s*true\b)",
+    re.I,
+)
+_WEB_SPEECH_RECOGNITION_RE = re.compile(r"(?:webkitSpeechRecognition|SpeechRecognition)", re.I)
+_WEB_SPEECH_ONEND_RE = re.compile(r"(?:['\"]onend['\"]|\.onend\b|addEventListener\s*\(\s*['\"]end['\"])", re.I)
 
 
 def _match_glob(rel_path: str, pattern: str) -> bool:
@@ -176,6 +182,49 @@ def run_static_micro_gates(
                     f"`{norm}`: Nghi vấn import thư viện chỉ dành cho Web (`dart:html`/`dart:js_interop`/`package:web`) "
                     "trong file không phải `*_web.dart` — hãy kiểm tra Conditional Import."
                 )
+
+        # 5. Android SpeechRecognizer hardcoded EXTRA_PREFER_OFFLINE=true guard (fails on real devices without offline pack)
+        if not is_test and low.endswith((".kt", ".java", ".dart")) and "speech" in (low + " " + txt[:1500].lower()):
+            m_off = _ANDROID_HARDCODED_OFFLINE_STT.search(txt)
+            if m_off:
+                lineno = txt[: m_off.start()].count("\n") + 1
+                violations.append(
+                    f"`{norm}:{lineno}`: Đang ép cứng `EXTRA_PREFER_OFFLINE = true` / `preferOffline = true` cho SpeechRecognizer "
+                    "(lỗi nhận dạng trên máy Android chưa tải gói offline tiếng Việt) — hãy đổi mặc định thành `false`."
+                )
+
+        # 6. Web Speech API missing `onend` handler guard (causes permanent stuck 'Đang nghe' lockup in Chrome)
+        if not is_test and low.endswith((".dart", ".js", ".ts", ".tsx")) and _WEB_SPEECH_RECOGNITION_RE.search(txt):
+            if ("onresult" in txt or "onerror" in txt) and not _WEB_SPEECH_ONEND_RE.search(txt):
+                violations.append(
+                    f"`{norm}`: Dùng Web Speech API (`SpeechRecognition`) nhưng thiếu handler `onend` — "
+                    "khi trình duyệt tự ngắt mic sau lúc im lặng UI sẽ bị kẹt cứng ở trạng thái 'Đang nghe'."
+                )
+
+        # 7. Synthetic 1-syllable toy dataset guard (blocks `na, ná, nà, nạ` combinatorial spam in assets/*.json)
+        if not is_test and low.endswith(".json") and ("assets/" in low or "sentence" in low or "phrase" in low):
+            try:
+                import json as _json
+
+                parsed = _json.loads(txt)
+                items = parsed.get("items") if isinstance(parsed, dict) else (parsed if isinstance(parsed, list) else None)
+                if isinstance(items, list) and len(items) >= 50:
+                    texts = [
+                        str(it.get("text") or it.get("sentence") or it.get("phrase") or "").strip()
+                        for it in items
+                        if isinstance(it, dict)
+                    ]
+                    texts = [t for t in texts if t]
+                    if len(texts) >= 50:
+                        single_word_ratio = sum(1 for t in texts if len(t.split()) == 1) / len(texts)
+                        if single_word_ratio >= 0.35:
+                            violations.append(
+                                f"`{norm}`: Bộ dữ liệu có {int(single_word_ratio * 100)}% ({sum(1 for t in texts if len(t.split()) == 1)}/{len(texts)}) "
+                                "mục chỉ dài 1 tiếng đơn (dấu hiệu sinh tổ hợp âm tiết vô nghĩa như `na, ná, nà`). "
+                                "Hãy dùng cụm từ / câu có nghĩa tự nhiên (2–5 tiếng) để Speech-to-Text nhận chính xác và chơi hay!"
+                            )
+            except Exception:
+                pass
 
     return {
         "ok": len(violations) == 0,

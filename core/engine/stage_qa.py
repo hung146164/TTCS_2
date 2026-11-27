@@ -7,6 +7,7 @@ CalledBy: core.engine.dispatcher.OrchestrationEngine.process_job
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import time
 from typing import Any
@@ -286,12 +287,30 @@ class QAStageMixin:
             },
         }
 
+        prev_test_art = self.store.get_latest_artifact(project_id, "test_result")
+        prev_visual_score = (prev_test_art.get("data_json") or {}).get("visual_ux_score") if prev_test_art else None
+        prev_failed_visual = isinstance(prev_visual_score, (int, float)) and prev_visual_score < 6
+
+        # Collect captured `.qa_evidence/*.png` screenshots for Multimodal Visual & UX Critique Gate
+        qa_abs_images: list[str] = []
+        qa_rel_images: list[str] = []
+        if not browser_qa_run.get("skipped") and (browser_qa_run.get("screenshots") or []):
+            repo_dir_qa = self.workspace_mgr.root / safe_pid
+            for shot in (browser_qa_run.get("screenshots") or [])[:3]:
+                fname = str((shot or {}).get("filename") or "").strip()
+                if not fname or "/" in fname or "\\" in fname or ".." in fname:
+                    continue
+                cand_p = repo_dir_qa / ".qa_evidence" / fname
+                if cand_p.is_file():
+                    qa_abs_images.append(str(cand_p))
+                    qa_rel_images.append(f"{safe_pid}/.qa_evidence/{fname}")
+
         det_all_pass = (
             bool(sandbox_res.get("ok"))
             and bool(adversarial_run.get("skipped") or adversarial_run.get("ok"))
             and bool(browser_qa_run.get("skipped") or (browser_qa_run.get("ok") and not (browser_qa_run.get("issues") or [])))
         )
-        if is_retest and det_all_pass:
+        if is_retest and det_all_pass and not prev_failed_visual:
             from ..contracts import FRCheckItem
 
             fr_items = [
@@ -318,21 +337,54 @@ class QAStageMixin:
                 {"job_id": job["id"], "sandbox_duration_s": sandbox_res.get("duration_s", 0)},
             )
         else:
-            qa_res, meta = await self.runner.invoke_json(
-                role="QA",
-                system_prompt=QA_SYSTEM_PROMPT,
-                user_prompt=json.dumps(context, ensure_ascii=False, indent=2),
-                output_type=QAResponseEnvelope,
-                timeout_seconds=200,
-            )
+            qa_invoke_kw: dict[str, Any] = {
+                "role": "QA",
+                "system_prompt": QA_SYSTEM_PROMPT,
+                "user_prompt": json.dumps(context, ensure_ascii=False, indent=2),
+                "output_type": QAResponseEnvelope,
+                "timeout_seconds": 200,
+            }
+            sig_qa = inspect.signature(self.runner.invoke_json)
+            if qa_abs_images and "image_paths" in sig_qa.parameters:
+                qa_invoke_kw["image_paths"] = qa_abs_images
+            if qa_rel_images and "image_rels" in sig_qa.parameters:
+                qa_invoke_kw["image_rels"] = qa_rel_images
+            qa_res, meta = await self.runner.invoke_json(**qa_invoke_kw)
             acc_usage = _merge_usage(acc_usage, meta.get("usage"))
             qa_llm_calls += int(meta.get("llm_calls") or 1)
         elapsed = round(time.monotonic() - started, 1)
 
-        # Synthesize concrete Bug Tickets from any real Adversarial or BrowserEnv failures the LLM missed
+        # Synthesize concrete Bug Tickets from any real Adversarial, BrowserEnv, or Visual/UX failures
         combined_bugs: list[QABugItem] = list(qa_res.bugs)
         existing_titles = {b.title.lower() for b in combined_bugs}
         next_bug_idx = len(combined_bugs) + 1
+
+        visual_score = qa_res.visual_ux_score
+        visual_notes = (qa_res.visual_ux_notes or "").strip()
+        visual_ok = True
+        if visual_score is not None:
+            self.store.add_event(
+                project_id,
+                "QA",
+                "qa.visual_ux_reviewed",
+                f"Visual & UX Critique Gate: {visual_score}/10 — {visual_notes[:180] or ('Đạt chuẩn' if visual_score >= 6 else 'Chưa đạt chuẩn thẩm mỹ/UX')}",
+                {"job_id": job["id"], "visual_ux_score": visual_score, "screenshots_attached": len(qa_abs_images)},
+            )
+            if visual_score < 6:
+                visual_ok = False
+                if not any(b.severity in ("critical", "high") for b in combined_bugs):
+                    combined_bugs.append(
+                        QABugItem(
+                            id=f"BUG-{next_bug_idx:02d}",
+                            severity="high",
+                            title=f"Chất lượng giao diện & trải nghiệm (Visual/UX) chưa đạt chuẩn ({visual_score}/10)",
+                            repro_steps="Mở màn hình chính ứng dụng trên trình duyệt/mobile và đối chiếu ảnh chụp `.qa_evidence/`",
+                            expected="Visual/UX >= 6/10: đồ họa nhiều lớp chỉn chu, bố cục cân đối, dữ liệu tự nhiên, đầy đủ điều khiển & phản hồi",
+                            actual=visual_notes or "Giao diện sơ sài, bố cục mất cân đối hoặc trải nghiệm chưa đạt chuẩn.",
+                            affected_files=[],
+                        )
+                    )
+                    next_bug_idx += 1
 
         if not adversarial_run.get("skipped") and not adversarial_run.get("ok"):
             if not any("phản biện" in t or "adversarial" in t for t in existing_titles):
@@ -373,7 +425,7 @@ class QAStageMixin:
         adv_ok = bool(adversarial_run.get("skipped") or adversarial_run.get("ok"))
         browser_ok = bool(browser_qa_run.get("skipped") or browser_qa_run.get("ok"))
         has_blocking_bug = any(b.severity in ("critical", "high") for b in combined_bugs)
-        effective_passed = bool(qa_res.passed and sandbox_res["ok"] and adv_ok and browser_ok and not has_blocking_bug)
+        effective_passed = bool(qa_res.passed and sandbox_res["ok"] and adv_ok and browser_ok and visual_ok and not has_blocking_bug)
 
         if not self.store.verify_job_lease(job["id"], job.get("lease_token")):
             return
@@ -389,6 +441,8 @@ class QAStageMixin:
             data={
                 "passed": effective_passed,
                 "summary": qa_res.summary,
+                "visual_ux_score": visual_score,
+                "visual_ux_notes": visual_notes,
                 "sandbox_run": sandbox_res,
                 "adversarial_run": adversarial_run,
                 "browser_qa": browser_qa_run,
@@ -403,6 +457,8 @@ class QAStageMixin:
                 "sandbox_ok": sandbox_res["ok"],
                 "adversarial_ok": adv_ok,
                 "browser_ok": browser_ok,
+                "visual_ok": visual_ok,
+                "visual_ux_score": visual_score,
                 "bug_count": len(combined_bugs),
                 "screenshots": len(browser_qa_run.get("screenshots") or []),
             },
@@ -414,6 +470,7 @@ class QAStageMixin:
             f"qa.sandbox={'PASS' if sandbox_res['ok'] else 'FAIL'}",
             f"qa.adversarial={'SKIP' if adversarial_run.get('skipped') else ('PASS' if adv_ok else 'FAIL')}",
             f"qa.browser={'SKIP' if browser_qa_run.get('skipped') else ('PASS' if browser_ok else 'FAIL')}",
+            *( [f"qa.visual_ux={visual_score}/10"] if visual_score is not None else [] ),
             f"artifact.created(test_result@v{saved_test['version']})",
         ]
 

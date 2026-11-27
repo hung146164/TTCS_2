@@ -60,6 +60,30 @@ def _merge_usage(a: dict[str, int], b: dict[str, int]) -> dict[str, int]:
     }
 
 
+def _load_inline_images(image_paths: list[str] | None) -> list[tuple[str, str]]:
+    """Read up to 3 local PNG/JPEG screenshots into `(mime_type, base64_data)` pairs."""
+    if not image_paths:
+        return []
+    import base64
+    from pathlib import Path
+
+    out: list[tuple[str, str]] = []
+    for raw in image_paths[:3]:
+        p = Path(str(raw))
+        if not p.is_file():
+            continue
+        try:
+            raw_bytes = p.read_bytes()
+        except OSError:
+            continue
+        if not raw_bytes or len(raw_bytes) > 4 * 1024 * 1024:
+            continue
+        ext = p.suffix.lower()
+        mime = "image/jpeg" if ext in (".jpg", ".jpeg") else ("image/webp" if ext == ".webp" else "image/png")
+        out.append((mime, base64.b64encode(raw_bytes).decode("ascii")))
+    return out
+
+
 async def _call_api_provider(
     *,
     provider: str,
@@ -70,14 +94,22 @@ async def _call_api_provider(
     user_prompt: str,
     timeout_seconds: int,
     json_mode: bool = True,
+    image_paths: list[str] | None = None,
 ) -> tuple[str, dict[str, int]]:
     headers: dict[str, str] = {}
+    inline_images = _load_inline_images(image_paths)
     url = endpoint.rstrip("/") + "/chat/completions"
+    user_msg_content: Any = user_prompt
+    if inline_images:
+        user_msg_content = [{"type": "text", "text": user_prompt}] + [
+            {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}}
+            for mime, b64 in inline_images
+        ]
     payload: dict[str, Any] = {
         "model": model,
         "messages": [
             {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
+            {"role": "user", "content": user_msg_content},
         ],
         "temperature": 0.2,
     }
@@ -86,19 +118,34 @@ async def _call_api_provider(
 
     if provider == "openai":
         url = endpoint.rstrip("/") + "/responses"
+        oai_input: Any = user_prompt
+        if inline_images:
+            oai_input = [{
+                "role": "user",
+                "content": [{"type": "input_text", "text": user_prompt}] + [
+                    {"type": "input_image", "image_url": f"data:{mime};base64,{b64}"}
+                    for mime, b64 in inline_images
+                ],
+            }]
         payload = {
             "model": model,
             "instructions": system_prompt,
-            "input": user_prompt,
+            "input": oai_input,
             "store": False,
         }
     elif provider == "anthropic":
         url = endpoint.rstrip("/") + "/messages"
         headers = {"x-api-key": secret, "anthropic-version": "2023-06-01"}
+        ant_content: Any = user_prompt
+        if inline_images:
+            ant_content = [{"type": "text", "text": user_prompt}] + [
+                {"type": "image", "source": {"type": "base64", "media_type": mime, "data": b64}}
+                for mime, b64 in inline_images
+            ]
         payload = {
             "model": model,
             "system": system_prompt,
-            "messages": [{"role": "user", "content": user_prompt}],
+            "messages": [{"role": "user", "content": ant_content}],
             "max_tokens": 4096,
         }
     elif provider == "gemini":
@@ -108,9 +155,12 @@ async def _call_api_provider(
         gen_cfg: dict[str, Any] = {"temperature": 0.2}
         if json_mode:
             gen_cfg["responseMimeType"] = "application/json"
+        gem_parts: list[dict[str, Any]] = [{"text": user_prompt}]
+        for mime, b64 in inline_images:
+            gem_parts.append({"inline_data": {"mime_type": mime, "data": b64}})
         payload = {
             "system_instruction": {"parts": [{"text": system_prompt}]},
-            "contents": [{"parts": [{"text": user_prompt}]}],
+            "contents": [{"parts": gem_parts}],
             "generationConfig": gen_cfg,
         }
 
@@ -253,6 +303,8 @@ class RoleLLMRunner:
         timeout_seconds: int = 180,
         seat: str | None = None,
         execution_id: str = "",
+        image_paths: list[str] | None = None,
+        image_rels: list[str] | None = None,
     ) -> tuple[T, dict[str, Any]]:
         conn, seat_meta = self.resolve_seat(role, seat)
         if not conn:
@@ -281,6 +333,8 @@ class RoleLLMRunner:
                 output_type=output_type,
                 timeout_seconds=timeout_seconds,
                 execution_id=execution_id,
+                image_paths=image_paths,
+                image_rels=image_rels,
             )
             meta["seat"] = seat_meta
             return parsed, meta
@@ -300,6 +354,8 @@ class RoleLLMRunner:
         output_type: type[T],
         timeout_seconds: int,
         execution_id: str = "",
+        image_paths: list[str] | None = None,
+        image_rels: list[str] | None = None,
     ) -> tuple[T, dict[str, Any]]:
 
         repair_note = ""
@@ -310,10 +366,17 @@ class RoleLLMRunner:
             try:
                 if provider == "managed":
                     manager_url = os.environ.get("WORKER_MANAGER_URL", "http://127.0.0.1:8060").rstrip("/")
+                    run_payload: dict[str, Any] = {
+                        "prompt": full_prompt,
+                        "timeout_seconds": timeout_seconds,
+                        "execution_id": execution_id,
+                    }
+                    if image_rels:
+                        run_payload["image_rels"] = list(image_rels[:3])
                     async with httpx.AsyncClient(timeout=timeout_seconds + 25) as http:
                         res = await http.post(
                             f"{manager_url}/api/workers/{endpoint}/run",
-                            json={"prompt": full_prompt, "timeout_seconds": timeout_seconds, "execution_id": execution_id},
+                            json=run_payload,
                         )
                         if res.status_code != 200:
                             try:
@@ -339,6 +402,7 @@ class RoleLLMRunner:
                         system_prompt=system_prompt,
                         user_prompt=schema_user,
                         timeout_seconds=timeout_seconds,
+                        image_paths=image_paths,
                     )
                     used_model = model
                     acc_usage = _merge_usage(acc_usage, call_usage)

@@ -61,6 +61,16 @@ class PMBAStageMixin:
             except Exception:
                 pass
 
+        desc_text = str(proj.get("description") or "").strip()
+        user_turns = sum(1 for m in history if m.get("sender") == "user")
+        brief_clarity_hint = (
+            "Đề bài ban đầu còn rất ngắn và chưa có Evidence hay câu trả lời làm rõ từ người dùng. "
+            "Nếu đây là game, app giọng nói/cảm biến, hoặc nghiệp vụ còn thiếu luật thắng-thua/điều khiển/nội dung: "
+            "BẮT BUỘC hỏi 2-4 câu ngắn kèm gợi ý mặc định hợp lý (`intent='clarify'`) thay vì tự bịa luật kỳ dị!"
+            if (proj["stage"] == 0 and not req_art and not evidences and len(desc_text) < 180 and user_turns <= 1)
+            else ""
+        )
+
         context = {
             "project": {
                 "name": proj["name"],
@@ -70,6 +80,7 @@ class PMBAStageMixin:
                 "stage": proj["stage"],
                 "tech_constraints": proj["tech_constraints"],
             },
+            "brief_clarity_hint": brief_clarity_hint,
             "evidence": [{"code": e["code"], "kind": e["kind"], "title": e["title"], "content": e["content"][:1500]} for e in evidences],
             "latest_requirement": {
                 "version": req_art["version"],

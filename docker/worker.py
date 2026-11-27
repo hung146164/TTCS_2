@@ -56,6 +56,7 @@ class RunTask(BaseModel):
     model: str = Field(default='', max_length=200)
     timeout_seconds: int = Field(default=150, ge=15, le=600)
     execution_id: str = Field(default='', max_length=64)
+    image_rels: list[str] = Field(default_factory=list, max_length=4)
 
 
 class RunAgenticTask(BaseModel):
@@ -66,7 +67,7 @@ class RunAgenticTask(BaseModel):
     execution_id: str = Field(default='', max_length=64)
 
 
-WORKER_PROTOCOL_VERSION = '2.6'
+WORKER_PROTOCOL_VERSION = '2.7'
 
 
 @app.post('/cancel/{execution_id}')
@@ -467,6 +468,20 @@ async def run_prompt(body: RunTask):
         provider = os.environ['CLI_PROVIDER']
         started = time.monotonic()
         output_file = None
+        # Safely resolve optional screenshot attachments strictly inside /workspaces
+        resolved_images: list[Path] = []
+        if body.image_rels and os.path.isdir('/workspaces'):
+            ws_root = Path('/workspaces').resolve()
+            for raw_rel in body.image_rels[:3]:
+                rel = str(raw_rel or '').replace('\\', '/').strip().lstrip('/')
+                if not rel or '..' in rel.split('/'):
+                    continue
+                cand = (ws_root / rel).resolve()
+                if str(cand).startswith(str(ws_root) + '/') and cand.is_file() and cand.suffix.lower() in ('.png', '.jpg', '.jpeg', '.webp'):
+                    resolved_images.append(cand)
+
+        eff_prompt = body.prompt
+        run_cwd = '/opt' if provider == 'antigravity' else '/workspace'
         if provider == 'codex':
             import tempfile
             fd, output_file = tempfile.mkstemp(prefix='codex-out-', suffix='.txt', dir='/tmp')
@@ -476,23 +491,34 @@ async def run_prompt(body: RunTask):
                 '--skip-git-repo-check', '--sandbox', 'read-only',
                 '-o', output_file,
             ]
+            for img in resolved_images:
+                args.extend(['-i', str(img)])
             if body.model:
                 args.extend(['--model', body.model])
-            args.append(body.prompt)
+            args.append(eff_prompt)
         elif provider == 'antigravity':
             args = [
                 'agy', '--output-format', 'json', '--mode', 'plan',
                 '--print-timeout', f'{max(15, body.timeout_seconds - 10)}s',
             ]
+            if resolved_images:
+                args.append('--dangerously-skip-permissions')
+                run_cwd = str(resolved_images[0].parent.parent)
+                img_list = ', '.join(str(p) for p in resolved_images)
+                eff_prompt = (
+                    f"[VISUAL QA ATTACHMENT] Trước khi chấm điểm và trả về JSON, hãy dùng công cụ đọc ảnh (read_file) "
+                    f"để quan sát trực tiếp ảnh chụp màn hình thật của ứng dụng tại: {img_list}\n\n"
+                    + eff_prompt
+                )
             if body.model:
                 args.extend(['--model', body.model])
-            args.extend(['-p', body.prompt])
+            args.extend(['-p', eff_prompt])
         else:
             raise HTTPException(422, f'CLI provider không hỗ trợ: {provider}')
 
         process = await asyncio.create_subprocess_exec(
             *args,
-            cwd='/opt' if provider == 'antigravity' else '/workspace',
+            cwd=run_cwd,
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,

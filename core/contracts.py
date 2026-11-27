@@ -583,6 +583,17 @@ class QAResponseEnvelope(BaseModel):
     fr_checks: list[FRCheckItem] = Field(default_factory=list)
     bugs: list[QABugItem] = Field(default_factory=list)
     recommendations: list[str] = Field(default_factory=list)
+    visual_ux_score: int | None = Field(
+        default=None,
+        ge=1,
+        le=10,
+        description="Điểm chất lượng giao diện & trải nghiệm người dùng (1-10) dựa trên ảnh chụp thật & bố cục; < 6 phải fail",
+    )
+    visual_ux_notes: str = Field(
+        default="",
+        max_length=1200,
+        description="Nhận xét trực tiếp về thẩm mỹ, bố cục, độ chi tiết đồ họa, chất lượng nội dung & UX",
+    )
 
 
 class DeployResponseEnvelope(BaseModel):
