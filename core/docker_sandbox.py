@@ -314,6 +314,9 @@ class DockerSandboxRunner:
             "if [ ! -f pubspec.yaml ] || [ ! -d android ]; then\n"
             "  cp -an /opt/flutter_template/. .\n"
             "fi\n"
+            "if [ -f test/widget_test.dart ] && grep -q 'Counter increments smoke test' test/widget_test.dart; then\n"
+            "  rm -f test/widget_test.dart\n"
+            "fi\n"
             "flutter pub get --offline >/dev/null 2>&1 || true\n"
             "ls -la\n"
         )
