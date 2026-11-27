@@ -728,25 +728,27 @@ class CodingStageMixin:
                     break
 
                 if action == "escalate_lead":
-                    # Stop & confirm previous Dev execution before handing off worktree ownership to Coding:lead
-                    if execution_id and hasattr(self.sandbox, "cancel_execution"):
-                        await asyncio.to_thread(self.sandbox.cancel_execution, execution_id)
-                    if execution_id and hasattr(self.runner, "cancel_execution"):
-                        await self.runner.cancel_execution(role="Coding", seat=active_seat, execution_id=execution_id)
-                    active_seat = "lead"
-                    lead_used = True
+                    # Stop any lingering sandbox/worker execution before handing off worktree ownership to Coding:lead.
+                    # Note: if Coding:lead falls back to the same worker and the previous Dev CLI already returned cleanly,
+                    # skip restarting an older worker container to avoid an unnecessary self-restart.
                     lead_seat_info: dict[str, Any] = {}
                     if hasattr(self.runner, "resolve_seat"):
                         _, lead_seat_info = self.runner.resolve_seat("Coding", "lead")
-                        if lead_seat_info.get("is_fallback"):
-                            seat_fallback_seen = True
-                            self.store.add_event(
-                                project_id,
-                                "Coding",
-                                "seat.fallback",
-                                "Coding:lead chưa được gán kết nối riêng — đang dùng cùng connection với Coding (không phải model mạnh hơn).",
-                                {"job_id": job["id"], "seat": lead_seat_info},
-                            )
+                    if execution_id and hasattr(self.sandbox, "cancel_execution"):
+                        await asyncio.to_thread(self.sandbox.cancel_execution, execution_id)
+                    if execution_id and hasattr(self.runner, "cancel_execution") and not lead_seat_info.get("is_fallback"):
+                        await self.runner.cancel_execution(role="Coding", seat=active_seat, execution_id=execution_id)
+                    active_seat = "lead"
+                    lead_used = True
+                    if lead_seat_info.get("is_fallback"):
+                        seat_fallback_seen = True
+                        self.store.add_event(
+                            project_id,
+                            "Coding",
+                            "seat.fallback",
+                            "Coding:lead chưa được gán kết nối riêng — đang dùng cùng connection với Coding (không phải model mạnh hơn).",
+                            {"job_id": job["id"], "seat": lead_seat_info},
+                        )
                     self.store.add_event(
                         project_id,
                         "Coding",

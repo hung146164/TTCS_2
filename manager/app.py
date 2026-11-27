@@ -181,6 +181,21 @@ class WorkerAgenticRunRequest(BaseModel):
     execution_id: str = Field(default='', max_length=64)
 
 
+async def _restart_and_wait_ready(obj) -> bool:
+    await asyncio.to_thread(obj.restart, timeout=2)
+    deadline = time.monotonic() + 15
+    async with httpx.AsyncClient(timeout=2) as http:
+        while time.monotonic() < deadline:
+            try:
+                resp = await http.get(f'http://{obj.name}:8090/health')
+                if resp.status_code == 200 and resp.json().get('ready'):
+                    return True
+            except (httpx.HTTPError, ValueError):
+                pass
+            await asyncio.sleep(0.4)
+    return False
+
+
 @app.post('/api/workers/{wid}/cancel/{execution_id}')
 async def cancel_worker_execution(wid: str, execution_id: str):
     row = worker(wid)
@@ -193,13 +208,13 @@ async def cancel_worker_execution(wid: str, execution_id: str):
             if r.status_code == 200:
                 return r.json()
             if r.status_code == 404:
-                # Worker container runs older protocol (<2.6): restart container cleanly (keeps OAuth volume intact) to kill lingering CLI!
-                await asyncio.to_thread(obj.restart, timeout=2)
-                return {'ok': True, 'found': True, 'stopped': True, 'restarted': True}
+                # Worker container runs older protocol (<2.6): restart cleanly and WAIT until /health ready!
+                ready = await _restart_and_wait_ready(obj)
+                return {'ok': True, 'found': True, 'stopped': True, 'restarted': True, 'ready': ready}
             return {'ok': False, 'found': False, 'stopped': False, 'status_code': r.status_code}
     except httpx.HTTPError:
-        await asyncio.to_thread(obj.restart, timeout=2)
-        return {'ok': True, 'found': True, 'stopped': True, 'restarted': True}
+        ready = await _restart_and_wait_ready(obj)
+        return {'ok': True, 'found': True, 'stopped': True, 'restarted': True, 'ready': ready}
 
 
 @app.post('/api/workers/{wid}/run-agentic')
