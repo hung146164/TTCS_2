@@ -17,6 +17,7 @@ from ..contracts import (
     PMTurnResult,
     validate_requirement_artifact,
 )
+from ..qa_triage import compute_input_hash
 from ..runtime_stacks import get_runtime_stack
 from .helpers import _build_metrics, _merge_usage
 from .prompts import BA_SYSTEM_PROMPT, DiagramRepairBundle, PM_SYSTEM_PROMPT
@@ -120,20 +121,60 @@ class PMBAStageMixin:
         pm_sess = policy_cur.get("pm_session") if isinstance(policy_cur.get("pm_session"), dict) else {}
         pm_sid = str(pm_sess.get("session_id") or "").strip()
         pm_wid = str(pm_sess.get("worker_id") or "").strip()
-        pm_invoke_kw: dict[str, Any] = {
-            "role": "PM",
-            "system_prompt": PM_SYSTEM_PROMPT,
-            "user_prompt": json.dumps(context, ensure_ascii=False, indent=2),
-            "output_type": PMTurnResult,
-        }
         sig_pm = inspect.signature(self.runner.invoke_json)
+        use_pm_resume = False
         if "session_id" in sig_pm.parameters and pm_sid:
             cur_pm_wid = ""
             if hasattr(self.runner, "resolve_seat"):
                 pm_conn, _ = self.runner.resolve_seat("PM")
                 cur_pm_wid = str((pm_conn or {}).get("worker_id") or (pm_conn or {}).get("endpoint") or "")
             if not pm_wid or not cur_pm_wid or cur_pm_wid == pm_wid:
-                pm_invoke_kw["session_id"] = pm_sid
+                use_pm_resume = True
+
+        # Delta Context when resuming PM's live CLI session (~50-70% smaller prompt, preserves KV-Cache!)
+        if use_pm_resume:
+            last_pm_idx = -1
+            for idx, m in enumerate(history):
+                if m.get("sender") == "pm":
+                    last_pm_idx = idx
+            new_msgs = history[last_pm_idx + 1 :] if last_pm_idx >= 0 else history[-3:]
+            pm_payload_ctx: dict[str, Any] = {
+                "mode": "delta_resume",
+                "project_status": {
+                    "name": proj["name"],
+                    "stage": proj["stage"],
+                    "tech_constraints": proj["tech_constraints"],
+                },
+                "latest_artifacts_delta": {
+                    "requirement": {"version": req_art["version"], "status": req_art["status"]} if req_art else None,
+                    "adr": {"version": adr_art["version"], "status": adr_art["status"]} if adr_art else None,
+                    "source_code": {
+                        "version": src_art["version"],
+                        "completed": len((src_art["data_json"] or {}).get("completed_tasks") or []),
+                        "total": (src_art["data_json"] or {}).get("total_tasks", 0),
+                    } if src_art else None,
+                    "test_result": {
+                        "version": test_art["version"],
+                        "passed": (test_art["data_json"] or {}).get("passed"),
+                        "bug_count": (test_art["data_json"] or {}).get("bug_count", 0),
+                    } if test_art else None,
+                    "deployment_preview": ((dep_art["data_json"] or {}).get("preview") or {}).get("url") if dep_art else None,
+                },
+                "open_objections": context["open_objections"],
+                "new_messages": [{"sender": m["sender"], "role": m["role"], "content": m["content"][:1500]} for m in new_msgs[-4:]],
+                "trigger": job["payload_json"],
+            }
+        else:
+            pm_payload_ctx = context
+
+        pm_invoke_kw: dict[str, Any] = {
+            "role": "PM",
+            "system_prompt": PM_SYSTEM_PROMPT,
+            "user_prompt": json.dumps(pm_payload_ctx, ensure_ascii=False, indent=2),
+            "output_type": PMTurnResult,
+        }
+        if use_pm_resume:
+            pm_invoke_kw["session_id"] = pm_sid
 
         pm_result, meta = await self.runner.invoke_json(**pm_invoke_kw)
         # Fencing check: if user cancelled this PM ticket while LLM was generating, do NOT post ghost reply or dispatch!
@@ -283,6 +324,37 @@ class PMBAStageMixin:
         evidences = self.store.list_evidence(project_id)
         history = self.store.list_messages(project_id)[-10:]
         prev_req = self.store.get_latest_artifact(project_id, "requirement")
+        ba_payload = job.get("payload_json") or {}
+        ba_input_hash = compute_input_hash(
+            proj["description"],
+            [(e["code"], e["title"], e["content"][:500]) for e in evidences],
+            ba_payload.get("scope_brief") or "",
+            ba_payload.get("focus_points") or [],
+            ba_payload.get("user_message") or "",
+        )
+        if (
+            prev_req
+            and not ba_payload.get("force")
+            and prev_req.get("status") != "rejected"
+            and (prev_req.get("data_json") or {}).get("input_hash") == ba_input_hash
+        ):
+            elapsed_hit = round(time.monotonic() - started, 1)
+            self.store.add_event(
+                project_id,
+                "BA",
+                "ba.hash_cache_hit",
+                f"0-Token BA Hash Cache HIT: đề bài & Evidence không đổi — giữ nguyên Requirement v{prev_req['version']}.",
+                {"job_id": job["id"], "input_hash": ba_input_hash},
+            )
+            self.store.complete_job(
+                job["id"],
+                worker_name="Hash Cache (0-token)",
+                model_used="0-token-cache",
+                result={"artifact_id": prev_req["id"], "version": prev_req["version"], "cached": True, "duration_s": elapsed_hit},
+                metrics=_build_metrics({"usage": {}, "llm_calls": 0}, elapsed_hit, extra={"cache_hit": True}),
+                lease_token=job.get("lease_token"),
+            )
+            return
 
         context = {
             "project": {
@@ -320,6 +392,7 @@ class PMBAStageMixin:
             return
 
         req_data = envelope.requirement.model_dump(mode="json")
+        req_data["input_hash"] = ba_input_hash
         diagrams = req_data.pop("diagrams", [])
         saved = self.store.save_artifact(
             project_id,

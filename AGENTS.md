@@ -12,7 +12,7 @@
 | Stage 0–1 (PM chat intent, BA Requirement spec) | `core/engine/stage_pm_ba.py` |
 | Stage 2 (Architect ADR, API Contract, Wave DAG, Mermaid repair) | `core/engine/stage_architect.py` |
 | Stage 3 (Coding Git Worktree, Agentic CLI, Patch/Autofix, Bugfix) | `core/engine/stage_coding.py`, `core/workspace_git.py`, `core/budget_escalation.py` |
-| Stage 4 (QA Cấp 2 Adversarial + Playwright BrowserEnv) | `core/engine/stage_qa.py`, `docker/qa_browser_audit.py` |
+| Stage 4 (QA Tiered T0..T3, Fail-Fast 0-token, Visual UX, Human UAT) | `core/engine/stage_qa.py`, `core/qa_triage.py`, `docker/qa_browser_audit.py` |
 | Stage 5 (Deploy Manifest, 0-token Templates, Local Preview, APK/CI) | `core/engine/stage_deploy.py`, `core/deploy_templates.py`, `core/github_ci.py`, `core/docker_sandbox.py` |
 | Runtime Stacks (`python-fastapi`, `node-react-vite`, `flutter-mobile`) | `core/runtime_stacks.py`, `docker/sandbox*.Dockerfile` |
 | CLI adapters (`antigravity`, `codex`) & LLM runner | `core/cli_adapters.py`, `core/llm_runner.py`, `docker/worker.py` |
@@ -50,6 +50,7 @@ core/
   harness_gates.py          # 0-token Static Micro-Gates, Surgical Error Slicer & Failure Distiller
   budget_escalation.py      # 0-token Failure Classifier, Lead-Reserved Task Budget & Escalation State Machine
   deploy_templates.py       # 0-token Deterministic Deploy Templates (Flutter, Python FastAPI, Node)
+  qa_triage.py              # 0-token QA Tiering (T0..T3), Fail-Fast Bug Synthesis, Human UAT Checklist & Hash Cache
   skills/                   # Per-stack Engineering Playbooks (`flutter_mobile.md`, `python_fastapi.md`, `node_react.md`)
   runtime_stacks.py         # Stack presets (`python-fastapi`, `node-react-vite`, `fullstack-py-node`, `flutter-mobile`)
   llm_runner.py             # RoleLLMRunner (Agentic workspace & JSON/text calls, retry on empty)

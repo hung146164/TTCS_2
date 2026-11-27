@@ -2236,12 +2236,15 @@ def test_zero_token_qa_retest_fast_pass_and_flutter_dart_fix_prefixer(tmp_path):
     evs = [e["event_type"] for e in store.list_events(pid)]
     assert "qa.retest_fast_pass" in evs
 
-    # Retest + FAIL -> MUST call LLM once to generate Bug Ticket!
-    store.enqueue_job(pid, task_id="QA-RETEST-FAIL", role="QA", title="Retest fail", payload={"kind": "qa_verify", "retest": True})
+    # Retest + FAIL at T0 -> Fail-Fast 0-Token Pyramid skips LLM QA and synthesizes Bug Ticket directly!
+    store.enqueue_job(pid, task_id="QA-RETEST-FAIL", role="QA", title="Retest fail", payload={"kind": "qa_verify", "retest": True, "force": True})
     job_fail = store.claim_next_job()
     eng_fail = OrchestrationEngine(store, CountingQARunner(), workspace_mgr=ws, sandbox=SwitchSandbox(ok=False))
     asyncio.run(eng_fail._run_qa_job(job_fail))
-    assert llm_calls_qa == ["QA"]
+    assert llm_calls_qa == [], f"T0 Fail-Fast should use 0 LLM QA calls, got {llm_calls_qa}"
+    assert "qa.fail_fast_t0_t1" in [e["event_type"] for e in store.list_events(pid)]
+    fail_bug_art = store.get_latest_artifact(pid, "bug_ticket")
+    assert fail_bug_art is not None and len(fail_bug_art["data_json"]["bugs"]) >= 1
 
     # --- Part B: 0-Token Flutter `dart fix --apply` Mechanical Pre-Fixer ---
     p_fl = store.create_project(name="FlutterFix", product_type="mobile_app", workspace_path="", verify_command="", description="Flutter dart fix")
@@ -2573,6 +2576,151 @@ def test_persistent_native_cli_sessions_codex_jsonl_coding_autofix_and_pm_thread
     done_job = [j for j in store.list_jobs(pid) if j["id"] == cjob["id"]][0]
     assert done_job["metrics_json"]["cli_session_id"] == "conv-coding-9999"
     assert done_job["metrics_json"]["cache_read_tokens"] == 4800
+
+
+def test_qa_tiered_triage_visual_cap_uat_checklist_delta_pm_and_hash_cache(tmp_path):
+    """Items #1 & #2: Visual 1-round cap -> Human UAT, T3 checklist, QA/BA 0-token hash cache, and Delta Context on PM resume."""
+    import json
+    from core.contracts import (
+        BAResponseEnvelope,
+        MermaidDiagram,
+        PMTurnResult,
+        QAResponseEnvelope,
+        RequirementArtifact,
+        RequirementItem,
+    )
+    from core.workspace_git import ProjectWorkspaceManager
+
+    store = CoreStore(build_engine(tmp_path / "triage.db"))
+    ws = ProjectWorkspaceManager(tmp_path / "triage_ws")
+    proj = store.create_project(name="VoiceGame", product_type="mobile_app", workspace_path="", verify_command="", description="App game luyện phát âm N/L bằng micro")
+    pid = proj["id"]
+    store.update_project(pid, policy_json={"runtime_stack": "flutter-mobile", "allow_browser_qa": "allow"})
+
+    # 1. BA 0-token Hash Cache: identical brief+evidence reuses Requirement v1 at 0 LLM calls!
+    ba_calls = 0
+
+    class CountingBARunner(RoleLLMRunner):
+        def __init__(self):
+            pass
+
+        async def invoke_json(self, *, role, system_prompt, user_prompt, output_type, timeout_seconds=180):
+            nonlocal ba_calls
+            ba_calls += 1
+            return (
+                BAResponseEnvelope(
+                    summary="Req ok",
+                    requirement=RequirementArtifact(
+                        problem_statement="Luyện phát âm N/L",
+                        requirements=[
+                            RequirementItem(
+                                id="FR-01",
+                                title="Nhận dạng giọng nói qua micro",
+                                description="Đọc câu có nghĩa qua micro trên Android",
+                                acceptance_criteria=["AC-01: Nói vào micro nhận đúng âm N/L trên điện thoại APK thật"],
+                            )
+                        ],
+                        diagrams=[
+                            MermaidDiagram(id="user-journey", title="Flow", kind="flowchart", source="flowchart TD\nA[Start] --> B[Play]"),
+                        ],
+                    ),
+                ),
+                {"connection_name": "mock", "model": "mock-m", "usage": {"total_tokens": 200}},
+            )
+
+    eng_ba = OrchestrationEngine(store, CountingBARunner(), workspace_mgr=ws, sandbox=FakeSandbox())
+    store.enqueue_job(pid, task_id="BA-1", role="BA", title="BA 1", payload={"scope_brief": "game nl"})
+    asyncio.run(eng_ba._run_ba_job(store.claim_next_job()))
+    store.enqueue_job(pid, task_id="BA-2", role="BA", title="BA 2", payload={"scope_brief": "game nl"})
+    asyncio.run(eng_ba._run_ba_job(store.claim_next_job()))
+    assert ba_calls == 1
+    assert "ba.hash_cache_hit" in [e["event_type"] for e in store.list_events(pid)]
+
+    # 2. PM Resume sends Delta Context instead of full 12-message history!
+    pm_prompts: list[dict] = []
+
+    class DeltaPMRunner(RoleLLMRunner):
+        def __init__(self):
+            pass
+
+        async def invoke_json(self, *, role, system_prompt, user_prompt, output_type, timeout_seconds=180, session_id=""):
+            pm_prompts.append(json.loads(user_prompt))
+            return (
+                PMTurnResult(reply_to_user="Noted", intent="note_only"),
+                {"connection_name": "mock", "model": "mock-m", "session_id": "pm-delta-1", "worker_id": "w1", "resumed": bool(session_id)},
+            )
+
+    eng_pm = OrchestrationEngine(store, DeltaPMRunner(), workspace_mgr=ws, sandbox=FakeSandbox())
+    store.enqueue_job(pid, task_id="PM-D1", role="PM", title="PM 1", payload={"user_message": "Turn 1"})
+    asyncio.run(eng_pm._run_pm_job(store.claim_next_job()))
+    store.enqueue_job(pid, task_id="PM-D2", role="PM", title="PM 2", payload={"user_message": "Turn 2"})
+    asyncio.run(eng_pm._run_pm_job(store.claim_next_job()))
+    assert "mode" not in pm_prompts[0]
+    assert pm_prompts[1].get("mode") == "delta_resume" and "recent_messages" not in pm_prompts[1]
+
+    # 3. QA Visual 1-round cap -> hands over to Human UAT checklist, then QA Hash Cache hits at 0 tokens!
+    ws.commit_direct(pid, [{"path": "pubspec.yaml", "content": "name: vgame\n"}, {"path": "lib/main.dart", "content": "void main() {}\n"}], "init")
+    ev_dir = ws.root / pid / ".qa_evidence"
+    ev_dir.mkdir(parents=True, exist_ok=True)
+    (ev_dir / "01_home.png").write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
+
+    qa_llm_count = 0
+
+    class LowVisualQARunner(RoleLLMRunner):
+        def __init__(self):
+            pass
+
+        async def invoke_json(self, *, role, system_prompt, user_prompt, output_type, timeout_seconds=180, image_paths=None, image_rels=None):
+            nonlocal qa_llm_count
+            qa_llm_count += 1
+            return (
+                QAResponseEnvelope(
+                    summary="Visual still 5/10",
+                    passed=False,
+                    fr_checks=[],
+                    bugs=[],
+                    visual_ux_score=5,
+                    visual_ux_notes="Màu sắc hơi nhạt",
+                ),
+                {"connection_name": "mock-qa", "model": "mock-v", "usage": {"total_tokens": 300}},
+            )
+
+    class PassBrowserSandbox(FakeSandbox):
+        enabled = True
+
+        def run_verify(self, *, project_id, workdir_rel, commands, timeout_seconds=90, image=None, execution_id=""):
+            return {"ok": True, "exit_code": 0, "logs": "ok", "duration_s": 0.2, "mode": "fake"}
+
+        def run_browser_qa(self, **kwargs):
+            return {
+                "ok": True, "skipped": False, "pages_checked": 1, "issues": [],
+                "pages": [{"route": "/", "screenshot": "01_home.png"}],
+                "screenshots": [{"filename": "01_home.png", "route": "/", "status": "200"}],
+            }
+
+    eng_qa = OrchestrationEngine(store, LowVisualQARunner(), workspace_mgr=ws, sandbox=PassBrowserSandbox())
+    # Run 1: visual=5 -> fails once (visual_fail_count=1)
+    store.enqueue_job(pid, task_id="QA-CAP-1", role="QA", title="QA 1", payload={"kind": "qa_verify"})
+    asyncio.run(eng_qa._run_qa_job(store.claim_next_job()))
+    t1 = store.get_latest_artifact(pid, "test_result")["data_json"]
+    assert t1["passed"] is False and t1["visual_fail_count"] == 1
+
+    # Run 2: visual=5 again -> MAX_VISUAL_POLISH_CYCLES=1 reached -> capped & handed to Human UAT!
+    store.enqueue_job(pid, task_id="QA-CAP-2", role="QA", title="QA 2", payload={"kind": "qa_verify"})
+    asyncio.run(eng_qa._run_qa_job(store.claim_next_job()))
+    t2 = store.get_latest_artifact(pid, "test_result")["data_json"]
+    assert t2["passed"] is True and t2["visual_capped"] is True
+    assert any(u["id"] == "UAT-VIS" for u in t2["human_uat_checklist"])
+    assert any("micro" in u["check"].lower() for u in t2["human_uat_checklist"])
+    assert "qa.visual_cap_handed_to_human" in [e["event_type"] for e in store.list_events(pid)]
+    assert qa_llm_count == 2
+
+    # Run 3: unchanged Git HEAD & Req -> QA 0-Token Hash Cache HIT (still 2 LLM calls!)
+    store.enqueue_job(pid, task_id="QA-CAP-3", role="QA", title="QA 3", payload={"kind": "qa_verify"})
+    asyncio.run(eng_qa._run_qa_job(store.claim_next_job()))
+    assert qa_llm_count == 2
+    assert "qa.hash_cache_hit" in [e["event_type"] for e in store.list_events(pid)]
+
 
 
 

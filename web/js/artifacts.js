@@ -251,6 +251,7 @@ function renderTestResultView(data, projId) {
   const brShots = br.screenshots || [];
   const visScore = data.visual_ux_score;
   const visNotes = data.visual_ux_notes || '';
+  const uatList = data.human_uat_checklist || [];
   return `
     <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:14px">
       <span class="tag ${passed ? 'ok' : 'danger'}">Kết luận QA: ${passed ? 'PASS' : 'FAIL'}</span>
@@ -263,6 +264,11 @@ function renderTestResultView(data, projId) {
     </div>
     <p style="margin:0 0 14px;font-size:13.5px;color:var(--ink-secondary)">${esc(data.summary || '')}</p>
     ${visNotes ? `<div class="card-surface" style="padding:10px 14px;margin-bottom:14px;font-size:13px"><strong>Đánh giá Visual &amp; UX (${visScore != null ? `${esc(visScore)}/10` : '—'}):</strong> ${esc(visNotes)}</div>` : ''}
+    ${uatList.length ? `
+      <div class="card-surface" style="padding:10px 14px;margin-bottom:14px">
+        <strong style="display:block;font-size:12.5px;margin-bottom:6px">Phiếu Nghiệm Thu Con Người · Tầng T3 (${uatList.length} mục)</strong>
+        ${uatList.map((u) => `<div style="font-size:12.5px;margin:4px 0"><span class="tag">${esc(u.tier || 'T3')}</span> <strong>${esc(u.fr_id || '')}</strong>: ${esc(u.check || '')}</div>`).join('')}
+      </div>` : ''}
     ${brIssues.length ? `
       <div class="section-block">
         <h4>Lỗi phát hiện bởi Trình duyệt thật · Playwright BrowserEnv (${brIssues.length})</h4>

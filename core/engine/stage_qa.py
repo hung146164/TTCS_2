@@ -14,13 +14,17 @@ from typing import Any
 
 from ..contracts import (
     AdversarialQAPlanEnvelope,
+    FRCheckItem,
     QABugItem,
     QAResponseEnvelope,
 )
 from ..docker_sandbox import FLUTTER_WEB_OFFLINE_FONT_CMD
+from ..qa_triage import build_fail_fast_bugs, build_human_uat_checklist, compute_input_hash
 from ..runtime_stacks import get_runtime_stack
 from .helpers import _build_metrics, _merge_usage
 from .prompts import QA_ADVERSARIAL_SYSTEM_PROMPT, QA_SYSTEM_PROMPT
+
+MAX_VISUAL_POLISH_CYCLES = 1
 
 
 class QAStageMixin:
@@ -39,16 +43,55 @@ class QAStageMixin:
         adr_art = self.store.get_latest_artifact(project_id, "adr")
         dep_art = self.store.get_latest_artifact(project_id, "deployment_manifest")
         repo_snapshot = await asyncio.to_thread(self.workspace_mgr.get_repo_snapshot, project_id, max_total_chars=30000)
-
         safe_pid = project_id
         file_tree = repo_snapshot["file_tree"]
+        is_flutter = bool(stack_spec.supports_flutter or "pubspec.yaml" in file_tree)
+        allow_browser = str(policy.get("allow_browser_qa", "allow")) == "allow"
+        prev_test_art = self.store.get_latest_artifact(project_id, "test_result")
+        payload_qa = job.get("payload_json") or {}
+        try:
+            git_head_sha = await asyncio.to_thread(self.workspace_mgr.get_head_sha, self.workspace_mgr.root / safe_pid)
+        except Exception:
+            git_head_sha = ""
+        qa_input_hash = compute_input_hash(
+            git_head_sha,
+            req_art["version"] if req_art else 0,
+            is_flutter,
+            allow_browser,
+            sorted(file_tree[:80]),
+        )
+        prev_test_data = (prev_test_art.get("data_json") or {}) if prev_test_art else {}
+        if (
+            prev_test_art
+            and not payload_qa.get("force")
+            and bool(prev_test_data.get("passed"))
+            and prev_test_data.get("input_hash") == qa_input_hash
+            and git_head_sha
+        ):
+            elapsed_hit = round(time.monotonic() - started, 1)
+            self.store.add_event(
+                project_id,
+                "QA",
+                "qa.hash_cache_hit",
+                f"0-Token QA Hash Cache HIT ({git_head_sha[:8]}): mã nguồn & đặc tả không đổi — tái dùng kết quả QA PASS v{prev_test_art['version']}.",
+                {"job_id": job["id"], "input_hash": qa_input_hash, "git_head_sha": git_head_sha},
+            )
+            self.store.complete_job(
+                job["id"],
+                worker_name="Hash Cache (0-token)",
+                model_used="0-token-cache",
+                result={"artifact_id": prev_test_art["id"], "passed": True, "cached": True, "duration_s": elapsed_hit},
+                metrics=_build_metrics({"usage": {}, "llm_calls": 0}, elapsed_hit, extra={"cache_hit": True}),
+                lease_token=job.get("lease_token"),
+            )
+            return
+
         has_py = any(f.endswith(".py") for f in file_tree)
         has_py_tests = any(
             (f.startswith("tests/") or "/tests/" in f or f.split("/")[-1].startswith("test_")) and f.endswith(".py")
             for f in file_tree
         )
         has_pkg = "package.json" in file_tree
-        is_flutter = bool(stack_spec.supports_flutter or "pubspec.yaml" in file_tree)
         qa_cmds: list[str] = []
         if is_flutter:
             pub_flag = "" if policy.get("network_install") == "allow" else "--no-pub"
@@ -111,22 +154,26 @@ class QAStageMixin:
 
         is_retest = bool((job.get("payload_json") or {}).get("retest"))
 
-        # Step 2/4: Phase 4 Adversarial QA Cấp 2 (Creator vs. Verifier on isolated worktree — Python stacks only)
+        # Step 2/4: Phase 4 Adversarial QA Cấp 2 (only run if T0 Sandbox PASS & Python stack & not retest!)
         adversarial_run: dict[str, Any] = {
             "ok": True,
             "skipped": True,
-            "reason": "Chế độ Retest nhanh (0-token): dùng bộ test dự án + BrowserEnv xác định"
-            if is_retest
+            "reason": "Bỏ qua QA Cấp 2 vì T0 Sandbox đang FAIL (Fail-Fast 0-token)"
+            if not sandbox_res["ok"]
             else (
-                "Dự án Flutter/non-Python kiểm thử bằng test native + Playwright (không chạy pytest)"
-                if (is_flutter or not stack_spec.supports_python)
-                else "Không sinh thêm test phản biện"
+                "Chế độ Retest nhanh (0-token): dùng bộ test dự án + BrowserEnv xác định"
+                if is_retest
+                else (
+                    "Dự án Flutter/non-Python kiểm thử bằng test native + Playwright (không chạy pytest)"
+                    if (is_flutter or not stack_spec.supports_python)
+                    else "Không sinh thêm test phản biện"
+                )
             ),
             "logs": "",
             "duration_s": 0.0,
         }
         adv_plan: AdversarialQAPlanEnvelope | None = None
-        if has_py and stack_spec.supports_python and not is_flutter and not is_retest:
+        if sandbox_res["ok"] and has_py and stack_spec.supports_python and not is_flutter and not is_retest:
             self._emit_progress(project_id, job, "2/4 QA Cấp 2 (Creator vs. Verifier): sinh bộ test phản biện độc lập trên worktree riêng…")
             try:
                 adv_res, adv_meta = await self.runner.invoke_json(
@@ -186,18 +233,19 @@ class QAStageMixin:
                 async with self._git_lock(project_id):
                     await asyncio.to_thread(self.workspace_mgr.cleanup_worktree, project_id, qa_wt_id)
 
-        # Step 3/4: Phase 4 BrowserEnv Playwright Headless Audit (air-gapped --network none)
+        # Step 3/4: Phase 4 BrowserEnv Playwright Headless Audit (T1 — only run if T0 Sandbox PASS!)
         browser_qa_run: dict[str, Any] = {
             "ok": True,
             "skipped": True,
-            "reason": "Tắt bởi policy hoặc chưa có web entrypoint",
+            "reason": "Bỏ qua BrowserEnv vì T0 Sandbox đang FAIL (Fail-Fast 0-token)"
+            if not sandbox_res["ok"]
+            else "Tắt bởi policy hoặc chưa có web entrypoint",
             "issues": [],
             "pages": [],
             "screenshots": [],
         }
-        allow_browser = str(policy.get("allow_browser_qa", "allow")) == "allow"
         eff_start_cmd = (adv_plan.start_command.strip() if adv_plan and adv_plan.start_command.strip() else auto_start_cmd)
-        if allow_browser and eff_start_cmd and self.sandbox.enabled and hasattr(self.sandbox, "run_browser_qa"):
+        if sandbox_res["ok"] and allow_browser and eff_start_cmd and self.sandbox.enabled and hasattr(self.sandbox, "run_browser_qa"):
             audit_routes: list[str] = list(template_routes)
             if adv_plan:
                 for r in adv_plan.routes_to_audit:
@@ -287,15 +335,19 @@ class QAStageMixin:
             },
         }
 
-        prev_test_art = self.store.get_latest_artifact(project_id, "test_result")
-        prev_visual_score = (prev_test_art.get("data_json") or {}).get("visual_ux_score") if prev_test_art else None
-        prev_failed_visual = isinstance(prev_visual_score, (int, float)) and prev_visual_score < 6
+        prev_visual_score = prev_test_data.get("visual_ux_score")
+        prev_visual_fails = int(prev_test_data.get("visual_fail_count") or 0)
+        prev_failed_visual = (
+            isinstance(prev_visual_score, (int, float))
+            and prev_visual_score < 6
+            and not bool(prev_test_data.get("visual_capped"))
+        )
 
-        # Collect captured `.qa_evidence/*.png` screenshots for Multimodal Visual & UX Critique Gate
+        # Collect captured `.qa_evidence/*.png` screenshots for Multimodal Visual & UX Critique Gate (T2)
         qa_abs_images: list[str] = []
         qa_rel_images: list[str] = []
+        repo_dir_qa = self.workspace_mgr.root / safe_pid
         if not browser_qa_run.get("skipped") and (browser_qa_run.get("screenshots") or []):
-            repo_dir_qa = self.workspace_mgr.root / safe_pid
             for shot in (browser_qa_run.get("screenshots") or [])[:3]:
                 fname = str((shot or {}).get("filename") or "").strip()
                 if not fname or "/" in fname or "\\" in fname or ".." in fname:
@@ -305,14 +357,49 @@ class QAStageMixin:
                     qa_abs_images.append(str(cand_p))
                     qa_rel_images.append(f"{safe_pid}/.qa_evidence/{fname}")
 
+        t1_has_blocking = (
+            not browser_qa_run.get("skipped")
+            and (
+                not browser_qa_run.get("ok")
+                or any(str(i.get("severity") or "high") in ("critical", "high") for i in (browser_qa_run.get("issues") or []))
+            )
+        )
+        t0_t1_failed = (not sandbox_res["ok"]) or t1_has_blocking
+
         det_all_pass = (
             bool(sandbox_res.get("ok"))
             and bool(adversarial_run.get("skipped") or adversarial_run.get("ok"))
             and bool(browser_qa_run.get("skipped") or (browser_qa_run.get("ok") and not (browser_qa_run.get("issues") or [])))
         )
-        if is_retest and det_all_pass and not prev_failed_visual:
-            from ..contracts import FRCheckItem
 
+        if t0_t1_failed:
+            # Rule 2 (Fail-Fast 0-Token Pyramid): T0 or T1 already caught concrete failures -> skip ALL QA LLM calls!
+            ff_bugs = await asyncio.to_thread(
+                build_fail_fast_bugs,
+                sandbox_res=sandbox_res,
+                browser_qa_run=browser_qa_run,
+                commands=qa_cmds,
+                workdir=repo_dir_qa,
+            )
+            failed_tier = "T0 (Docker Sandbox)" if not sandbox_res["ok"] else "T1 (BrowserEnv Playwright)"
+            qa_res = QAResponseEnvelope(
+                summary=(
+                    f"Fail-Fast 0-Token ở tầng {failed_tier}: phát hiện {len(ff_bugs)} lỗi kỹ thuật xác định — "
+                    "bỏ qua lượt gọi LLM QA để tiết kiệm token và trả thẳng về Coding sửa."
+                ),
+                passed=False,
+                fr_checks=[],
+                bugs=ff_bugs,
+            )
+            meta = {"connection_name": "Deterministic QA Gate", "provider": "builtin", "model": "0-token-fail-fast", "usage": {}, "llm_calls": 0}
+            self.store.add_event(
+                project_id,
+                "QA",
+                "qa.fail_fast_t0_t1",
+                f"Fail-Fast 0-Token ({failed_tier}): đóng gói {len(ff_bugs)} bug xác định mà không tốn 1 token LLM QA nào!",
+                {"job_id": job["id"], "tier": failed_tier, "bug_count": len(ff_bugs)},
+            )
+        elif is_retest and det_all_pass and not prev_failed_visual:
             fr_items = [
                 FRCheckItem(fr_id=str(r.get("id") or "FR"), status="pass", evidence="0-token Retest Fast-Pass: Docker Sandbox & BrowserEnv đều PASS 0 lỗi.")
                 for r in ((req_art["data_json"] or {}).get("requirements") or [])[:20]
@@ -362,6 +449,8 @@ class QAStageMixin:
         visual_score = qa_res.visual_ux_score
         visual_notes = (qa_res.visual_ux_notes or "").strip()
         visual_ok = True
+        visual_capped = False
+        visual_fail_count = prev_visual_fails
         if visual_score is not None:
             self.store.add_event(
                 project_id,
@@ -371,20 +460,40 @@ class QAStageMixin:
                 {"job_id": job["id"], "visual_ux_score": visual_score, "screenshots_attached": len(qa_abs_images)},
             )
             if visual_score < 6:
-                visual_ok = False
-                if not any(b.severity in ("critical", "high") for b in combined_bugs):
-                    combined_bugs.append(
-                        QABugItem(
-                            id=f"BUG-{next_bug_idx:02d}",
-                            severity="high",
-                            title=f"Chất lượng giao diện & trải nghiệm (Visual/UX) chưa đạt chuẩn ({visual_score}/10)",
-                            repro_steps="Mở màn hình chính ứng dụng trên trình duyệt/mobile và đối chiếu ảnh chụp `.qa_evidence/`",
-                            expected="Visual/UX >= 6/10: đồ họa nhiều lớp chỉn chu, bố cục cân đối, dữ liệu tự nhiên, đầy đủ điều khiển & phản hồi",
-                            actual=visual_notes or "Giao diện sơ sài, bố cục mất cân đối hoặc trải nghiệm chưa đạt chuẩn.",
-                            affected_files=[],
+                if prev_visual_fails < MAX_VISUAL_POLISH_CYCLES:
+                    visual_ok = False
+                    visual_fail_count = prev_visual_fails + 1
+                    if not any(b.severity in ("critical", "high") for b in combined_bugs):
+                        combined_bugs.append(
+                            QABugItem(
+                                id=f"BUG-{next_bug_idx:02d}",
+                                severity="high",
+                                title=f"Chất lượng giao diện & trải nghiệm (Visual/UX) chưa đạt chuẩn ({visual_score}/10)",
+                                repro_steps="Mở màn hình chính ứng dụng trên trình duyệt/mobile và đối chiếu ảnh chụp `.qa_evidence/`",
+                                expected="Visual/UX >= 6/10: đồ họa nhiều lớp chỉn chu, bố cục cân đối, dữ liệu tự nhiên, đầy đủ điều khiển & phản hồi",
+                                actual=visual_notes or "Giao diện sơ sài, bố cục mất cân đối hoặc trải nghiệm chưa đạt chuẩn.",
+                                affected_files=[],
+                            )
                         )
+                        next_bug_idx += 1
+                else:
+                    # Rule 3 (Max 1 Visual Polish Cycle): Stop AI aesthetic loops and hand final call to Human UAT!
+                    visual_capped = True
+                    visual_ok = True
+                    self.store.add_event(
+                        project_id,
+                        "QA",
+                        "qa.visual_cap_handed_to_human",
+                        f"Đạt trần {MAX_VISUAL_POLISH_CYCLES} vòng chỉnh Visual/UX ({visual_score}/10) — dừng AI tranh luận, bàn giao Con người chấm tại Cổng #3!",
+                        {"job_id": job["id"], "visual_ux_score": visual_score, "visual_fail_count": visual_fail_count},
                     )
-                    next_bug_idx += 1
+
+        human_uat_checklist = build_human_uat_checklist(
+            req_data,
+            is_flutter=is_flutter,
+            visual_capped=visual_capped,
+            visual_notes=visual_notes,
+        )
 
         if not adversarial_run.get("skipped") and not adversarial_run.get("ok"):
             if not any("phản biện" in t or "adversarial" in t for t in existing_titles):
@@ -425,7 +534,8 @@ class QAStageMixin:
         adv_ok = bool(adversarial_run.get("skipped") or adversarial_run.get("ok"))
         browser_ok = bool(browser_qa_run.get("skipped") or browser_qa_run.get("ok"))
         has_blocking_bug = any(b.severity in ("critical", "high") for b in combined_bugs)
-        effective_passed = bool(qa_res.passed and sandbox_res["ok"] and adv_ok and browser_ok and visual_ok and not has_blocking_bug)
+        qa_pass_flag = True if visual_capped else bool(qa_res.passed)
+        effective_passed = bool(qa_pass_flag and sandbox_res["ok"] and adv_ok and browser_ok and visual_ok and not has_blocking_bug)
 
         if not self.store.verify_job_lease(job["id"], job.get("lease_token")):
             return
@@ -441,8 +551,12 @@ class QAStageMixin:
             data={
                 "passed": effective_passed,
                 "summary": qa_res.summary,
+                "input_hash": qa_input_hash,
                 "visual_ux_score": visual_score,
                 "visual_ux_notes": visual_notes,
+                "visual_fail_count": visual_fail_count,
+                "visual_capped": visual_capped,
+                "human_uat_checklist": human_uat_checklist,
                 "sandbox_run": sandbox_res,
                 "adversarial_run": adversarial_run,
                 "browser_qa": browser_qa_run,

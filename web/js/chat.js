@@ -250,13 +250,27 @@ function renderDecisionCards() {
   if (testArt && proj.stage >= 4 && testArt.status === 'in_review') {
     const passed = Boolean(testArt.data_json?.passed);
     const bugCount = (bugArt?.data_json?.bugs || []).length;
+    const uatList = testArt.data_json?.human_uat_checklist || [];
+    const visScore = testArt.data_json?.visual_ux_score;
     blocks.push(`
       <section class="decision-card ${passed ? 'done' : 'objection'}">
         <div class="decision-head">
           <h3>Cổng duyệt #3 · Kiểm thử độc lập (QA v${testArt.version})</h3>
-          <span class="tag ${passed ? 'ok' : 'warn'}">${passed ? 'QA PASS' : `${bugCount || 1} lỗi cần xem`}</span>
+          <div style="display:flex;gap:6px;align-items:center">
+            ${visScore != null ? `<span class="tag ${visScore >= 6 ? 'ok' : 'warn'}">Visual/UX ${esc(visScore)}/10</span>` : ''}
+            <span class="tag ${passed ? 'ok' : 'warn'}">${passed ? 'QA PASS' : `${bugCount || 1} lỗi cần xem`}</span>
+          </div>
         </div>
         <p>${esc(testArt.data_json?.summary || 'Phòng QA đã chạy kiểm thử thật trong Docker Sandbox.')}</p>
+        ${uatList.length ? `
+          <div style="margin:8px 0 12px;padding:10px 12px;border-radius:8px;background:var(--surface-2);border:1px solid var(--border)">
+            <div style="font-size:12px;font-weight:600;margin-bottom:6px">Phiếu Nghiệm Thu Con Người · 2 phút (Tầng T3 — phần máy không tự test được):</div>
+            ${uatList.map((u) => `
+              <label style="display:flex;gap:8px;align-items:flex-start;font-size:12.5px;margin:4px 0;cursor:pointer">
+                <input type="checkbox" style="margin-top:3px">
+                <span><strong>[${esc(u.fr_id || 'UAT')}]</strong> ${esc(u.check || '')}</span>
+              </label>`).join('')}
+          </div>` : ''}
         <div class="decision-actions">
           <button class="btn sm primary" type="button" id="approveGate3Btn">Duyệt QA &amp; Chạy thử Docker (Cổng #3)</button>
           ${!passed && bugArt && !codingRunning ? `<button class="btn sm" type="button" id="dispatchBugfixBtn">Giao Coding sửa Bug</button>` : ''}
