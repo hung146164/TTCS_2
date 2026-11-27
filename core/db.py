@@ -936,6 +936,7 @@ class CoreStore:
             "output_tokens": 0,
             "thinking_tokens": 0,
             "total_tokens": 0,
+            "wasted_tokens": 0,
             "duration_s": 0.0,
         }
         with self.engine.begin() as conn:
@@ -947,11 +948,12 @@ class CoreStore:
             bucket = by_role[role]
             m = r["metrics_json"] or {}
             res = r["result_json"] or {}
-            dur = float(m.get("duration_s") or res.get("duration_s") or 0.0)
-            in_tok = int(m.get("input_tokens") or 0)
-            out_tok = int(m.get("output_tokens") or 0)
-            think_tok = int(m.get("thinking_tokens") or 0)
-            tot_tok = int(m.get("total_tokens") or (in_tok + out_tok))
+            b_usage = ((m.get("budget") or {}).get("lifetime_usage") or {}) if isinstance(m.get("budget"), dict) else {}
+            dur = float(m.get("duration_s") or res.get("duration_s") or b_usage.get("wall_seconds") or 0.0)
+            in_tok = int(m.get("input_tokens") or b_usage.get("input_tokens") or 0)
+            out_tok = int(m.get("output_tokens") or b_usage.get("output_tokens") or 0)
+            think_tok = int(m.get("thinking_tokens") or b_usage.get("thinking_tokens") or 0)
+            tot_tok = int(m.get("total_tokens") or b_usage.get("total_tokens") or (in_tok + out_tok))
             autofix_r = int(m.get("autofix_rounds") or 0)
 
             for target in (bucket, totals):
@@ -965,6 +967,7 @@ class CoreStore:
                         target["autofix_rounds"] += autofix_r
                 elif r["status"] in ("failed", "blocked"):
                     target["failed"] += 1
+                    target["wasted_tokens"] = target.get("wasted_tokens", 0) + tot_tok
                 target["input_tokens"] += in_tok
                 target["output_tokens"] += out_tok
                 target["thinking_tokens"] += think_tok

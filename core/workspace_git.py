@@ -139,6 +139,52 @@ class ProjectWorkspaceManager:
             return f"{safe_tid}__{exec_short}"
         return safe_tid
 
+    def has_task_checkpoint(self, project_id: str, task_id: str) -> bool:
+        repo = self.project_dir(project_id)
+        if not (repo / ".git").exists():
+            return False
+        cp_branch = f"checkpoint/{_safe_segment(task_id)}"
+        res = _run_git(repo, ["rev-parse", "--verify", f"refs/heads/{cp_branch}"], check=False)
+        return res.returncode == 0
+
+    def clear_task_checkpoint(self, project_id: str, task_id: str) -> None:
+        repo = self.project_dir(project_id)
+        if not (repo / ".git").exists():
+            return
+        cp_branch = f"checkpoint/{_safe_segment(task_id)}"
+        _run_git(repo, ["branch", "-D", cp_branch], check=False)
+
+    def save_task_checkpoint(
+        self,
+        project_id: str,
+        task_id: str,
+        *,
+        execution_id: str = "",
+        reason: str = "",
+    ) -> str | None:
+        """
+        Save in-progress worktree changes onto `checkpoint/{task_id}` (never touching `main`)
+        so retries resume right where Coding left off instead of burning tokens from scratch.
+        """
+        repo = self.project_dir(project_id)
+        wt_key = self._worktree_key(task_id, execution_id)
+        wt_dir = repo / ".worktrees" / wt_key
+        if not wt_dir.exists() or not (repo / ".git").exists():
+            return None
+        _run_git(wt_dir, ["add", "-A"], check=False)
+        status = _run_git(wt_dir, ["status", "--porcelain"], check=False).stdout.strip()
+        if status:
+            msg = f"checkpoint({task_id}): {(reason or 'saved before failure')[:120]}"
+            _run_git(wt_dir, ["commit", "-m", msg], check=False)
+        branch = f"task/{wt_key}"
+        ahead = _run_git(repo, ["rev-list", "--count", f"main..{branch}"], check=False).stdout.strip()
+        if int(ahead or "0") <= 0:
+            return None
+        cp_branch = f"checkpoint/{_safe_segment(task_id)}"
+        _run_git(repo, ["branch", "-f", cp_branch, branch], check=False)
+        sha = _run_git(repo, ["rev-parse", "--short", cp_branch], check=False).stdout.strip()
+        return sha or None
+
     def create_task_worktree(
         self,
         project_id: str,
@@ -146,6 +192,7 @@ class ProjectWorkspaceManager:
         project_name: str = "",
         *,
         execution_id: str = "",
+        resume_checkpoint: bool = False,
     ) -> tuple[Path, str]:
         repo = self.ensure_repo(project_id, project_name=project_name)
         wt_key = self._worktree_key(task_id, execution_id)
@@ -153,6 +200,7 @@ class ProjectWorkspaceManager:
         wt_root.mkdir(parents=True, exist_ok=True)
         wt_dir = wt_root / wt_key
         branch = f"task/{wt_key}"
+        cp_branch = f"checkpoint/{_safe_segment(task_id)}"
 
         # Clean up any leftover worktree/branch for this exact execution key
         _run_git(repo, ["worktree", "prune"], check=False)
@@ -161,7 +209,19 @@ class ProjectWorkspaceManager:
             shutil.rmtree(wt_dir, ignore_errors=True)
         _run_git(repo, ["branch", "-D", branch], check=False)
 
-        _run_git(repo, ["worktree", "add", "-b", branch, str(wt_dir), "main"])
+        start_ref = "main"
+        if resume_checkpoint and self.has_task_checkpoint(project_id, task_id):
+            # Resume directly from checkpoint if `main` is still an ancestor (zero-conflict fast resume!)
+            anc = _run_git(repo, ["merge-base", "--is-ancestor", "main", cp_branch], check=False)
+            if anc.returncode == 0:
+                start_ref = cp_branch
+
+        _run_git(repo, ["worktree", "add", "-b", branch, str(wt_dir), start_ref])
+        if resume_checkpoint and start_ref == "main" and self.has_task_checkpoint(project_id, task_id):
+            # `main` moved forward since checkpoint -> try non-destructive merge of checkpoint edits
+            m_res = _run_git(wt_dir, ["merge", "--no-ff", "--no-commit", cp_branch], check=False)
+            if m_res.returncode != 0:
+                _run_git(wt_dir, ["merge", "--abort"], check=False)
         rel_workdir = f"{_safe_segment(project_id)}/.worktrees/{wt_key}"
         return wt_dir, rel_workdir
 
@@ -470,6 +530,7 @@ class ProjectWorkspaceManager:
 
         commit_sha = _run_git(repo, ["rev-parse", "--short", "HEAD"]).stdout.strip()
         self.cleanup_worktree(project_id, task_id, execution_id=execution_id)
+        self.clear_task_checkpoint(project_id, task_id)
         return {
             "commit_sha": commit_sha,
             "changed_files": changed_files,

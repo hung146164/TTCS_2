@@ -332,15 +332,21 @@ class CodingStageMixin:
         seat_fallback_seen = False
 
         async with self._git_lock(project_id):
+            repo_dir = await asyncio.to_thread(self.workspace_mgr.ensure_repo, project_id, proj["name"])
+            # Always capture base_sha & baseline_tests from `main` so PreMergeGate enforces invariants even after checkpoint resume
+            base_sha = await asyncio.to_thread(self.workspace_mgr.get_head_sha, repo_dir)
+            baseline_tests = await asyncio.to_thread(self.workspace_mgr.count_test_cases, repo_dir)
+            resumed_from_checkpoint = await asyncio.to_thread(
+                self.workspace_mgr.has_task_checkpoint, project_id, task_id
+            )
             wt_dir, rel_workdir = await asyncio.to_thread(
                 self.workspace_mgr.create_task_worktree,
                 project_id,
                 task_id,
                 proj["name"],
                 execution_id=execution_id,
+                resume_checkpoint=resumed_from_checkpoint,
             )
-            base_sha = await asyncio.to_thread(self.workspace_mgr.get_head_sha, wt_dir)
-            baseline_tests = await asyncio.to_thread(self.workspace_mgr.count_test_cases, wt_dir)
             file_tree = await asyncio.to_thread(self.workspace_mgr.list_dir_files, wt_dir)
             ctx_budget = 9000 if policy.get("context_budget") == "compact" else 16000
             repo_snapshot = await asyncio.to_thread(
@@ -349,6 +355,15 @@ class CodingStageMixin:
                 file_tree,
                 target_files=allowed_files,
                 budget_chars=ctx_budget,
+            )
+        checkpoint_prev_error = str((job.get("metrics_json") or {}).get("checkpoint_error") or job.get("last_error") or "").strip()
+        if resumed_from_checkpoint:
+            self.store.add_event(
+                project_id,
+                "Coding",
+                "coding.checkpoint_resumed",
+                f"Khôi phục Checkpoint cho {task_id} — giữ nguyên mã nguồn đã viết ở lần trước, chỉ sửa phần lỗi còn lại!",
+                {"job_id": job["id"], "task_id": task_id, "execution_id": execution_id},
             )
 
         if stack_spec.supports_flutter:
@@ -499,6 +514,24 @@ class CodingStageMixin:
                 parts.extend(["", "--- YÊU CẦU BỔ SUNG / LỖI CẦN VÁ NGAY ---", extra_note])
             return "\n".join(parts)
 
+        def _build_agentic_fix_mission(fix_note: str, *, cmds: list[str] | None = None, is_resume: bool = False) -> str:
+            """Lightweight delta prompt (~75-85% smaller than full mission) for Autofix & Checkpoint Resume."""
+            header = (
+                f"TIẾP TỤC TỪ CHECKPOINT CHO TASK `{task_id}` (toàn bộ tệp lần trước đã được giữ nguyên trong thư mục hiện tại — TUYỆT ĐỐI KHÔNG viết lại từ đầu những file đã đúng!)."
+                if is_resume
+                else f"VÁ LỖI CỤC BỘ TRONG WORKTREE HIỆN TẠI CHO TASK `{task_id}` (KHÔNG đọc lại hay viết lại các file không liên quan!)."
+            )
+            return "\n".join([
+                header,
+                f"- Mục tiêu task: {task_info.get('title', task_id)}",
+                f"- Phạm vi được phép (allowed_files): {', '.join(allowed_files[:14])}",
+                f"- Lệnh verify bắt buộc: {' && '.join(cmds or default_verify)}",
+                "- Quy tắc cứng: chỉ mở & sửa đúng tệp gây lỗi, chạy lại lệnh verify để xác nhận PASS 100%, NGHIÊM CẤM xóa test hoặc chạm `tests_contract/`.",
+                "",
+                "--- LỖI CẦN VÁ NGAY ---",
+                fix_note,
+            ])
+
         try:
             async def _call_agentic(*, prompt_txt: str, seat_name: str, timeout_s: int) -> tuple[str, dict[str, Any]]:
                 sig_a = inspect.signature(self.runner.invoke_agentic_workspace)
@@ -529,14 +562,27 @@ class CodingStageMixin:
 
             can_try_agentic = type(self.runner) is RoleLLMRunner or bool(getattr(self.runner, "supports_agentic", False))
             if can_try_agentic:
-                self._emit_progress(
-                    project_id,
-                    job,
-                    f"1/5 Chế độ Agentic CLI thật trong Worktree ({rel_workdir}) — AI tự đọc/sửa file & chạy test lặp nhiều bước…",
-                )
+                if resumed_from_checkpoint:
+                    self._emit_progress(
+                        project_id,
+                        job,
+                        f"1/5 Khôi phục Checkpoint ({rel_workdir}) — giữ nguyên code đã viết, chỉ sửa nốt lỗi cuối…",
+                    )
+                    resume_note = (
+                        f"Lần chạy trước đã viết sẵn mã nguồn trong thư mục này nhưng dừng vì:\n{checkpoint_prev_error[:2400]}\n\n"
+                        "Hãy kiểm tra nhanh `git status`, giữ nguyên các phần đã làm tốt và chỉ sửa dứt điểm nguyên nhân lỗi trên cho tới khi verify PASS 100%."
+                    )
+                    initial_agentic_prompt = _build_agentic_fix_mission(resume_note, cmds=default_verify, is_resume=True)
+                else:
+                    self._emit_progress(
+                        project_id,
+                        job,
+                        f"1/5 Chế độ Agentic CLI thật trong Worktree ({rel_workdir}) — AI tự đọc/sửa file & chạy test lặp nhiều bước…",
+                    )
+                    initial_agentic_prompt = _build_agentic_mission()
                 try:
                     agentic_summary, meta = await _call_agentic(
-                        prompt_txt=_build_agentic_mission(),
+                        prompt_txt=initial_agentic_prompt,
                         seat_name=active_seat,
                         timeout_s=360,
                     )
@@ -806,7 +852,7 @@ class CodingStageMixin:
                     )
                     try:
                         fix_summary, meta = await _call_agentic(
-                            prompt_txt=_build_agentic_mission(fix_note),
+                            prompt_txt=_build_agentic_fix_mission(fix_note, cmds=verify_cmds, is_resume=False),
                             seat_name=active_seat,
                             timeout_s=300,
                         )
@@ -1040,19 +1086,35 @@ class CodingStageMixin:
                     f"{task_id}: {code_res.summary[:90]}",
                     execution_id=execution_id,
                 )
-        except BaseException:
-            # Must catch BaseException so asyncio.CancelledError (user Cancel) ALWAYS rolls back & deletes temp worktree/branch!
+        except BaseException as exc:
+            # User explicit Cancel -> clean rollback (clear checkpoint too).
+            # Non-cancel failures -> save Git checkpoint branch so Retry resumes from existing worktree instead of starting over!
+            saved_cp_sha = None
+            if isinstance(exc, asyncio.CancelledError):
+                await asyncio.to_thread(self.workspace_mgr.clear_task_checkpoint, project_id, task_id)
+            else:
+                try:
+                    saved_cp_sha = await asyncio.to_thread(
+                        self.workspace_mgr.save_task_checkpoint,
+                        project_id,
+                        task_id,
+                        execution_id=execution_id,
+                        reason=str(exc)[:180],
+                    )
+                except Exception:
+                    saved_cp_sha = None
             try:
-                self.store.update_job_metrics(
-                    job["id"],
-                    {
-                        "budget": budget.to_dict(),
-                        "execution_id": execution_id,
-                        "escalated_to_lead": lead_used,
-                        "seat_fallback": seat_fallback_seen,
-                        "failure_classifications": failure_history[-6:],
-                    },
-                )
+                cp_patch: dict[str, Any] = {
+                    "budget": budget.to_dict(),
+                    "execution_id": execution_id,
+                    "escalated_to_lead": lead_used,
+                    "seat_fallback": seat_fallback_seen,
+                    "failure_classifications": failure_history[-6:],
+                }
+                if saved_cp_sha:
+                    cp_patch["checkpoint_sha"] = saved_cp_sha
+                    cp_patch["checkpoint_error"] = str(exc)[:2400]
+                self.store.update_job_metrics(job["id"], cp_patch)
             except Exception:
                 pass
             await asyncio.to_thread(self.workspace_mgr.cleanup_worktree, project_id, task_id, execution_id=execution_id)

@@ -2124,6 +2124,39 @@ def test_premerge_expands_untracked_subdirs_and_matches_flutter_mainactivity(tmp
     ws.cleanup_worktree("p_fl", "T-01", execution_id="exec12345678")
 
 
+def test_checkpoint_resumable_worktree_preserves_progress_without_touching_main(tmp_path):
+    """Token-Saver: failed Coding saves `checkpoint/{task_id}`, Retry resumes existing files & cleans checkpoint on merge."""
+    from core.workspace_git import ProjectWorkspaceManager
+
+    ws = ProjectWorkspaceManager(tmp_path / "ws")
+    ws.commit_direct("p_cp", [{"path": "app.py", "content": "X = 0\n"}], "init")
+
+    # Attempt 1 writes 2 files then fails -> save_task_checkpoint + cleanup_worktree
+    wt1, _ = ws.create_task_worktree("p_cp", "T-01", "CP", execution_id="exec_aaa11111")
+    (wt1 / "dataset.json").write_text("[1, 2, 3]", encoding="utf-8")
+    (wt1 / "app.py").write_text("X = 1  # almost fixed\n", encoding="utf-8")
+    cp_sha = ws.save_task_checkpoint("p_cp", "T-01", execution_id="exec_aaa11111", reason="verify failed")
+    assert cp_sha is not None
+    ws.cleanup_worktree("p_cp", "T-01", execution_id="exec_aaa11111")
+
+    # `main` is STILL untouched!
+    assert ws.read_file("p_cp", "app.py").strip() == "X = 0"
+    assert ws.has_task_checkpoint("p_cp", "T-01") is True
+
+    # Attempt 2 resumes directly from checkpoint -> dataset.json is ALREADY there!
+    wt2, _ = ws.create_task_worktree("p_cp", "T-01", "CP", execution_id="exec_bbb22222", resume_checkpoint=True)
+    assert (wt2 / "dataset.json").read_text(encoding="utf-8") == "[1, 2, 3]"
+    assert "almost fixed" in (wt2 / "app.py").read_text(encoding="utf-8")
+
+    # Fix last line and merge -> main updated & checkpoint branch automatically cleaned up!
+    (wt2 / "app.py").write_text("X = 42\n", encoding="utf-8")
+    merged = ws.commit_and_merge_worktree("p_cp", "T-01", "T-01 done", execution_id="exec_bbb22222")
+    assert ws.read_file("p_cp", "app.py").strip() == "X = 42"
+    assert "dataset.json" in merged["file_tree"]
+    assert ws.has_task_checkpoint("p_cp", "T-01") is False
+
+
+
 
 
 
