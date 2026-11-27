@@ -34,8 +34,16 @@ _WEB_SPEECH_RECOGNITION_RE = re.compile(r"(?:webkitSpeechRecognition|SpeechRecog
 _WEB_SPEECH_ONEND_RE = re.compile(r"(?:['\"]onend['\"]|\.onend\b|addEventListener\s*\(\s*['\"]end['\"])", re.I)
 
 
+def _norm_rel(path: str) -> str:
+    """Normalize a workspace-relative path without stripping leading dots from dotfiles like `.github/`."""
+    s = str(path or "").strip().replace("\\", "/")
+    while s.startswith("./"):
+        s = s[2:]
+    return s.lstrip("/")
+
+
 def _match_glob(rel_path: str, pattern: str) -> bool:
-    pat = (pattern or "").strip().lstrip("./").replace("\\", "/")
+    pat = _norm_rel(pattern)
     if not pat:
         return False
     if pat in ("*", "**"):
@@ -95,7 +103,7 @@ def check_pre_merge_paths(
     ]
 
     for raw in changed_files or []:
-        rel = str(raw).strip().lstrip("./").replace("\\", "/")
+        rel = _norm_rel(raw)
         if not rel:
             continue
         if any(_match_glob(rel, p) for p in protected_paths):
@@ -135,7 +143,7 @@ def run_static_micro_gates(
     checked = 0
 
     for rel in changed_files or []:
-        norm = str(rel).strip().lstrip("./")
+        norm = _norm_rel(rel)
         if not norm:
             continue
         p = worktree_dir / norm
@@ -261,7 +269,7 @@ def _resolve_workspace_file(raw_path: str, worktree_dir: Path) -> tuple[str, Pat
         parts = clean[len("/workspaces/") :].split("/", 1)
         if len(parts) == 2:
             clean = parts[1]
-    clean = clean.lstrip("./")
+    clean = _norm_rel(clean)
     if not clean or clean.startswith(("/", "usr/", "opt/", "sdks/", "root/", "home/")):
         return None
     candidate = (worktree_dir / clean).resolve()

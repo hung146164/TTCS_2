@@ -58,4 +58,5 @@ Quy chuẩn thực chiến rút ra từ vận hành thật (BẮT BUỘC tuân t
 
 7. **Kiểm thử & Phân tích tĩnh**:
    - Không để `TODO`, `UnimplementedError`, hoặc widget test chạm `context` sau `dispose()`.
+   - KHÔNG tự tạo hay chỉnh sửa `.github/workflows/*.yml` (bị PreMergeGate bảo vệ — Orchestrator GitHub CI đã tự sinh workflow và tự chạy `bash tool/fetch_models.sh` trước khi `flutter build apk`).
    - Lệnh verify trong sandbox `--network none` CHỈ dùng `flutter analyze --no-pub --no-fatal-infos`, `flutter test --no-pub`, `flutter build web --no-pub --no-wasm-dry-run` (KHÔNG ghi `flutter build apk` hay `test -d ~/.pub-cache` vào `verify_commands`).

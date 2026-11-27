@@ -421,14 +421,20 @@ class ProjectWorkspaceManager:
 
     @staticmethod
     def get_changed_files_since(worktree_dir: Path, base_sha: str) -> list[str]:
-        """Return every modified, added, or deleted file relative to `base_sha` (covers both uncommitted & committed edits)."""
+        """Return net modified, added, or deleted files relative to `base_sha` (excluding files only created then deleted in a resumed checkpoint)."""
         changed: set[str] = set()
         if base_sha:
             diff_res = _run_git(worktree_dir, ["diff", "--name-only", base_sha], check=False)
             for line in (diff_res.stdout or "").splitlines():
-                s = line.strip()
+                s = line.strip().strip('"')
                 if s:
                     changed.add(s)
+            untracked_res = _run_git(worktree_dir, ["ls-files", "--others", "--exclude-standard"], check=False)
+            for line in (untracked_res.stdout or "").splitlines():
+                s = line.strip().strip('"')
+                if s:
+                    changed.add(s)
+            return sorted(changed)
         st_res = _run_git(worktree_dir, ["status", "--porcelain", "-uall"], check=False)
         for line in (st_res.stdout or "").splitlines():
             if len(line) > 3:

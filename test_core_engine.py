@@ -2863,6 +2863,47 @@ def test_pm_confirms_and_debates_ba_and_architect_up_to_2_rounds(tmp_path):
     ]
 
 
+def test_checkpoint_resume_deleted_protected_file_passes_premerge_and_preserves_dotfiles(tmp_path):
+    """When a checkpoint mistakenly creates `.github/workflows/build-apk.yml` and the resumed retry deletes it, net diff vs `main` MUST be clean and dotfile paths MUST NOT lose their leading dot."""
+    from core.harness_gates import check_pre_merge_paths
+    from core.workspace_git import ProjectWorkspaceManager
+
+    # 1. Dotfile prefix must be preserved when reporting protected path violations
+    bad = check_pre_merge_paths([".github/workflows/build-apk.yml", "lib/main.dart"], allowed_files=["*"], enforce_scope=False)
+    assert bad["ok"] is False
+    assert bad["protected_hits"] == [".github/workflows/build-apk.yml"]
+
+    # 2. Deleting a checkpoint-only file must disappear from `get_changed_files_since(wt, base_sha)`
+    ws = ProjectWorkspaceManager(tmp_path / "ckpt_ws")
+    pid = "proj_ckpt_netdiff"
+    ws.commit_direct(pid, [{"path": "lib/main.dart", "content": "void main() {}\n"}], "init")
+    repo_dir = ws.ensure_repo(pid, "CkptApp")
+    base_sha = ws.get_head_sha(repo_dir)
+
+    wt1, _ = ws.create_task_worktree(pid, "CODE-FIX-16", "CkptApp", execution_id="exec1")
+    (wt1 / "lib" / "main.dart").write_text("void main() { print('ok'); }\n", encoding="utf-8")
+    (wt1 / ".github" / "workflows").mkdir(parents=True, exist_ok=True)
+    (wt1 / ".github" / "workflows" / "build-apk.yml").write_text("name: bad\n", encoding="utf-8")
+    assert ".github/workflows/build-apk.yml" in ws.get_changed_files_since(wt1, base_sha)
+
+    # Save checkpoint & resume
+    ws.save_task_checkpoint(pid, "CODE-FIX-16", execution_id="exec1", reason="PreMerge blocked")
+    ws.cleanup_worktree(pid, "CODE-FIX-16", execution_id="exec1")
+    wt2, _ = ws.create_task_worktree(pid, "CODE-FIX-16", "CkptApp", execution_id="exec2", resume_checkpoint=True)
+    # Remove the mistakenly created protected file + add an untracked valid helper
+    (wt2 / ".github" / "workflows" / "build-apk.yml").unlink()
+    (wt2 / "tool").mkdir(parents=True, exist_ok=True)
+    (wt2 / "tool" / "fetch_models.sh").write_text("#!/usr/bin/env bash\n", encoding="utf-8")
+
+    net_changed = ws.get_changed_files_since(wt2, base_sha)
+    assert ".github/workflows/build-apk.yml" not in net_changed
+    assert "lib/main.dart" in net_changed
+    assert "tool/fetch_models.sh" in net_changed
+    gate = check_pre_merge_paths(net_changed, allowed_files=["*"], enforce_scope=False)
+    assert gate["ok"] is True, gate["summary"]
+
+
+
 
 
 
