@@ -272,7 +272,12 @@ class OrchestrationEngine(
         except Exception as exc:
             err = str(exc) or type(exc).__name__
             is_quota = _is_quota_error(err)
-            is_non_retryable = is_quota or "PreMerge path gate CHẶN" in err or "PreMergeGate CHẶN" in err
+            is_non_retryable = (
+                is_quota
+                or "PreMerge path gate CHẶN" in err
+                or "PreMergeGate CHẶN" in err
+                or "Docker Sandbox verify thất bại" in err
+            )
             updated = self.store.fail_job(job["id"], error=err, block=is_non_retryable, lease_token=lease_token)
             if updated and updated["status"] in ("failed", "blocked"):
                 hint = (
