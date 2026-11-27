@@ -2832,18 +2832,35 @@ def test_pm_confirms_and_debates_ba_and_architect_up_to_2_rounds(tmp_path):
     # Approve Gate #1 so Architect can run
     store.approve_artifact(pid, "requirement")
 
-    # 2. Architect round 0 (revise) -> round 1 (revise) -> round 2 (HARD-CAPPED at max 2 rounds -> approved for Human!)
+    # 2. Architect round 0 (revise) -> round 1 (HARD-CAPPED at max 1 round -> approved for Human!)
     store.enqueue_job(pid, task_id="ARCH-1", role="Architect", title="Arch v1", payload={"kind": "design_architecture"})
-    for expected_round in (0, 1, 2):
+    for expected_round in (0, 1):
         ajob = store.claim_next_job()
         assert ajob is not None and int((ajob.get("payload_json") or {}).get("debate_round") or 0) == expected_round
         asyncio.run(eng._run_architect_job(ajob))
-    # No 4th Architect job should be enqueued!
+    # No 3rd Architect job should be enqueued!
     assert store.claim_next_job() is None
     evs_final = [e["event_type"] for e in store.list_events(pid)]
-    assert evs_final.count("pm.review_architect_revise") == 2
+    assert evs_final.count("pm.review_architect_revise") == 1
     assert "pm.review_architect_confirmed" in evs_final
-    assert seen_review_calls == [("BA", 0), ("BA", 1), ("Architect", 0), ("Architect", 1), ("Architect", 2)]
+    assert seen_review_calls == [("BA", 0), ("BA", 1), ("Architect", 0), ("Architect", 1)]
+
+    # 3. Verify CI workflow includes optional tool/fetch_models.sh hook & Flutter verify normalizer strips offline-hostile commands
+    from core.github_ci import build_flutter_ci_workflow_yaml
+    wf_yaml = build_flutter_ci_workflow_yaml(build_mode="release", artifact_basename="app")
+    assert "tool/fetch_models.sh" in wf_yaml
+    norm_cmds = OrchestrationEngine._normalize_flutter_verify_commands([
+        "flutter --version && test -d ~/.pub-cache",
+        "flutter pub get",
+        "flutter analyze",
+        "flutter test",
+        "flutter build apk --debug --no-pub",
+    ])
+    assert norm_cmds == [
+        "flutter pub get --offline",
+        "flutter analyze --no-pub --no-fatal-infos",
+        "flutter test --no-pub",
+    ]
 
 
 

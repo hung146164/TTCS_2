@@ -43,7 +43,24 @@ class CodingStageMixin:
             c = (raw or "").strip()
             if not c:
                 continue
-            if re.match(r"^flutter\s+analyze\b", c):
+            low = c.lower()
+            # Filter out commands incompatible with air-gapped `--network none` Flutter verify sandbox
+            if any(
+                bad in low
+                for bad in (
+                    "~/.pub-cache",
+                    "flutter build apk",
+                    "gradlew",
+                    "app-debug.apk",
+                    "app-release.apk",
+                    "http.server",
+                )
+            ):
+                continue
+            if re.match(r"^flutter\s+pub\s+get\b", c):
+                if "--offline" not in c:
+                    c += " --offline"
+            elif re.match(r"^flutter\s+analyze\b", c):
                 if "--no-pub" not in c:
                     c += " --no-pub"
                 if "--no-fatal-infos" not in c:
@@ -51,6 +68,11 @@ class CodingStageMixin:
             elif re.match(r"^flutter\s+test\b", c):
                 if "--no-pub" not in c:
                     c += " --no-pub"
+            elif re.match(r"^flutter\s+build\s+web\b", c):
+                if "--no-pub" not in c:
+                    c += " --no-pub"
+                if "--no-wasm-dry-run" not in c:
+                    c += " --no-wasm-dry-run"
             out.append(c)
         return out or ["flutter analyze --no-pub --no-fatal-infos", "flutter test --no-pub"]
 

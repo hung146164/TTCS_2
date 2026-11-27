@@ -257,13 +257,13 @@ class ArchitectStageMixin:
             )
             if not self.store.verify_job_lease(job["id"], job.get("lease_token")):
                 return
-            if pm_review and pm_review.verdict == "revise" and debate_round < 2:
+            if pm_review and pm_review.verdict == "revise" and debate_round < 1:
                 next_round = debate_round + 1
                 self.store.add_event(
                     project_id,
                     "PM",
                     "pm.review_architect_revise",
-                    f"PM phản biện Architect vòng {next_round}/2: siết chặt {len(pm_review.issues)} điểm trong hợp đồng thiết kế trước khi trình Human.",
+                    f"PM phản biện Architect vòng {next_round}/1: siết chặt {len(pm_review.issues)} điểm trong hợp đồng thiết kế trước khi trình Human.",
                     {"job_id": job["id"], "debate_round": next_round, "issues": pm_review.issues},
                 )
                 seq_num = len(self.store.list_jobs(project_id)) + 1
@@ -271,7 +271,7 @@ class ArchitectStageMixin:
                     project_id,
                     task_id=f"ARCH-REV-{seq_num:02d}",
                     role="Architect",
-                    title=f"Siết lại Thiết kế & Task Contract theo phản biện PM (vòng {next_round}/2)",
+                    title=f"Siết lại Thiết kế & Task Contract theo phản biện PM (vòng {next_round}/1)",
                     payload={
                         "kind": "design_architecture",
                         "focus_points": list(arch_payload.get("focus_points") or []) + list(pm_review.issues[:5]),

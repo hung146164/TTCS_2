@@ -94,13 +94,21 @@ class QAStageMixin:
         has_pkg = "package.json" in file_tree
         qa_cmds: list[str] = []
         if is_flutter:
-            pub_flag = "" if policy.get("network_install") == "allow" else "--no-pub"
-            if policy.get("network_install") == "allow":
-                qa_cmds.append("flutter pub get")
+            # Phase 1: if network_install=allow, ensure pub packages are cached online BEFORE `--network none` verify!
+            if policy.get("network_install") == "allow" and self.sandbox.enabled and hasattr(self.sandbox, "run_install"):
+                await asyncio.to_thread(
+                    self.sandbox.run_install,
+                    project_id=project_id,
+                    workdir_rel=safe_pid,
+                    commands=["flutter pub get"],
+                    timeout_seconds=120,
+                    image=stack_spec.sandbox_image,
+                )
             qa_cmds.extend([
-                f"flutter analyze --no-fatal-infos {pub_flag}".strip(),
-                f"flutter test {pub_flag}".strip(),
-                f"flutter build web --no-wasm-dry-run --no-web-resources-cdn {pub_flag}".strip(),
+                "flutter pub get --offline",
+                "flutter analyze --no-fatal-infos --no-pub",
+                "flutter test --no-pub",
+                "flutter build web --no-wasm-dry-run --no-web-resources-cdn --no-pub",
                 FLUTTER_WEB_OFFLINE_FONT_CMD,
             ])
         else:

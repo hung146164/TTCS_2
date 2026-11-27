@@ -282,6 +282,14 @@ jobs:
       - name: Setup Gradle cache
         uses: gradle/actions/setup-gradle@v4
 
+      - name: Fetch on-device AI models (optional)
+        run: |
+          if [ -f tool/fetch_models.sh ]; then
+            echo "Running tool/fetch_models.sh to bundle on-device models..."
+            chmod +x tool/fetch_models.sh
+            bash tool/fetch_models.sh
+          fi
+
       - name: Install pub dependencies
         run: flutter pub get
 
@@ -301,8 +309,12 @@ jobs:
 """
 
 
+_HEAVY_MODEL_EXTS = (".onnx", ".bin", ".tflite", ".gguf", ".pt", ".pth", ".tar.bz2", ".tar.gz", ".zip")
+
+
 def _copy_workspace_snapshot(src_dir: Path, dst_dir: Path) -> int:
-    """Copy clean workspace files (excluding build/git/worktree caches) to a temp staging dir."""
+    """Copy clean workspace files (excluding build/git/worktree caches and heavy downloadable model weights)."""
+    has_fetch_script = (src_dir / "tool" / "fetch_models.sh").is_file()
     copied = 0
     for root, dirs, files in os.walk(src_dir):
         dirs[:] = [d for d in dirs if d not in SKIP_SNAPSHOT_DIRS]
@@ -313,6 +325,14 @@ def _copy_workspace_snapshot(src_dir: Path, dst_dir: Path) -> int:
             s_path = Path(root) / fname
             if s_path.is_symlink():
                 continue
+            # If repo provides tool/fetch_models.sh, skip heavy (>10MB) binary weights from git push (GitHub 100MB limit);
+            # GitHub Actions CI downloads them fresh during APK build!
+            if has_fetch_script and fname.lower().endswith(_HEAVY_MODEL_EXTS):
+                try:
+                    if s_path.stat().st_size > 10 * 1024 * 1024:
+                        continue
+                except OSError:
+                    pass
             shutil.copy2(s_path, target_root / fname)
             copied += 1
     return copied

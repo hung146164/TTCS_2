@@ -30,7 +30,7 @@ from .prompts import (
     PM_SYSTEM_PROMPT,
 )
 
-MAX_PM_DEBATE_ROUNDS = 2
+MAX_PM_DEBATE_ROUNDS = 1
 
 
 class PMBAStageMixin:

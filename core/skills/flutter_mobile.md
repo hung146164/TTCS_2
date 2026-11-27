@@ -1,38 +1,61 @@
-# Stack Skill: Flutter 3 · Mobile App (Android APK + Web Preview)
+# Stack Skill: Flutter 3 · Mobile App (Android APK + Web Preview + On-Device AI Models)
 
 Quy chuẩn thực chiến rút ra từ vận hành thật (BẮT BUỘC tuân thủ):
 
 1. **Cấu trúc sạch & tương thích đa nền tảng (Android + Web)**:
    - Giữ nguyên khung `android/`, `web/`, `pubspec.yaml` đã scaffold sẵn. Entrypoint Kotlin mặc định là `android/app/src/main/kotlin/com/aiorchestrator/app_template/MainActivity.kt` (khi khai báo `allowed_files` nên dùng `android/app/src/main/kotlin/*`). Chia code gọn theo vùng (`lib/models/`, `lib/engine/`, `lib/services/`, `lib/state/`, `lib/theme/`, `lib/widgets/`, `lib/screens/`) — mỗi file ≤ 350 dòng.
-   - TUYỆT ĐỐI KHÔNG import `dart:html`, `dart:js_interop`, hoặc `package:web` trực tiếp trong file dùng chung cho Android! Bắt buộc tách bằng **Conditional Import** (`*_stub.dart` / `if (dart.library.js_interop) '*_web.dart'` / `if (dart.library.io) '*_io.dart'`).
+   - TUYỆT ĐỐI KHÔNG import `dart:html`, `dart:js_interop`, `dart:ffi`, `package:web`, hay package native-only (như `sherpa_onnx`, `dart:io`) trực tiếp trong file dùng chung! Bắt buộc tách bằng **Conditional Import** (`*_stub.dart` / `if (dart.library.js_interop) '*_web.dart'` / `if (dart.library.io) '*_io.dart'`) để CẢ **Android APK** lẫn **Web Preview** đều compile sạch 100%!
 
-2. **Offline-First & Không dùng CDN ngoài**:
-   - Không phụ thuộc mạng khi `network_install=block` (dùng thuần Flutter Material 3 / Cupertino).
+2. **Hệ sinh thái Mở (Open Packages) & Build 2 Pha An Toàn**:
+   - Khi `network_install=allow` (mặc định mới): **ĐƯỢC PHÉP** khai báo các package uy tín trên `pub.dev` (VD: `sherpa_onnx: ^2.0.3`, `path_provider: ^2.1.6`, `fl_chart`, `audioplayers`…) trong `pubspec.yaml`. Orchestrator tự chạy **Pha 1 (`flutter pub get` có mạng vào `/flutter-cache`)** rồi mới khóa `--network none` cho **Pha 2 (`flutter analyze`, `flutter test`, `flutter build web`)**.
    - Không chèn Google Fonts CDN hay script ngoài vào `web/index.html`; Orchestrator tự nhúng font `Roboto` cục bộ cho Web Preview.
 
-3. **Nhận dạng Giọng nói (Android `SpeechRecognizer` + Web Speech API) — QUY TẮC SỐNG CÒN**:
-   - **Android (`MainActivity.kt`)**:
-     • **TUYỆT ĐỐI KHÔNG** bật cứng `RecognizerIntent.EXTRA_PREFER_OFFLINE = true` (hoặc default `preferOffline = true`)! Phần lớn điện thoại Android chưa tải gói tiếng Việt offline nên sẽ lập tức fail `ERROR_NO_MATCH` / `ERROR_NETWORK`. Mặc định `preferOffline = false` (ưu tiên online chính xác, chỉ bật offline nếu người dùng tự chọn trong Cài đặt).
-     • Đặt `EXTRA_MAX_RESULTS = 5` và gửi đủ danh sách `alternatives` (`List<String>`) cùng `rmsDb` từ `onRmsChanged(rmsdB: Float)` về Flutter qua `EventChannel` để vẽ sóng âm (waveform) sống động theo thời gian thực.
-     • **KHÔNG** gọi `speechRecognizer?.destroy()` rồi tạo mới liên tục < 500ms! Tái sử dụng cùng 1 instance `SpeechRecognizer`, chỉ gọi `cancel()` trước khi `startListening()`, debounce tự động nghe lại ≥ 600ms, và xử lý sạch `ERROR_RECOGNIZER_BUSY` (8).
-     • Luôn có nút **Nhấn để nói / Tạm dừng mic** song song chế độ tự nghe liên tục.
-   - **Web (`*_web.dart`)**:
-     • BẮT BUỘC đăng ký ĐẦY ĐỦ cả 4 callback: `onstart`, `onresult`, `onerror`, VÀ **`onend`**! Khi Chrome tự ngắt sau lúc im lặng, `onend` phải thông báo về Flutter để cập nhật trạng thái nút Mic hoặc khởi động lại sạch — TUYỆT ĐỐI KHÔNG để UI kẹt vĩnh viễn ở `"Đang nghe"`.
-     • Nếu trình duyệt không hỗ trợ `SpeechRecognition`/`webkitSpeechRecognition` hoặc chạy HTTP không có quyền mic: hiển thị thông báo thân thiện + cung cấp **nút Tập thử / Nhập câu hoặc Mô phỏng giọng nói** để người dùng vẫn trải nghiệm được đầy đủ gameplay.
-   - **Chấm phát âm thông minh & Dữ liệu tự nhiên (CHỐNG APP ĐỒ CHƠI)**:
-     • **LUÔN hiển thị nguyên văn chữ máy vừa nghe được** (cả partial lẫn final, kể cả khi `confidence < 0.65`) để người dùng biết máy nhận thành gì — TUYỆT ĐỐI KHÔNG xóa trắng transcript!
-     • Khi chấm cặp âm dễ nhầm (như `N` vs `L` tiếng Việt): kiểm tra trên **top 3–5 `alternatives`** từ STT và chấm chính xác **âm đầu mục tiêu (`n` không phải `ng`/`nh` vs `l`)** kèm phản hồi trực quan ô nào đúng/sai, tránh đánh trượt oan vì nhiễu dấu thanh hoặc 1 từ đệm ngắn.
-     • **BỘ DỮ LIỆU TIẾNG VIỆT PHẢI LÀ CỤM TỪ / CÂU CÓ NGHĨA TỰ NHIÊN** (VD: *"con nai vàng"*, *"nồi cơm nóng"*, *"làn gió mát"*, *"lung linh ánh nến"*, *"nắng lên lung linh"*), phân chia cấp độ theo độ dài 2–5 tiếng. **TUYỆT ĐỐI CẤM** sinh tổ hợp 1 âm tiết vô nghĩa kiểu `na`, `ná`, `nà`, `nạ` chỉ để đạt số lượng câu!
+3. **KHUNG CHUẨN NHÚNG MODEL AI THUẦN ÂM HỌC ON-DEVICE (`sherpa_onnx`) — DÙNG CHO APP GIỌNG NÓI / LUYỆN PHÁT ÂM N/L**:
+   - Với app luyện phát âm (như phân biệt ngọng `N/L`), Google STT / Whisper có Language Model tự sửa chính tả theo ngữ cảnh nên dễ bỏ lọt lỗi ngọng. **Giải pháp chuẩn Production trên Android là nhúng model Zipformer tiếng Việt thuần âm học chạy ngay trên chip điện thoại (`decodingMethod: 'greedy_search'` — KHÔNG bật LM sửa từ!)**:
+     • **Dependencies (`pubspec.yaml`)**: `sherpa_onnx: ^2.0.3`, `path_provider: ^2.1.6` (CHỈ import `sherpa_onnx` trong `*_io.dart`, KHÔNG import vào file Web!).
+     • **Model chính thức đã xác thực (`26.4 MB`, HTTP 200)**:
+       URL: `https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-zipformer-vi-30M-int8-2026-02-09.tar.bz2`
+       Gồm 4 tệp trọng số: `encoder.int8.onnx`, `decoder.onnx`, `joiner.int8.onnx`, `tokens.txt`.
+     • **Đóng gói sạch không làm phình Git (`tool/fetch_models.sh`)**:
+       - Tạo script `tool/fetch_models.sh` tải và giải nén đúng 4 tệp trên vào `assets/models/zipformer_vi/` (và tạo sẵn `assets/models/zipformer_vi/.gitkeep` + khai báo `assets/models/zipformer_vi/` trong `pubspec.yaml`).
+       - **GitHub Actions CI APK** của Orchestrator tự động chạy `bash tool/fetch_models.sh` ngay trước `flutter build apk --release`, nhúng trọn bộ model 26.4 MB vào file `app-release.apk` mà không làm nặng Git!
+       - KHÔNG commit file `.onnx` / `.tar.bz2` nặng vào Git (nếu có tải thử, thêm `assets/models/zipformer_vi/*.onnx` và `*.tar.bz2` vào `.gitignore` hoặc để CI tự lọc).
+     • **API Dart chuẩn của `sherpa_onnx` (`*_io.dart`)**:
+       ```dart
+       import 'package:sherpa_onnx/sherpa_onnx.dart' as sherpa_onnx;
+       sherpa_onnx.initBindings();
+       final recognizer = sherpa_onnx.OfflineRecognizer(
+         sherpa_onnx.OfflineRecognizerConfig(
+           model: sherpa_onnx.OfflineModelConfig(
+             transducer: sherpa_onnx.OfflineTransducerModelConfig(
+               encoder: encoderPath, decoder: decoderPath, joiner: joinerPath,
+             ),
+             tokens: tokensPath, debug: false, numThreads: 2,
+           ),
+           decodingMethod: 'greedy_search', // thuần âm học — không tự sửa ngọng!
+         ),
+       );
+       final stream = recognizer.createStream();
+       stream.acceptWaveform(samples: float32Samples, sampleRate: 16000);
+       recognizer.decode(stream);
+       final text = recognizer.getResult(stream).text;
+       stream.free();
+       ```
+       - Khi chạy trên Android: sao chép 4 tệp từ `rootBundle` (`assets/models/zipformer_vi/...`) ra `getApplicationSupportDirectory()` 1 lần duy nhất rồi nạp vào `OfflineRecognizer` (chạy decode trong `Isolate` hoặc luồng nền để không giật 60fps!).
+       - **Thu âm PCM 16kHz trên Android (`MainActivity.kt`)**: dùng native `android.media.AudioRecord` (`SAMPLE_RATE=16000`, `CHANNEL_IN_MONO`, `ENCODING_PCM_16BIT`), tính `rmsDb` thực đẩy sóng mic về Flutter và gửi mảng PCM float32/bytes về cho `sherpa_onnx` giải mã thuần âm học mỗi khi người chơi nói xong (VAD/nút bấm/cửa sổ đọc)!
+       - **Fallback an toàn**: nếu chưa có tệp `.onnx` trong `assets/models/zipformer_vi/` (khi chạy unit test hoặc máy không tải được model), tự động fallback sạch sang Android `SpeechRecognizer` (`preferOffline = false`, `EXTRA_MAX_RESULTS = 5`) và trên Web dùng Web Speech API (`onend` đầy đủ) + nút Tập thử bấm tay!
 
-4. **Âm thanh native Android (`MainActivity.kt`) — Bài học bắt buộc**:
-   - Nếu tổng hợp âm thanh bằng `AudioTrack` trong Kotlin: BẮT BUỘC dùng `sampleRate = 44100`, `AudioTrack.MODE_STREAM` (KHÔNG dùng `MODE_STATIC` dễ bị cắt hoặc nhỏ hơn `minBufferSize`), `bufferSize = max(byteCount, AudioTrack.getMinBufferSize(44100, CHANNEL_OUT_MONO, ENCODING_PCM_16BIT) * 2)`, `USAGE_GAME`, `amplitude` `0.75–0.85`, chèn `150ms` khoảng lặng cuối mảng PCM, gọi `play()` → `write()` → `Thread.sleep(durationMs + 220)` trước khi `stop()/release()`.
-   - Trên Web (`*_web.dart`): dùng Web Audio API (`AudioContext`) an toàn sau thao tác người dùng.
+4. **Nhận dạng Giọng nói Fallback (Android `SpeechRecognizer` + Web Speech API)**:
+   - **Android (`MainActivity.kt`)**: KHÔNG ép cứng `EXTRA_PREFER_OFFLINE = true` (mặc định `false`), `EXTRA_MAX_RESULTS = 5`, gửi `onRmsChanged(rmsdB)`, tái sử dụng instance với debounce ≥ 600ms.
+   - **Web (`*_web.dart`)**: BẮT BUỘC đăng ký đủ `onstart`, `onresult`, `onerror`, VÀ **`onend`**!
+   - **Chấm phát âm & Dữ liệu**: LUÔN hiển thị nguyên văn chữ máy nghe được (cả partial lẫn final); bộ dữ liệu tiếng Việt PHẢI là cụm từ/câu có nghĩa tự nhiên (2–5 tiếng) — TUYỆT ĐỐI CẤM tổ hợp 1 tiếng vô nghĩa (`na, ná, nà`).
 
-5. **Đồ họa Game & UI Mobile Chuẩn Studio (Không "bài tập mẫu")**:
-   - Mọi nhân vật/chướng ngại vật vẽ bằng `CustomPainter` PHẢI có chiều sâu thị giác: bầu trời gradient nhiều tầng, đồi núi/cỏ parallax, bóng đổ mềm tiếp đất, viền outline & highlight ánh sáng trên nhân vật, biểu cảm khuôn mặt thay đổi theo trạng thái (chạy, nhảy vui, vấp buồn), và hiệu ứng hạt (bụi chân / ngôi sao / confetti) khi ghi điểm.
-   - **Bố cục cụm từ mục tiêu**: đặt các ô tiếng trên **1 hàng ngang cân đối** (`FittedBox` / `Row` / `Wrap` với padding gọn), TUYỆT ĐỐI KHÔNG để 2 từ bị ép rớt thành 2 dòng dọc lơ lửng trong một thẻ trắng khổng lồ!
-   - Đầy đủ vòng đời màn hình: Màn Home / Chọn chế độ & Cấp độ + Màn Chơi chính (HUD điểm/combo/mạng tim, nút tạm dừng, sóng mic động, chữ máy nghe được, nút bỏ qua/nghe mẫu) + Màn Tổng kết & Thống kê lỗi hay sai.
+5. **Âm thanh native Android (`MainActivity.kt`)**:
+   - Dùng `AudioTrack` với `sampleRate = 44100`, `AudioTrack.MODE_STREAM`, `bufferSize = max(byteCount, minBufferSize * 2)`, `USAGE_GAME`, `amplitude = 0.75–0.85`, chèn `150ms` khoảng lặng cuối PCM, gọi `play()` → `write()` → `Thread.sleep(durationMs + 220)` trước khi `stop()/release()`.
 
-6. **Kiểm thử & Phân tích tĩnh**:
+6. **Đồ họa Game & UI Mobile Chuẩn Studio**:
+   - Đồ họa `CustomPainter` nhiều lớp (bầu trời gradient, đồi parallax, bóng đổ, biểu cảm nhân vật, hiệu ứng hạt/confetti), bố cục cụm từ 1 hàng ngang cân đối, đủ 3 màn hình (Home + Chơi chính + Tổng kết/Thống kê).
+
+7. **Kiểm thử & Phân tích tĩnh**:
    - Không để `TODO`, `UnimplementedError`, hoặc widget test chạm `context` sau `dispose()`.
-   - Mọi tương tác bàn phím/cảm ứng phải hoạt động được cả trên màn hình mobile (`390×844`) lẫn Web Preview.
+   - Lệnh verify trong sandbox `--network none` CHỈ dùng `flutter analyze --no-pub --no-fatal-infos`, `flutter test --no-pub`, `flutter build web --no-pub --no-wasm-dry-run` (KHÔNG ghi `flutter build apk` hay `test -d ~/.pub-cache` vào `verify_commands`).

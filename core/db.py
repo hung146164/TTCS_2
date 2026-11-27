@@ -37,7 +37,7 @@ from .runtime_stacks import DEFAULT_RUNTIME_STACK, normalize_runtime_stack
 VALID_OVERSIGHT_MODES = ("steer", "semi_auto", "autonomous")
 
 DEFAULT_PROJECT_POLICY: dict[str, Any] = {
-    "network_install": "block",         # allow | require_approval | block
+    "network_install": "allow",         # allow | require_approval | block (Phase 1 install only; Phase 2 verify always --network none)
     "auto_merge_main": "allow",         # allow | require_approval
     "max_coding_autofix_rounds": 2,     # 0..3
     "max_qa_bugfix_cycles": 1,          # 0..2

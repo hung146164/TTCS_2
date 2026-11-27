@@ -87,6 +87,9 @@ def check_pre_merge_paths(
         "pyproject.toml",
         ".env.example",
         "pubspec.yaml",
+        "pubspec.lock",
+        "tool/fetch_models.sh",
+        "assets/models/*",
         "android/app/src/main/AndroidManifest.xml",
         "web/manifest.json",
     ]
