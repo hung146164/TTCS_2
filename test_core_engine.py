@@ -2087,6 +2087,44 @@ def test_sprint2b1_benchmark_pilot_suite_and_hidden_oracle_isolation(tmp_path):
     assert summary["p95_latency_s"] == 45.0
 
 
+def test_premerge_expands_untracked_subdirs_and_matches_flutter_mainactivity(tmp_path):
+    """Regression: git status -uall must list files inside new subdirs (assets/, tool/) and match scaffolded MainActivity.kt."""
+    from core.harness_gates import check_pre_merge_paths
+    from core.workspace_git import ProjectWorkspaceManager
+
+    ws = ProjectWorkspaceManager(tmp_path / "ws")
+    ws.commit_direct("p_fl", [{"path": "pubspec.yaml", "content": "name: app\n"}], "init")
+    wt_dir, _ = ws.create_task_worktree("p_fl", "T-01", "AppLn", execution_id="exec12345678")
+    base_sha = ws.get_head_sha(wt_dir)
+
+    (wt_dir / "assets" / "data").mkdir(parents=True)
+    (wt_dir / "assets" / "data" / "nl_sentences.json").write_text("[]", encoding="utf-8")
+    (wt_dir / "tool").mkdir(parents=True)
+    (wt_dir / "tool" / "verify_dataset.dart").write_text("void main() {}\n", encoding="utf-8")
+    (wt_dir / "android" / "app" / "src" / "main" / "kotlin" / "com" / "aiorchestrator" / "app_template").mkdir(parents=True)
+    (wt_dir / "android" / "app" / "src" / "main" / "kotlin" / "com" / "aiorchestrator" / "app_template" / "MainActivity.kt").write_text(
+        "class MainActivity {}\n", encoding="utf-8"
+    )
+
+    changed = ws.get_changed_files_since(wt_dir, base_sha)
+    assert "assets/data/nl_sentences.json" in changed
+    assert "tool/verify_dataset.dart" in changed
+    assert "assets/" not in changed and "tool/" not in changed
+
+    gate = check_pre_merge_paths(
+        changed,
+        allowed_files=[
+            "assets/data/nl_sentences.json",
+            "tool/verify_dataset.dart",
+            "android/app/src/main/kotlin/com/example/app_ln/MainActivity.kt",
+        ],
+        enforce_scope=True,
+    )
+    assert gate["ok"] is True, gate["summary"]
+    ws.cleanup_worktree("p_fl", "T-01", execution_id="exec12345678")
+
+
+
 
 
 

@@ -29,15 +29,23 @@ _FLUTTER_WEB_ONLY_IMPORT = re.compile(r"""^\s*import\s+['"](?:dart:html|dart:js_
 
 
 def _match_glob(rel_path: str, pattern: str) -> bool:
-    pat = (pattern or "").strip().lstrip("./")
+    pat = (pattern or "").strip().lstrip("./").replace("\\", "/")
     if not pat:
         return False
-    if pat == "*":
+    if pat in ("*", "**"):
         return True
     if fnmatch.fnmatch(rel_path, pat) or rel_path == pat:
         return True
     if pat.endswith("/*") and rel_path.startswith(pat[:-1]):
         return True
+    if pat.endswith("/") and rel_path.startswith(pat):
+        return True
+    # Flutter scaffold package-name resilience: Architect often guesses `com/example/<app>/MainActivity.kt`
+    # while the pre-warmed template uses `com/aiorchestrator/app_template/MainActivity.kt`.
+    kt_prefix = "android/app/src/main/kotlin/"
+    if rel_path.startswith(kt_prefix) and pat.startswith(kt_prefix):
+        if Path(rel_path).name == Path(pat).name:
+            return True
     return False
 
 

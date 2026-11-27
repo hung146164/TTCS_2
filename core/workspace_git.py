@@ -306,12 +306,16 @@ class ProjectWorkspaceManager:
 
     @staticmethod
     def get_worktree_changed_files(worktree_dir: Path) -> list[str]:
-        """List untracked + modified files in a worktree (used after True Agentic CLI coding runs)."""
-        res = _run_git(worktree_dir, ["status", "--porcelain"], check=False)
+        """List individual untracked + modified files in a worktree (`-uall` expands new subdirectories)."""
+        res = _run_git(worktree_dir, ["status", "--porcelain", "-uall"], check=False)
         out: list[str] = []
         for line in (res.stdout or "").splitlines():
             if len(line) > 3:
-                out.append(line[3:].strip())
+                entry = line[3:].strip().strip('"')
+                if " -> " in entry:
+                    entry = entry.split(" -> ", 1)[1].strip().strip('"')
+                if entry:
+                    out.append(entry)
         return out
 
     @staticmethod
@@ -365,12 +369,12 @@ class ProjectWorkspaceManager:
                 s = line.strip()
                 if s:
                     changed.add(s)
-        st_res = _run_git(worktree_dir, ["status", "--porcelain"], check=False)
+        st_res = _run_git(worktree_dir, ["status", "--porcelain", "-uall"], check=False)
         for line in (st_res.stdout or "").splitlines():
             if len(line) > 3:
-                entry = line[3:].strip()
+                entry = line[3:].strip().strip('"')
                 if " -> " in entry:
-                    entry = entry.split(" -> ", 1)[1].strip()
+                    entry = entry.split(" -> ", 1)[1].strip().strip('"')
                 if entry:
                     changed.add(entry)
         return sorted(changed)
