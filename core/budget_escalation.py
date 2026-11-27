@@ -249,8 +249,8 @@ class TaskBudgetTracker:
         self,
         *,
         max_calls: int = 6,
-        max_tokens: int = 120_000,
-        max_wall_seconds: float = 600.0,
+        max_tokens: int = 1_500_000,
+        max_wall_seconds: float = 1200.0,
         lead_reserve_calls: int = 1,
         lead_reserve_tokens: int = 25_000,
         lead_reserve_seconds: float = 120.0,
@@ -258,10 +258,12 @@ class TaskBudgetTracker:
         grants: list[dict[str, Any]] | None = None,
     ):
         self.base_calls = max(2, int(max_calls))
-        self.base_tokens = max(10_000, int(max_tokens))
+        # 0 means unlimited tokens (admission control still bounds calls & wall_seconds)
+        raw_tok = int(max_tokens)
+        self.base_tokens = 0 if raw_tok <= 0 else max(10_000, raw_tok)
         self.base_wall_seconds = max(60.0, float(max_wall_seconds))
         self.lead_reserve_calls = max(1, int(lead_reserve_calls))
-        self.lead_reserve_tokens = max(0, int(lead_reserve_tokens))
+        self.lead_reserve_tokens = 0 if self.base_tokens == 0 else max(0, int(lead_reserve_tokens))
         self.lead_reserve_seconds = max(0.0, float(lead_reserve_seconds))
         self.grants: list[dict[str, Any]] = list(grants or [])
         base_u = dict(lifetime_usage or {})
@@ -281,6 +283,8 @@ class TaskBudgetTracker:
 
     @property
     def total_tokens_limit(self) -> int:
+        if self.base_tokens == 0:
+            return 0
         return self.base_tokens + sum(int(g.get("added_tokens", 0)) for g in self.grants)
 
     @property
@@ -313,24 +317,26 @@ class TaskBudgetTracker:
 
     def can_run_cheap_autofix(self) -> tuple[bool, str]:
         rem_calls = self.total_calls_limit - self.lifetime_usage["calls"]
-        rem_tokens = self.total_tokens_limit - self.lifetime_usage["total_tokens"]
         rem_wall = self.total_wall_limit - self.lifetime_usage["wall_seconds"]
         if rem_calls <= self.lead_reserve_calls:
             return False, f"Hết lượt gọi cục bộ ({self.lifetime_usage['calls']}/{self.total_calls_limit}; giữ {self.lead_reserve_calls} lượt cho Lead)"
-        if rem_tokens <= self.lead_reserve_tokens:
-            return False, f"Chạm ngưỡng dự trữ token cho Lead ({self.lifetime_usage['total_tokens']}/{self.total_tokens_limit})"
+        if self.total_tokens_limit > 0:
+            rem_tokens = self.total_tokens_limit - self.lifetime_usage["total_tokens"]
+            if rem_tokens <= self.lead_reserve_tokens:
+                return False, f"Chạm ngưỡng dự trữ token cho Lead ({self.lifetime_usage['total_tokens']}/{self.total_tokens_limit})"
         if rem_wall <= self.lead_reserve_seconds:
             return False, f"Chạm ngưỡng dự trữ thời gian cho Lead ({self.lifetime_usage['wall_seconds']:.0f}s/{self.total_wall_limit:.0f}s)"
         return True, "ok"
 
     def can_run_lead(self) -> tuple[bool, str]:
         rem_calls = self.total_calls_limit - self.lifetime_usage["calls"]
-        rem_tokens = self.total_tokens_limit - self.lifetime_usage["total_tokens"]
         rem_wall = self.total_wall_limit - self.lifetime_usage["wall_seconds"]
         if rem_calls < 1:
             return False, f"Đã dùng hết tổng số lượt gọi ({self.lifetime_usage['calls']}/{self.total_calls_limit})"
-        if rem_tokens <= 0:
-            return False, f"Đã dùng hết tổng ngân sách token ({self.lifetime_usage['total_tokens']}/{self.total_tokens_limit})"
+        if self.total_tokens_limit > 0:
+            rem_tokens = self.total_tokens_limit - self.lifetime_usage["total_tokens"]
+            if rem_tokens <= 0:
+                return False, f"Đã dùng hết tổng ngân sách token ({self.lifetime_usage['total_tokens']}/{self.total_tokens_limit})"
         if rem_wall <= 10.0:
             return False, f"Đã dùng hết ngân sách thời gian ({self.lifetime_usage['wall_seconds']:.0f}s/{self.total_wall_limit:.0f}s)"
         return True, "ok"
@@ -340,8 +346,8 @@ class TaskBudgetTracker:
         *,
         idempotency_key: str,
         added_calls: int = 3,
-        added_tokens: int = 60_000,
-        added_wall_seconds: float = 300.0,
+        added_tokens: int = 500_000,
+        added_wall_seconds: float = 600.0,
         reason: str = "Manual user retry top-up",
         granted_by: str = "User",
     ) -> dict[str, Any]:
@@ -356,8 +362,8 @@ class TaskBudgetTracker:
             "granted_by": granted_by,
             "reason": reason,
             "added_calls": max(1, min(10, int(added_calls))),
-            "added_tokens": max(5_000, min(300_000, int(added_tokens))),
-            "added_wall_seconds": max(30.0, min(1200.0, float(added_wall_seconds))),
+            "added_tokens": max(5_000, min(5_000_000, int(added_tokens))),
+            "added_wall_seconds": max(30.0, min(2400.0, float(added_wall_seconds))),
             "created_at": round(time.time(), 2),
         }
         self.grants.append(grant)
@@ -382,10 +388,19 @@ class TaskBudgetTracker:
     def from_dict(cls, data: dict[str, Any] | None, *, policy: dict[str, Any] | None = None) -> "TaskBudgetTracker":
         d = dict(data or {})
         p = dict(policy or {})
+        # Policy override wins when explicitly raised or set to 0 (unlimited) so user UI edits apply immediately on Retry
+        if "task_max_tokens" in p and p.get("task_max_tokens") is not None:
+            pol_tok = int(p["task_max_tokens"])
+            stored_tok = int(d["base_tokens"]) if "base_tokens" in d and d["base_tokens"] is not None else pol_tok
+            eff_tokens = 0 if pol_tok <= 0 else max(pol_tok, stored_tok)
+        elif "base_tokens" in d and d["base_tokens"] is not None:
+            eff_tokens = int(d["base_tokens"])
+        else:
+            eff_tokens = 1_500_000
         return cls(
             max_calls=int(d.get("base_calls") or p.get("task_max_calls") or 6),
-            max_tokens=int(d.get("base_tokens") or p.get("task_max_tokens") or 120_000),
-            max_wall_seconds=float(d.get("base_wall_seconds") or p.get("task_max_wall_seconds") or 600.0),
+            max_tokens=eff_tokens,
+            max_wall_seconds=float(d.get("base_wall_seconds") or p.get("task_max_wall_seconds") or 1200.0),
             lead_reserve_calls=int(d.get("lead_reserve_calls") or 1),
             lead_reserve_tokens=int(d.get("lead_reserve_tokens") or 25_000),
             lead_reserve_seconds=float(d.get("lead_reserve_seconds") or 120.0),

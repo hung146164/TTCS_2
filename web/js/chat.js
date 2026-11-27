@@ -31,6 +31,7 @@ function syncGovernanceControls(proj) {
   if ($('#polCodingAutofix')) $('#polCodingAutofix').value = String(pol.max_coding_autofix_rounds ?? 2);
   if ($('#polQaCycles')) $('#polQaCycles').value = String(pol.max_qa_bugfix_cycles ?? 1);
   if ($('#polBrowserQa')) $('#polBrowserQa').value = pol.allow_browser_qa || 'allow';
+  if ($('#polTaskMaxTokens')) $('#polTaskMaxTokens').value = String(pol.task_max_tokens ?? 1500000);
   if ($('#savePolicyBtn')) $('#savePolicyBtn').disabled = !proj;
 }
 
@@ -57,6 +58,7 @@ $('#savePolicyBtn')?.addEventListener('click', async () => {
       max_coding_autofix_rounds: Number($('#polCodingAutofix').value),
       max_qa_bugfix_cycles: Number($('#polQaCycles').value),
       allow_browser_qa: $('#polBrowserQa').value,
+      task_max_tokens: Number($('#polTaskMaxTokens')?.value ?? 1500000),
     };
     await api(`projects/${snapshot.project.id}`, {
       method: 'PATCH',

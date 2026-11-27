@@ -43,6 +43,7 @@ DEFAULT_PROJECT_POLICY: dict[str, Any] = {
     "max_qa_bugfix_cycles": 1,          # 0..2
     "allow_browser_qa": "allow",        # allow | block
     "runtime_stack": DEFAULT_RUNTIME_STACK,  # python-fastapi | node-react-vite | fullstack-py-node
+    "task_max_tokens": 1_500_000,  # 0 = unlimited tokens (still bounded by calls & wall time)
 }
 
 
@@ -70,6 +71,12 @@ def normalize_policy(raw: dict[str, Any] | None) -> dict[str, Any]:
         if "max_qa_bugfix_cycles" in raw:
             try:
                 merged["max_qa_bugfix_cycles"] = max(0, min(2, int(raw["max_qa_bugfix_cycles"])))
+            except (TypeError, ValueError):
+                pass
+        if "task_max_tokens" in raw:
+            try:
+                v = int(raw["task_max_tokens"])
+                merged["task_max_tokens"] = 0 if v <= 0 else max(50_000, min(20_000_000, v))
             except (TypeError, ValueError):
                 pass
     return merged
@@ -1052,8 +1059,8 @@ class CoreStore:
         *,
         idempotency_key: str = "",
         topup_calls: int = 3,
-        topup_tokens: int = 60_000,
-        topup_wall_seconds: float = 300.0,
+        topup_tokens: int = 500_000,
+        topup_wall_seconds: float = 600.0,
         reason: str = "Manual user retry",
     ) -> dict[str, Any] | None:
         from .budget_escalation import TaskBudgetTracker
@@ -1064,8 +1071,10 @@ class CoreStore:
             ).mappings().first()
             if not row or row["status"] not in ("failed", "blocked"):
                 return None
+            proj_row = conn.execute(select(projects.c.policy_json).where(projects.c.id == project_id)).mappings().first()
+            proj_policy = normalize_policy((proj_row or {}).get("policy_json"))
             cur_metrics = dict(row["metrics_json"] or {})
-            budget = TaskBudgetTracker.from_dict(cur_metrics.get("budget"))
+            budget = TaskBudgetTracker.from_dict(cur_metrics.get("budget"), policy=proj_policy)
             idem = (idempotency_key or "").strip() or f"retry:{job_id}:{len(budget.grants) + 1}"
             topup = budget.apply_manual_topup(
                 idempotency_key=idem,
