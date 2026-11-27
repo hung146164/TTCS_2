@@ -2722,6 +2722,131 @@ def test_qa_tiered_triage_visual_cap_uat_checklist_delta_pm_and_hash_cache(tmp_p
     assert "qa.hash_cache_hit" in [e["event_type"] for e in store.list_events(pid)]
 
 
+def test_pm_confirms_and_debates_ba_and_architect_up_to_2_rounds(tmp_path):
+    """PM reviews BA & Architect outputs at least once, debates up to max 2 revision rounds, then presents confirmed contract to Human."""
+    from core.contracts import (
+        ADRArtifact,
+        ArchitectureDecisionItem,
+        ArchitectResponseEnvelope,
+        BAResponseEnvelope,
+        InterfaceContractArtifact,
+        MermaidDiagram,
+        PMReviewEnvelope,
+        RequirementArtifact,
+        RequirementItem,
+        TaskContractItem,
+        TaskPlanArtifact,
+    )
+    from core.workspace_git import ProjectWorkspaceManager
+
+    store = CoreStore(build_engine(tmp_path / "pm_debate.db"))
+    ws = ProjectWorkspaceManager(tmp_path / "pm_debate_ws")
+    proj = store.create_project(name="DebateApp", product_type="mobile_app", workspace_path="", verify_command="", description="App game luyện phát âm N/L")
+    pid = proj["id"]
+
+    ba_reviews = ["revise", "approve"]
+    arch_reviews = ["revise", "revise", "revise"]  # 3rd revise MUST be hard-capped at round 2 -> approve for Human!
+    seen_review_calls: list[tuple[str, int]] = []
+
+    class DebateRunner(RoleLLMRunner):
+        supports_pm_review = True
+
+        def __init__(self):
+            pass
+
+        async def invoke_json(self, *, role, system_prompt, user_prompt, output_type, timeout_seconds=180, session_id=""):
+            if output_type is PMReviewEnvelope:
+                import json as _j
+                ctx = _j.loads(user_prompt)
+                tgt = ctx["review_target"]
+                rnd = int(ctx["debate_round"])
+                seen_review_calls.append((tgt, rnd))
+                v = ba_reviews.pop(0) if tgt == "BA" else arch_reviews.pop(0)
+                return (
+                    PMReviewEnvelope(
+                        verdict=v,
+                        summary_for_human=f"PM review {tgt} round {rnd}: {v}",
+                        issues=["Thiếu luật thua/mạng tim"] if v == "revise" else [],
+                        revision_instruction="Bổ sung luật va chạm & nút nghe mẫu" if v == "revise" else "",
+                    ),
+                    {"connection_name": "pm-w", "model": "gpt-6", "session_id": "pm-deb-1", "worker_id": "wpm", "usage": {"total_tokens": 100}},
+                )
+            if output_type is BAResponseEnvelope:
+                return (
+                    BAResponseEnvelope(
+                        summary="BA draft",
+                        requirement=RequirementArtifact(
+                            problem_statement="Game N/L",
+                            requirements=[RequirementItem(id="FR-01", title="Core loop", acceptance_criteria=["AC-01: Jump on correct speech"])],
+                            diagrams=[MermaidDiagram(id="user-journey", title="Flow", kind="flowchart", source="flowchart TD\nA[Start] --> B[Play]")],
+                        ),
+                    ),
+                    {"connection_name": "ba-w", "model": "gemini-4", "usage": {"total_tokens": 200}},
+                )
+            if output_type is ArchitectResponseEnvelope:
+                return (
+                    ArchitectResponseEnvelope(
+                        summary="Arch draft",
+                        adr=ADRArtifact(
+                            stack_summary="Flutter 3",
+                            folder_structure=["lib/main.dart"],
+                            decisions=[ArchitectureDecisionItem(id="ADR-01", title="Flutter", decision="Use Flutter", rationale="Cross-platform")],
+                            diagrams=[
+                                MermaidDiagram(id="system-architecture", title="Arch", kind="flowchart", source="flowchart TD\nsubgraph UI\nA[App]\nend\nA --> B[Engine]"),
+                                MermaidDiagram(id="data-model", title="ERD", kind="erDiagram", source="erDiagram\nSENTENCE {\n  string id PK\n  string text\n}"),
+                                MermaidDiagram(id="core-sequence", title="Seq", kind="sequenceDiagram", source="sequenceDiagram\nautonumber\nUser->>App: Speak\nApp-->>User: Jump"),
+                            ],
+                        ),
+                        interface_contract=InterfaceContractArtifact(endpoints=[], data_entities=[]),
+                        task_plan=TaskPlanArtifact(
+                            tasks=[
+                                TaskContractItem(
+                                    id="T-01",
+                                    title="Core",
+                                    objective="Build core game",
+                                    allowed_files=["lib/*"],
+                                    verify_commands=["flutter test"],
+                                    requirement_ids=["FR-01"],
+                                )
+                            ]
+                        ),
+                    ),
+                    {"connection_name": "arch-w", "model": "gemini-4", "usage": {"total_tokens": 300}},
+                )
+            raise AssertionError(f"Unexpected output_type: {output_type}")
+
+    eng = OrchestrationEngine(store, DebateRunner(), workspace_mgr=ws, sandbox=FakeSandbox())
+
+    # 1. BA round 0 -> PM says revise -> auto-enqueues BA-REV (round 1) -> PM approves -> Gate #1 opens!
+    store.enqueue_job(pid, task_id="BA-1", role="BA", title="BA v1", payload={"kind": "generate_requirement", "scope_brief": "game"})
+    asyncio.run(eng._run_ba_job(store.claim_next_job()))
+    evs1 = [e["event_type"] for e in store.list_events(pid)]
+    assert "pm.review_ba_revise" in evs1
+    # Claim the auto-dispatched BA revision job (round 1)
+    rev_ba = store.claim_next_job()
+    assert rev_ba is not None and rev_ba["payload_json"]["debate_round"] == 1
+    asyncio.run(eng._run_ba_job(rev_ba))
+    evs2 = [e["event_type"] for e in store.list_events(pid)]
+    assert "pm.review_ba_confirmed" in evs2
+
+    # Approve Gate #1 so Architect can run
+    store.approve_artifact(pid, "requirement")
+
+    # 2. Architect round 0 (revise) -> round 1 (revise) -> round 2 (HARD-CAPPED at max 2 rounds -> approved for Human!)
+    store.enqueue_job(pid, task_id="ARCH-1", role="Architect", title="Arch v1", payload={"kind": "design_architecture"})
+    for expected_round in (0, 1, 2):
+        ajob = store.claim_next_job()
+        assert ajob is not None and int((ajob.get("payload_json") or {}).get("debate_round") or 0) == expected_round
+        asyncio.run(eng._run_architect_job(ajob))
+    # No 4th Architect job should be enqueued!
+    assert store.claim_next_job() is None
+    evs_final = [e["event_type"] for e in store.list_events(pid)]
+    assert evs_final.count("pm.review_architect_revise") == 2
+    assert "pm.review_architect_confirmed" in evs_final
+    assert seen_review_calls == [("BA", 0), ("BA", 1), ("Architect", 0), ("Architect", 1), ("Architect", 2)]
+
+
+
 
 
 

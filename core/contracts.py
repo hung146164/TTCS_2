@@ -94,6 +94,21 @@ class PMTurnResult(BaseModel):
     coding_instruction: str = Field(default="", max_length=3000)
     focus_points: list[str] = Field(default_factory=list, max_length=10)
     questions: list[str] = Field(default_factory=list, max_length=6)
+
+
+class PMReviewEnvelope(BaseModel):
+    schema_version: Literal["1.0"] = "1.0"
+    verdict: Literal["approve", "revise"] = Field(
+        ...,
+        description="'approve' nếu hồ sơ đã khớp ý người dùng & chặt chẽ để trình Human chốt; 'revise' nếu cần BA/Architect sửa lại",
+    )
+    summary_for_human: str = Field(
+        min_length=4,
+        max_length=1600,
+        description="Nhận xét chốt gọn bằng tiếng Việt gửi Human (hoặc tóm tắt lý do yêu cầu sửa)",
+    )
+    issues: list[str] = Field(default_factory=list, max_length=10, description="Các điểm lệch ý/hở hợp đồng cần chỉnh")
+    revision_instruction: str = Field(default="", max_length=2500, description="Chỉ đạo sửa chi tiết cho BA/Architect khi verdict='revise'")
     suggested_options: list[str] = Field(default_factory=list, max_length=4)
 
 

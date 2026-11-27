@@ -14,13 +14,23 @@ from typing import Any
 
 from ..contracts import (
     BAResponseEnvelope,
+    PMReviewEnvelope,
     PMTurnResult,
     validate_requirement_artifact,
 )
+from ..llm_runner import RoleLLMRunner
 from ..qa_triage import compute_input_hash
 from ..runtime_stacks import get_runtime_stack
 from .helpers import _build_metrics, _merge_usage
-from .prompts import BA_SYSTEM_PROMPT, DiagramRepairBundle, PM_SYSTEM_PROMPT
+from .prompts import (
+    BA_SYSTEM_PROMPT,
+    DiagramRepairBundle,
+    PM_REVIEW_ARCHITECT_PROMPT,
+    PM_REVIEW_BA_PROMPT,
+    PM_SYSTEM_PROMPT,
+)
+
+MAX_PM_DEBATE_ROUNDS = 2
 
 
 class PMBAStageMixin:
@@ -313,6 +323,101 @@ class PMBAStageMixin:
             lease_token=job.get("lease_token"),
         )
 
+    async def _pm_review_stage(
+        self,
+        *,
+        project_id: str,
+        job: dict[str, Any],
+        stage_role: str,
+        debate_round: int,
+        artifact_summary: dict[str, Any],
+    ) -> tuple[PMReviewEnvelope | None, dict[str, Any]]:
+        """
+        Internal PM confirmation & debate gate (runs at least once on BA & Architect outputs, up to MAX_PM_DEBATE_ROUNDS=2).
+        Reuses PM's persistent CLI session (`pm_session`) so PM keeps full Human conversation context at minimal token cost.
+        """
+        can_pm_review = type(self.runner) is RoleLLMRunner or bool(getattr(self.runner, "supports_pm_review", False))
+        if not can_pm_review:
+            return None, {}
+        proj = self.store.get_project(project_id)
+        if not proj:
+            return None, {}
+        policy_cur = dict(proj.get("policy_json") or {})
+        pm_sess = policy_cur.get("pm_session") if isinstance(policy_cur.get("pm_session"), dict) else {}
+        pm_sid = str(pm_sess.get("session_id") or "").strip()
+        pm_wid = str(pm_sess.get("worker_id") or "").strip()
+        sig_pm = inspect.signature(self.runner.invoke_json)
+        use_pm_resume = False
+        if "session_id" in sig_pm.parameters and pm_sid:
+            cur_pm_wid = ""
+            if hasattr(self.runner, "resolve_seat"):
+                pm_conn, _ = self.runner.resolve_seat("PM")
+                cur_pm_wid = str((pm_conn or {}).get("worker_id") or (pm_conn or {}).get("endpoint") or "")
+            if not pm_wid or not cur_pm_wid or cur_pm_wid == pm_wid:
+                use_pm_resume = True
+
+        can_revise = debate_round < MAX_PM_DEBATE_ROUNDS
+        review_ctx: dict[str, Any] = {
+            "review_target": stage_role,
+            "debate_round": debate_round,
+            "max_debate_rounds": MAX_PM_DEBATE_ROUNDS,
+            "can_revise": can_revise,
+            "project": {
+                "name": proj["name"],
+                "product_type": proj["product_type"],
+                "description": proj["description"][:1500],
+                "tech_constraints": proj["tech_constraints"],
+            },
+            "artifact_to_review": artifact_summary,
+        }
+        if not use_pm_resume:
+            recent_user = [
+                {"sender": m["sender"], "content": m["content"][:900]}
+                for m in self.store.list_messages(project_id)[-8:]
+                if m.get("sender") == "user"
+            ]
+            review_ctx["recent_user_messages"] = recent_user
+
+        invoke_kw: dict[str, Any] = {
+            "role": "PM",
+            "system_prompt": PM_REVIEW_BA_PROMPT if stage_role == "BA" else PM_REVIEW_ARCHITECT_PROMPT,
+            "user_prompt": json.dumps(review_ctx, ensure_ascii=False, indent=2),
+            "output_type": PMReviewEnvelope,
+            "timeout_seconds": 150,
+        }
+        if use_pm_resume:
+            invoke_kw["session_id"] = pm_sid
+
+        try:
+            review_res, r_meta = await self.runner.invoke_json(**invoke_kw)
+        except Exception as exc:
+            self.store.add_event(
+                project_id,
+                "PM",
+                "pm.review_skipped",
+                f"PM bỏ qua kiểm duyệt {stage_role} do lỗi tạm thời ({str(exc)[:140]}) — chuyển thẳng Human xem.",
+                {"job_id": job["id"], "stage_role": stage_role},
+            )
+            return None, {}
+
+        new_sid = str(r_meta.get("session_id") or "").strip()
+        new_wid = str(r_meta.get("worker_id") or "").strip()
+        if new_sid and (new_sid != pm_sid or new_wid != pm_wid):
+            policy_cur["pm_session"] = {"session_id": new_sid, "worker_id": new_wid}
+            self.store.update_project(project_id, policy_json=policy_cur)
+        # Hard-enforce max 2 debate rounds even if LLM says revise at round >= 2
+        if not can_revise and review_res.verdict == "revise":
+            review_res = PMReviewEnvelope(
+                verdict="approve",
+                summary_for_human=(
+                    f"Đã hoàn tất tối đa {MAX_PM_DEBATE_ROUNDS} vòng phản biện nội bộ PM ↔ {stage_role}. "
+                    + review_res.summary_for_human
+                )[:1600],
+                issues=review_res.issues,
+                revision_instruction="",
+            )
+        return review_res, r_meta
+
     async def _run_ba_job(self, job: dict[str, Any]) -> None:
         started = time.monotonic()
         project_id = job["project_id"]
@@ -325,12 +430,15 @@ class PMBAStageMixin:
         history = self.store.list_messages(project_id)[-10:]
         prev_req = self.store.get_latest_artifact(project_id, "requirement")
         ba_payload = job.get("payload_json") or {}
+        debate_round = int(ba_payload.get("debate_round") or 0)
+        pm_feedback = str(ba_payload.get("pm_feedback") or "").strip()
         ba_input_hash = compute_input_hash(
             proj["description"],
             [(e["code"], e["title"], e["content"][:500]) for e in evidences],
             ba_payload.get("scope_brief") or "",
             ba_payload.get("focus_points") or [],
             ba_payload.get("user_message") or "",
+            pm_feedback,
         )
         if (
             prev_req
@@ -425,6 +533,98 @@ class PMBAStageMixin:
         blocking_q = validation["blocking_questions"]
         has_blocking_obj = bool(envelope.objection and envelope.objection.severity == "blocking")
         mode = proj.get("oversight_mode", "steer")
+
+        # Internal PM Review & Debate Gate (at least 1 check with BA, up to MAX_PM_DEBATE_ROUNDS=2 before handing to Human!)
+        pm_review: PMReviewEnvelope | None = None
+        pm_rev_meta: dict[str, Any] = {}
+        if not blocking_q and not has_blocking_obj:
+            self._emit_progress(
+                project_id,
+                job,
+                f"PM đang đọc & kiểm duyệt Requirement v{saved['version']} cùng BA (vòng {debate_round + 1}/{MAX_PM_DEBATE_ROUNDS + 1})…",
+            )
+            pm_review, pm_rev_meta = await self._pm_review_stage(
+                project_id=project_id,
+                job=job,
+                stage_role="BA",
+                debate_round=debate_round,
+                artifact_summary={
+                    "version": saved["version"],
+                    "summary": envelope.summary,
+                    "problem_statement": req_data.get("problem_statement", ""),
+                    "requirements": [
+                        {
+                            "id": r.get("id"),
+                            "title": r.get("title"),
+                            "acceptance_criteria": r.get("acceptance_criteria", []),
+                        }
+                        for r in (req_data.get("requirements") or [])
+                    ],
+                },
+            )
+            if not self.store.verify_job_lease(job["id"], job.get("lease_token")):
+                return
+            if pm_review and pm_review.verdict == "revise" and debate_round < MAX_PM_DEBATE_ROUNDS:
+                next_round = debate_round + 1
+                self.store.add_event(
+                    project_id,
+                    "PM",
+                    "pm.review_ba_revise",
+                    f"PM phản biện BA vòng {next_round}/{MAX_PM_DEBATE_ROUNDS}: phát hiện {len(pm_review.issues)} điểm cần sửa trước khi trình Human.",
+                    {"job_id": job["id"], "debate_round": next_round, "issues": pm_review.issues},
+                )
+                seq_num = len(self.store.list_jobs(project_id)) + 1
+                rev_job = self.store.enqueue_job(
+                    project_id,
+                    task_id=f"BA-REV-{seq_num:02d}",
+                    role="BA",
+                    title=f"Chỉnh sửa Requirement theo phản biện PM (vòng {next_round}/{MAX_PM_DEBATE_ROUNDS})",
+                    payload={
+                        "kind": "generate_requirement",
+                        "scope_brief": ba_payload.get("scope_brief") or proj["description"],
+                        "focus_points": list(ba_payload.get("focus_points") or []) + list(pm_review.issues[:5]),
+                        "user_message": ba_payload.get("user_message") or "",
+                        "pm_feedback": pm_review.revision_instruction or "; ".join(pm_review.issues),
+                        "debate_round": next_round,
+                        "force": True,
+                    },
+                )
+                actions.append(f"pm.review_ba=revise(round={next_round}/{MAX_PM_DEBATE_ROUNDS})")
+                actions.append(f"dispatch_ba({rev_job['task_id']})")
+                issues_md = "\n".join(f"- {it}" for it in pm_review.issues[:6])
+                self.store.add_message(
+                    project_id,
+                    sender="pm",
+                    role="PM",
+                    content=(
+                        f"🔄 **PM kiểm duyệt nội bộ BA (vòng {next_round}/{MAX_PM_DEBATE_ROUNDS})** — chưa trình bạn duyệt vội vì phát hiện điểm cần siết lại:\n\n"
+                        f"{pm_review.summary_for_human}\n"
+                        + (f"\n{issues_md}\n" if issues_md else "")
+                        + f"\n→ Đã yêu cầu phòng **BA** chỉnh sửa (`{rev_job['task_id']}`) rồi báo lại cho bạn chốt."
+                    ),
+                    actions=actions,
+                )
+                self.notify()
+                merged_usage = _merge_usage(meta.get("usage"), pm_rev_meta.get("usage"))
+                self.store.complete_job(
+                    job["id"],
+                    worker_name=meta["connection_name"],
+                    model_used=meta["model"],
+                    result={"artifact_id": saved["id"], "version": saved["version"], "pm_review": pm_review.model_dump(mode="json"), "duration_s": elapsed},
+                    metrics=_build_metrics(meta, elapsed, usage_override=merged_usage, extra={"pm_review_verdict": "revise", "debate_round": debate_round}),
+                    lease_token=job.get("lease_token"),
+                )
+                return
+            if pm_review:
+                self.store.add_event(
+                    project_id,
+                    "PM",
+                    "pm.review_ba_confirmed",
+                    f"PM đã đọc & xác nhận Requirement v{saved['version']} sau {debate_round} vòng phản biện — trình Human chốt.",
+                    {"job_id": job["id"], "debate_round": debate_round},
+                )
+                actions.append(f"pm.review_ba=approved(rounds={debate_round})")
+
         auto_gate1 = mode in ("semi_auto", "autonomous") and not blocking_q and not has_blocking_obj
 
         summary_lines = [
@@ -434,6 +634,8 @@ class PMBAStageMixin:
             "",
             f"- Yêu cầu chức năng: **{validation['fr_count']} FR** · Tiêu chí nghiệm thu: **{validation['ac_count']} AC** · Sơ đồ Mermaid: **{validation['diagram_count']}**",
         ]
+        if pm_review and pm_review.summary_for_human:
+            summary_lines.extend(["", f"✅ **PM đã kiểm duyệt cùng BA ({debate_round} vòng chỉnh sửa):** {pm_review.summary_for_human}"])
         if blocking_q:
             summary_lines.append("")
             summary_lines.append("Các câu hỏi cần bạn làm rõ trước khi chốt:")

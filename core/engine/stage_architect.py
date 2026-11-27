@@ -216,7 +216,106 @@ class ArchitectStageMixin:
             and envelope.objection.severity == "blocking"
             and not any(o["target_ref"] == envelope.objection.target_ref for o in resolved_objs)
         )
+        arch_payload = job.get("payload_json") or {}
+        debate_round = int(arch_payload.get("debate_round") or 0)
         mode = proj.get("oversight_mode", "steer")
+
+        # Internal PM Review & Debate Gate (at least 1 check with Architect, up to 2 revision rounds before handing to Human!)
+        pm_review = None
+        pm_rev_meta: dict[str, Any] = {}
+        if not has_new_blocking_obj and hasattr(self, "_pm_review_stage"):
+            self._emit_progress(
+                project_id,
+                job,
+                f"PM đang đọc & kiểm duyệt Hợp đồng Thiết kế v{saved_adr['version']} cùng Architect (vòng {debate_round + 1}/3)…",
+            )
+            pm_review, pm_rev_meta = await self._pm_review_stage(
+                project_id=project_id,
+                job=job,
+                stage_role="Architect",
+                debate_round=debate_round,
+                artifact_summary={
+                    "adr_version": saved_adr["version"],
+                    "stack_summary": envelope.adr.stack_summary,
+                    "folder_structure": envelope.adr.folder_structure[:25],
+                    "fr_coverage_percent": validation["fr_coverage_percent"],
+                    "uncovered_frs": validation["uncovered_frs"],
+                    "endpoint_count": validation["endpoint_count"],
+                    "entity_count": validation["entity_count"],
+                    "tasks": [
+                        {
+                            "id": t["id"],
+                            "title": t["title"],
+                            "wave": t["wave"],
+                            "requirement_ids": t.get("requirement_ids", []),
+                            "allowed_files": t.get("allowed_files", []),
+                            "verify_commands": t.get("verify_commands", []),
+                        }
+                        for t in task_rows
+                    ],
+                },
+            )
+            if not self.store.verify_job_lease(job["id"], job.get("lease_token")):
+                return
+            if pm_review and pm_review.verdict == "revise" and debate_round < 2:
+                next_round = debate_round + 1
+                self.store.add_event(
+                    project_id,
+                    "PM",
+                    "pm.review_architect_revise",
+                    f"PM phản biện Architect vòng {next_round}/2: siết chặt {len(pm_review.issues)} điểm trong hợp đồng thiết kế trước khi trình Human.",
+                    {"job_id": job["id"], "debate_round": next_round, "issues": pm_review.issues},
+                )
+                seq_num = len(self.store.list_jobs(project_id)) + 1
+                rev_job = self.store.enqueue_job(
+                    project_id,
+                    task_id=f"ARCH-REV-{seq_num:02d}",
+                    role="Architect",
+                    title=f"Siết lại Thiết kế & Task Contract theo phản biện PM (vòng {next_round}/2)",
+                    payload={
+                        "kind": "design_architecture",
+                        "focus_points": list(arch_payload.get("focus_points") or []) + list(pm_review.issues[:5]),
+                        "user_message": arch_payload.get("user_message") or "",
+                        "pm_feedback": pm_review.revision_instruction or "; ".join(pm_review.issues),
+                        "debate_round": next_round,
+                    },
+                )
+                actions.append(f"pm.review_architect=revise(round={next_round}/2)")
+                actions.append(f"dispatch_architect({rev_job['task_id']})")
+                issues_md = "\n".join(f"- {it}" for it in pm_review.issues[:6])
+                self.store.add_message(
+                    project_id,
+                    sender="pm",
+                    role="PM",
+                    content=(
+                        f"🔄 **PM kiểm duyệt nội bộ Architect (vòng {next_round}/2)** — chưa mở Cổng #2 vội vì hợp đồng code cần siết chặt thêm:\n\n"
+                        f"{pm_review.summary_for_human}\n"
+                        + (f"\n{issues_md}\n" if issues_md else "")
+                        + f"\n→ Đã yêu cầu phòng **Architect** cập nhật lại thiết kế (`{rev_job['task_id']}`) rồi báo lại cho bạn chốt."
+                    ),
+                    actions=actions,
+                )
+                self.notify()
+                merged_usage = _merge_usage(meta.get("usage"), pm_rev_meta.get("usage"))
+                self.store.complete_job(
+                    job["id"],
+                    worker_name=meta["connection_name"],
+                    model_used=meta["model"],
+                    result={"adr_id": saved_adr["id"], "pm_review": pm_review.model_dump(mode="json"), "duration_s": elapsed},
+                    metrics=_build_metrics(meta, elapsed, usage_override=merged_usage, extra={"pm_review_verdict": "revise", "debate_round": debate_round}),
+                    lease_token=job.get("lease_token"),
+                )
+                return
+            if pm_review:
+                self.store.add_event(
+                    project_id,
+                    "PM",
+                    "pm.review_architect_confirmed",
+                    f"PM đã đọc & xác nhận bộ Thiết kế v{saved_adr['version']} sau {debate_round} vòng phản biện — trình Human chốt.",
+                    {"job_id": job["id"], "debate_round": debate_round},
+                )
+                actions.append(f"pm.review_architect=approved(rounds={debate_round})")
+
         auto_gate2 = mode == "autonomous" and not has_new_blocking_obj
 
         if auto_gate2:
@@ -245,6 +344,7 @@ class ArchitectStageMixin:
             f"- **Stack**: {envelope.adr.stack_summary}",
             f"- **Hồ sơ đã tạo**: ADR v{saved_adr['version']} ({len(envelope.adr.decisions)} quyết định, {len(adr_diagrams)} sơ đồ) · Interface Contract v{saved_api['version']} ({validation['endpoint_count']} endpoints, {validation['entity_count']} bảng dữ liệu) · Task Plan v{saved_tasks['version']} (**{validation['task_count']} Task / {validation['wave_count']} Wave**).",
             f"- **Độ phủ Requirement**: **{validation['fr_coverage_percent']}% FR**" + (f" *(cảnh báo: {', '.join(validation['uncovered_frs'])})*" if validation["uncovered_frs"] else " (đầy đủ 100%)."),
+            (f"\n✅ **PM đã kiểm duyệt hợp đồng cùng Architect ({debate_round} vòng chỉnh sửa):** {pm_review.summary_for_human}" if (pm_review and pm_review.summary_for_human) else None),
             objection_note,
             "",
             gate_line,
