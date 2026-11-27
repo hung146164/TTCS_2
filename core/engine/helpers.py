@@ -20,6 +20,7 @@ def _merge_usage(a: dict[str, Any] | None, b: dict[str, Any] | None) -> dict[str
         "input_tokens": int(aa.get("input_tokens") or 0) + int(bb.get("input_tokens") or 0),
         "output_tokens": int(aa.get("output_tokens") or 0) + int(bb.get("output_tokens") or 0),
         "thinking_tokens": int(aa.get("thinking_tokens") or 0) + int(bb.get("thinking_tokens") or 0),
+        "cache_read_tokens": int(aa.get("cache_read_tokens") or 0) + int(bb.get("cache_read_tokens") or 0),
         "total_tokens": int(aa.get("total_tokens") or 0) + int(bb.get("total_tokens") or 0),
     }
 

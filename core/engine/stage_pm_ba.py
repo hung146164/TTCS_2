@@ -7,6 +7,7 @@ CalledBy: core.engine.dispatcher.OrchestrationEngine.process_job
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import time
 from typing import Any
@@ -115,18 +116,40 @@ class PMBAStageMixin:
             "trigger": job["payload_json"],
         }
 
-        pm_result, meta = await self.runner.invoke_json(
-            role="PM",
-            system_prompt=PM_SYSTEM_PROMPT,
-            user_prompt=json.dumps(context, ensure_ascii=False, indent=2),
-            output_type=PMTurnResult,
-        )
+        policy_cur = dict(proj.get("policy_json") or {})
+        pm_sess = policy_cur.get("pm_session") if isinstance(policy_cur.get("pm_session"), dict) else {}
+        pm_sid = str(pm_sess.get("session_id") or "").strip()
+        pm_wid = str(pm_sess.get("worker_id") or "").strip()
+        pm_invoke_kw: dict[str, Any] = {
+            "role": "PM",
+            "system_prompt": PM_SYSTEM_PROMPT,
+            "user_prompt": json.dumps(context, ensure_ascii=False, indent=2),
+            "output_type": PMTurnResult,
+        }
+        sig_pm = inspect.signature(self.runner.invoke_json)
+        if "session_id" in sig_pm.parameters and pm_sid:
+            cur_pm_wid = ""
+            if hasattr(self.runner, "resolve_seat"):
+                pm_conn, _ = self.runner.resolve_seat("PM")
+                cur_pm_wid = str((pm_conn or {}).get("worker_id") or (pm_conn or {}).get("endpoint") or "")
+            if not pm_wid or not cur_pm_wid or cur_pm_wid == pm_wid:
+                pm_invoke_kw["session_id"] = pm_sid
+
+        pm_result, meta = await self.runner.invoke_json(**pm_invoke_kw)
         # Fencing check: if user cancelled this PM ticket while LLM was generating, do NOT post ghost reply or dispatch!
         if not self.store.verify_job_lease(job["id"], job.get("lease_token")):
             return
         elapsed = round(time.monotonic() - started, 1)
 
+        new_pm_sid = str(meta.get("session_id") or "").strip()
+        new_pm_wid = str(meta.get("worker_id") or "").strip()
+        if new_pm_sid and (new_pm_sid != pm_sid or new_pm_wid != pm_wid):
+            policy_cur["pm_session"] = {"session_id": new_pm_sid, "worker_id": new_pm_wid}
+            self.store.update_project(project_id, policy_json=policy_cur)
+
         actions = [f"{meta['connection_name']} · {meta['model']} · {elapsed}s", f"pm.intent={pm_result.intent}"]
+        if meta.get("resumed"):
+            actions.append("pm.session_resumed")
         if pm_result.intent == "dispatch_ba":
             if self.store.has_active_job(project_id, "BA"):
                 actions.append("ba.already_running")

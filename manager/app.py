@@ -173,6 +173,7 @@ class WorkerRunRequest(BaseModel):
     timeout_seconds: int = Field(default=150, ge=15, le=600)
     execution_id: str = Field(default='', max_length=64)
     image_rels: list[str] = Field(default_factory=list, max_length=4)
+    session_id: str = Field(default='', max_length=128)
 
 
 class WorkerAgenticRunRequest(BaseModel):
@@ -180,6 +181,7 @@ class WorkerAgenticRunRequest(BaseModel):
     workdir_rel: str = Field(min_length=1, max_length=300)
     timeout_seconds: int = Field(default=360, ge=30, le=900)
     execution_id: str = Field(default='', max_length=64)
+    session_id: str = Field(default='', max_length=128)
 
 
 async def _restart_and_wait_ready(obj) -> bool:
@@ -239,6 +241,7 @@ async def run_agentic_on_worker(wid: str, body: WorkerAgenticRunRequest):
                     'model': selected_model,
                     'timeout_seconds': body.timeout_seconds,
                     'execution_id': body.execution_id,
+                    'session_id': body.session_id,
                 },
             )
             if response.status_code != 200:
@@ -274,6 +277,7 @@ async def run_on_worker(wid: str, body: WorkerRunRequest):
                     'timeout_seconds': body.timeout_seconds,
                     'execution_id': body.execution_id,
                     'image_rels': body.image_rels,
+                    'session_id': body.session_id,
                 },
             )
             if response.status_code != 200:

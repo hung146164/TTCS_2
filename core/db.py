@@ -79,6 +79,11 @@ def normalize_policy(raw: dict[str, Any] | None) -> dict[str, Any]:
                 merged["task_max_tokens"] = 0 if v <= 0 else max(50_000, min(20_000_000, v))
             except (TypeError, ValueError):
                 pass
+        if isinstance(raw.get("pm_session"), dict):
+            sid = str(raw["pm_session"].get("session_id") or "").strip()[:128]
+            wid = str(raw["pm_session"].get("worker_id") or "").strip()[:128]
+            if sid:
+                merged["pm_session"] = {"session_id": sid, "worker_id": wid}
     return merged
 
 

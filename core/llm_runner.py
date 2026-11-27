@@ -56,6 +56,7 @@ def _merge_usage(a: dict[str, int], b: dict[str, int]) -> dict[str, int]:
         "input_tokens": int(a.get("input_tokens", 0)) + int(b.get("input_tokens", 0)),
         "output_tokens": int(a.get("output_tokens", 0)) + int(b.get("output_tokens", 0)),
         "thinking_tokens": int(a.get("thinking_tokens", 0)) + int(b.get("thinking_tokens", 0)),
+        "cache_read_tokens": int(a.get("cache_read_tokens", 0)) + int(b.get("cache_read_tokens", 0)),
         "total_tokens": int(a.get("total_tokens", 0)) + int(b.get("total_tokens", 0)),
     }
 
@@ -305,6 +306,7 @@ class RoleLLMRunner:
         execution_id: str = "",
         image_paths: list[str] | None = None,
         image_rels: list[str] | None = None,
+        session_id: str = "",
     ) -> tuple[T, dict[str, Any]]:
         conn, seat_meta = self.resolve_seat(role, seat)
         if not conn:
@@ -335,8 +337,10 @@ class RoleLLMRunner:
                 execution_id=execution_id,
                 image_paths=image_paths,
                 image_rels=image_rels,
+                session_id=session_id,
             )
             meta["seat"] = seat_meta
+            meta["worker_id"] = str(conn.get("worker_id") or endpoint or "")
             return parsed, meta
 
     async def _invoke_json_locked(
@@ -356,11 +360,14 @@ class RoleLLMRunner:
         execution_id: str = "",
         image_paths: list[str] | None = None,
         image_rels: list[str] | None = None,
+        session_id: str = "",
     ) -> tuple[T, dict[str, Any]]:
 
         repair_note = ""
         last_error: Exception | None = None
         acc_usage = _normalize_usage(None)
+        returned_sid = session_id
+        resumed_flag = False
         for attempt in range(2):
             full_prompt = _build_structured_prompt(system_prompt, user_prompt, output_type, repair_note)
             try:
@@ -373,6 +380,8 @@ class RoleLLMRunner:
                     }
                     if image_rels:
                         run_payload["image_rels"] = list(image_rels[:3])
+                    if returned_sid:
+                        run_payload["session_id"] = returned_sid
                     async with httpx.AsyncClient(timeout=timeout_seconds + 25) as http:
                         res = await http.post(
                             f"{manager_url}/api/workers/{endpoint}/run",
@@ -388,6 +397,9 @@ class RoleLLMRunner:
                     raw_text = str(body.get("text") or "")
                     used_model = str(body.get("model") or model or "CLI default")
                     acc_usage = _merge_usage(acc_usage, _normalize_usage(body.get("usage")))
+                    if body.get("session_id"):
+                        returned_sid = str(body.get("session_id") or "")
+                    resumed_flag = bool(body.get("resumed"))
                 elif provider in ("openai", "gemini", "anthropic", "groq", "compatible"):
                     schema_user = (
                         f"{user_prompt}\n\nTrả về DUY NHẤT 1 đối tượng JSON hợp lệ khớp JSON Schema:\n"
@@ -412,7 +424,15 @@ class RoleLLMRunner:
                     )
 
                 parsed = parse_model_json(output_type, raw_text)
-                return parsed, {"connection_name": conn_name, "provider": provider, "model": used_model, "usage": acc_usage, "llm_calls": attempt + 1}
+                return parsed, {
+                    "connection_name": conn_name,
+                    "provider": provider,
+                    "model": used_model,
+                    "usage": acc_usage,
+                    "llm_calls": attempt + 1,
+                    "session_id": returned_sid,
+                    "resumed": resumed_flag,
+                }
             except Exception as exc:
                 last_error = exc
                 err_str = str(exc)
@@ -518,6 +538,7 @@ class RoleLLMRunner:
         timeout_seconds: int = 360,
         seat: str | None = None,
         execution_id: str = "",
+        session_id: str = "",
     ) -> tuple[str, dict[str, Any]]:
         """Run a real multi-turn Agentic CLI coding session directly inside an isolated Docker worktree."""
         conn, seat_meta = self.resolve_seat(role, seat)
@@ -532,19 +553,23 @@ class RoleLLMRunner:
         model = conn.get("model") or ""
         endpoint = conn.get("endpoint") or ""
         conn_name = conn.get("name") or role
+        worker_id = str(conn.get("worker_id") or endpoint or "")
         lock_key = str(conn.get("worker_id") or conn.get("id") or conn_name)
 
         async with self._lock_for(lock_key):
             manager_url = os.environ.get("WORKER_MANAGER_URL", "http://127.0.0.1:8060").rstrip("/")
+            agentic_payload: dict[str, Any] = {
+                "prompt": prompt,
+                "workdir_rel": workdir_rel,
+                "timeout_seconds": timeout_seconds,
+                "execution_id": execution_id,
+            }
+            if session_id:
+                agentic_payload["session_id"] = session_id
             async with httpx.AsyncClient(timeout=timeout_seconds + 30) as http:
                 res = await http.post(
                     f"{manager_url}/api/workers/{endpoint}/run-agentic",
-                    json={
-                        "prompt": prompt,
-                        "workdir_rel": workdir_rel,
-                        "timeout_seconds": timeout_seconds,
-                        "execution_id": execution_id,
-                    },
+                    json=agentic_payload,
                 )
                 if res.status_code in (404, 501):
                     raise AgenticNotSupportedError(f"Worker {conn_name} chưa hỗ trợ Agentic Workspace ({res.status_code})")
@@ -567,4 +592,7 @@ class RoleLLMRunner:
                 "num_turns": int(body.get("num_turns") or 1),
                 "mode": "agentic_workspace",
                 "seat": seat_meta,
+                "session_id": str(body.get("session_id") or session_id or ""),
+                "resumed": bool(body.get("resumed")),
+                "worker_id": worker_id,
             }

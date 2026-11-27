@@ -57,6 +57,7 @@ class RunTask(BaseModel):
     timeout_seconds: int = Field(default=150, ge=15, le=600)
     execution_id: str = Field(default='', max_length=64)
     image_rels: list[str] = Field(default_factory=list, max_length=4)
+    session_id: str = Field(default='', max_length=128)
 
 
 class RunAgenticTask(BaseModel):
@@ -65,9 +66,11 @@ class RunAgenticTask(BaseModel):
     model: str = Field(default='', max_length=200)
     timeout_seconds: int = Field(default=360, ge=30, le=900)
     execution_id: str = Field(default='', max_length=64)
+    session_id: str = Field(default='', max_length=128)
 
 
-WORKER_PROTOCOL_VERSION = '2.7'
+WORKER_PROTOCOL_VERSION = '2.8'
+SESSION_ID_RE = re.compile(r'^[A-Za-z0-9._-]{4,128}$')
 
 
 @app.post('/cancel/{execution_id}')
@@ -97,12 +100,13 @@ def health():
         'provider': provider,
         'worker_version': WORKER_PROTOCOL_VERSION,
         'supports_usage': provider in ('antigravity', 'claude_code', 'codex'),
+        'supports_sessions': provider in ('antigravity', 'codex'),
         'agentic_workspace': os.path.isdir('/workspaces'),
     }
 
 
 def parse_codex_usage(stderr_text: str) -> dict[str, int]:
-    """Parse token usage reported by `codex exec` on stderr (best-effort)."""
+    """Parse token usage reported by `codex exec` on stderr (best-effort fallback)."""
     if not stderr_text:
         return {}
     clean = re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', stderr_text)
@@ -112,7 +116,51 @@ def parse_codex_usage(stderr_text: str) -> dict[str, int]:
     total = int(m.group(1).replace(',', ''))
     if total <= 0:
         return {}
-    return {'input_tokens': 0, 'output_tokens': 0, 'thinking_tokens': 0, 'total_tokens': total}
+    return {'input_tokens': 0, 'output_tokens': 0, 'thinking_tokens': 0, 'cache_read_tokens': 0, 'total_tokens': total}
+
+
+def parse_codex_jsonl(stdout_text: str) -> tuple[str, str, dict[str, int]]:
+    """Parse `codex exec --json` JSONL events into `(thread_id, last_agent_message, usage_dict)`."""
+    thread_id = ''
+    last_msg = ''
+    in_tok = out_tok = think_tok = cache_tok = 0
+    for raw_line in (stdout_text or '').splitlines():
+        line = raw_line.strip()
+        if not line or not line.startswith('{'):
+            continue
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        ev_type = ev.get('type')
+        if ev_type == 'thread.started' and isinstance(ev.get('thread_id'), str):
+            thread_id = ev['thread_id'].strip()
+        elif ev_type == 'item.completed':
+            item = ev.get('item')
+            if isinstance(item, dict) and item.get('type') == 'agent_message' and isinstance(item.get('text'), str):
+                last_msg = item['text'].strip()
+        elif ev_type == 'turn.completed':
+            u = ev.get('usage')
+            if isinstance(u, dict):
+                in_tok += int(u.get('input_tokens') or 0)
+                out_tok += int(u.get('output_tokens') or 0)
+                think_tok += int(u.get('reasoning_output_tokens') or 0)
+                cache_tok += int(u.get('cached_input_tokens') or 0)
+    total = in_tok + out_tok
+    usage = (
+        {
+            'input_tokens': in_tok,
+            'output_tokens': out_tok,
+            'thinking_tokens': think_tok,
+            'cache_read_tokens': cache_tok,
+            'total_tokens': total,
+        }
+        if total > 0
+        else {}
+    )
+    return thread_id, last_msg, usage
 
 @app.post('/probe')
 async def probe(body: Probe):
@@ -459,15 +507,17 @@ async def models():
 
 @app.post('/run')
 async def run_prompt(body: RunTask):
-    """Execute one bounded read-only structured prompt on the authenticated CLI."""
+    """Execute one bounded read-only structured prompt on the authenticated CLI (with optional native session resume)."""
     if gate.locked():
         raise HTTPException(409, 'Worker đang bận xử lý tác vụ khác; thử lại sau')
     if body.model and not MODEL_ID.fullmatch(body.model):
         raise HTTPException(422, 'Model ID không hợp lệ')
+    req_sid = (body.session_id or '').strip()
+    if req_sid and not SESSION_ID_RE.fullmatch(req_sid):
+        raise HTTPException(422, 'Session ID không hợp lệ')
     async with gate:
         provider = os.environ['CLI_PROVIDER']
         started = time.monotonic()
-        output_file = None
         # Safely resolve optional screenshot attachments strictly inside /workspaces
         resolved_images: list[Path] = []
         if body.image_rels and os.path.isdir('/workspaces'):
@@ -482,73 +532,97 @@ async def run_prompt(body: RunTask):
 
         eff_prompt = body.prompt
         run_cwd = '/opt' if provider == 'antigravity' else '/workspace'
-        if provider == 'codex':
-            import tempfile
-            fd, output_file = tempfile.mkstemp(prefix='codex-out-', suffix='.txt', dir='/tmp')
-            os.close(fd)
-            args = [
-                'codex', 'exec', '--ignore-user-config', '--ephemeral',
-                '--skip-git-repo-check', '--sandbox', 'read-only',
-                '-o', output_file,
-            ]
-            for img in resolved_images:
-                args.extend(['-i', str(img)])
-            if body.model:
-                args.extend(['--model', body.model])
-            args.append(eff_prompt)
-        elif provider == 'antigravity':
-            args = [
-                'agy', '--output-format', 'json', '--mode', 'plan',
-                '--print-timeout', f'{max(15, body.timeout_seconds - 10)}s',
-            ]
-            if resolved_images:
-                args.append('--dangerously-skip-permissions')
-                run_cwd = str(resolved_images[0].parent.parent)
-                img_list = ', '.join(str(p) for p in resolved_images)
-                eff_prompt = (
-                    f"[VISUAL QA ATTACHMENT] Trước khi chấm điểm và trả về JSON, hãy dùng công cụ đọc ảnh (read_file) "
-                    f"để quan sát trực tiếp ảnh chụp màn hình thật của ứng dụng tại: {img_list}\n\n"
-                    + eff_prompt
-                )
-            if body.model:
-                args.extend(['--model', body.model])
-            args.extend(['-p', eff_prompt])
-        else:
-            raise HTTPException(422, f'CLI provider không hỗ trợ: {provider}')
+        if provider == 'antigravity' and resolved_images:
+            run_cwd = str(resolved_images[0].parent.parent)
+            img_list = ', '.join(str(p) for p in resolved_images)
+            eff_prompt = (
+                f"[VISUAL QA ATTACHMENT] Trước khi chấm điểm và trả về JSON, hãy dùng công cụ đọc ảnh (read_file) "
+                f"để quan sát trực tiếp ảnh chụp màn hình thật của ứng dụng tại: {img_list}\n\n"
+                + eff_prompt
+            )
 
-        process = await asyncio.create_subprocess_exec(
-            *args,
-            cwd=run_cwd,
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            start_new_session=True,
-        )
-        if body.execution_id:
-            active_executions[body.execution_id] = process
-        try:
-            stdout, stderr = await asyncio.wait_for(process.communicate(), body.timeout_seconds)
-        except asyncio.TimeoutError:
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            await process.communicate()
-            raise HTTPException(504, f'CLI quá thời gian {body.timeout_seconds}s')
-        finally:
-            if body.execution_id:
-                active_executions.pop(body.execution_id, None)
-            if output_file and os.path.exists(output_file):
-                try:
-                    captured_last = Path(output_file).read_text(encoding='utf-8', errors='replace')
-                except OSError:
-                    captured_last = ''
-                try:
-                    os.unlink(output_file)
-                except OSError:
-                    pass
+        async def _run_once(use_sid: str) -> tuple[int, bytes, bytes, str]:
+            output_file = None
+            if provider == 'codex':
+                import tempfile
+                fd, output_file = tempfile.mkstemp(prefix='codex-out-', suffix='.txt', dir='/tmp')
+                os.close(fd)
+                if use_sid:
+                    args = [
+                        'codex', 'exec', 'resume', '--json', '--ignore-user-config',
+                        '--skip-git-repo-check', '-o', output_file,
+                    ]
+                    for img in resolved_images:
+                        args.extend(['-i', str(img)])
+                    if body.model:
+                        args.extend(['--model', body.model])
+                    args.extend([use_sid, eff_prompt])
+                else:
+                    args = [
+                        'codex', 'exec', '--json', '--ignore-user-config',
+                        '--skip-git-repo-check', '--sandbox', 'read-only',
+                        '-o', output_file,
+                    ]
+                    for img in resolved_images:
+                        args.extend(['-i', str(img)])
+                    if body.model:
+                        args.extend(['--model', body.model])
+                    args.append(eff_prompt)
+            elif provider == 'antigravity':
+                args = [
+                    'agy', '--output-format', 'json', '--mode', 'plan',
+                    '--print-timeout', f'{max(15, body.timeout_seconds - 10)}s',
+                ]
+                if use_sid:
+                    args.extend(['--resume', use_sid])
+                if resolved_images:
+                    args.append('--dangerously-skip-permissions')
+                if body.model:
+                    args.extend(['--model', body.model])
+                args.extend(['-p', eff_prompt])
             else:
-                captured_last = ''
+                raise HTTPException(422, f'CLI provider không hỗ trợ: {provider}')
+
+            proc = await asyncio.create_subprocess_exec(
+                *args,
+                cwd=run_cwd,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                start_new_session=True,
+            )
+            if body.execution_id:
+                active_executions[body.execution_id] = proc
+            captured_last = ''
+            try:
+                out_b, err_b = await asyncio.wait_for(proc.communicate(), body.timeout_seconds)
+            except asyncio.TimeoutError:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                await proc.communicate()
+                raise HTTPException(504, f'CLI quá thời gian {body.timeout_seconds}s')
+            finally:
+                if body.execution_id:
+                    active_executions.pop(body.execution_id, None)
+                if output_file and os.path.exists(output_file):
+                    try:
+                        captured_last = Path(output_file).read_text(encoding='utf-8', errors='replace')
+                    except OSError:
+                        captured_last = ''
+                    try:
+                        os.unlink(output_file)
+                    except OSError:
+                        pass
+            return proc.returncode or 0, out_b, err_b, captured_last
+
+        used_sid = req_sid
+        rc, stdout, stderr, captured_last = await _run_once(used_sid)
+        # Resilient fallback: if resuming an expired/missing session failed, retry once fresh!
+        if used_sid and rc != 0:
+            used_sid = ''
+            rc, stdout, stderr, captured_last = await _run_once('')
 
         elapsed = round(time.monotonic() - started, 2)
         if provider == 'antigravity':
@@ -557,7 +631,7 @@ async def run_prompt(body: RunTask):
                 parsed = json.loads(raw)
             except ValueError:
                 raise HTTPException(502, 'Antigravity không trả JSON hợp lệ: ' + safe_cli_text((stderr + stdout).decode(errors='replace')))
-            if process.returncode != 0 or not isinstance(parsed, dict) or parsed.get('status') != 'SUCCESS':
+            if rc != 0 or not isinstance(parsed, dict) or parsed.get('status') != 'SUCCESS':
                 err_msg = str(parsed.get('error') or parsed.get('response') or stderr.decode(errors='replace')) if isinstance(parsed, dict) else raw
                 raise HTTPException(502, 'Antigravity lỗi thực thi: ' + safe_cli_text(err_msg))
             raw_usage = parsed.get('usage') if isinstance(parsed.get('usage'), dict) else {}
@@ -565,12 +639,25 @@ async def run_prompt(body: RunTask):
                 'input_tokens': int(raw_usage.get('input_tokens') or 0),
                 'output_tokens': int(raw_usage.get('output_tokens') or 0),
                 'thinking_tokens': int(raw_usage.get('thinking_tokens') or 0),
+                'cache_read_tokens': int(raw_usage.get('cache_read_tokens') or 0),
                 'total_tokens': int(raw_usage.get('total_tokens') or 0),
             }
-            return {'status': 'ok', 'text': str(parsed.get('response') or ''), 'model': body.model, 'provider': provider, 'duration_s': elapsed, 'usage': usage}
+            conv_id = str(parsed.get('conversation_id') or used_sid or '').strip()
+            return {
+                'status': 'ok',
+                'text': str(parsed.get('response') or ''),
+                'model': body.model,
+                'provider': provider,
+                'duration_s': elapsed,
+                'usage': usage,
+                'session_id': conv_id,
+                'resumed': bool(used_sid),
+            }
 
-        text = captured_last.strip() or stdout.decode(errors='replace').strip()
-        if process.returncode != 0 or not text:
+        stdout_str = stdout.decode(errors='replace')
+        thread_id, jsonl_msg, jsonl_usage = parse_codex_jsonl(stdout_str)
+        text = captured_last.strip() or jsonl_msg or stdout_str.strip()
+        if rc != 0 or not text:
             err_msg = (stderr or stdout).decode(errors='replace')
             raise HTTPException(502, 'Codex lỗi thực thi: ' + safe_cli_text(err_msg))
         return {
@@ -579,17 +666,22 @@ async def run_prompt(body: RunTask):
             'model': body.model,
             'provider': provider,
             'duration_s': elapsed,
-            'usage': parse_codex_usage(stderr.decode(errors='replace')),
+            'usage': jsonl_usage or parse_codex_usage(stderr.decode(errors='replace')),
+            'session_id': thread_id or used_sid,
+            'resumed': bool(used_sid),
         }
 
 
 @app.post('/run-agentic')
 async def run_agentic_task(body: RunAgenticTask):
-    """Execute a real multi-turn Agentic CLI coding session directly inside an isolated Git worktree."""
+    """Execute a real multi-turn Agentic CLI coding session directly inside an isolated Git worktree (with native session resume)."""
     if gate.locked():
         raise HTTPException(409, 'Worker đang bận xử lý tác vụ khác; thử lại sau')
     if body.model and not MODEL_ID.fullmatch(body.model):
         raise HTTPException(422, 'Model ID không hợp lệ')
+    req_sid = (body.session_id or '').strip()
+    if req_sid and not SESSION_ID_RE.fullmatch(req_sid):
+        raise HTTPException(422, 'Session ID không hợp lệ')
 
     workspaces_root = Path('/workspaces').resolve()
     if not workspaces_root.is_dir():
@@ -604,31 +696,6 @@ async def run_agentic_task(body: RunAgenticTask):
     async with gate:
         provider = os.environ['CLI_PROVIDER']
         started = time.monotonic()
-        output_file = None
-        if provider == 'codex':
-            import tempfile
-            fd, output_file = tempfile.mkstemp(prefix='codex-agentic-', suffix='.txt', dir='/tmp')
-            os.close(fd)
-            args = [
-                'codex', 'exec', '--full-auto', '--skip-git-repo-check',
-                '--sandbox', 'workspace-write', '-C', str(target_dir),
-                '-o', output_file,
-            ]
-            if body.model:
-                args.extend(['--model', body.model])
-            args.append(body.prompt)
-        elif provider == 'antigravity':
-            args = [
-                'agy', '--output-format', 'json', '--mode', 'auto',
-                '--dangerously-skip-permissions',
-                '--print-timeout', f'{max(30, body.timeout_seconds - 15)}s',
-            ]
-            if body.model:
-                args.extend(['--model', body.model])
-            args.extend(['-p', body.prompt])
-        else:
-            raise HTTPException(422, f'CLI provider không hỗ trợ Agentic mode: {provider}')
-
         proj_root = rel.split('/')[0]
         child_env = {
             **os.environ,
@@ -636,40 +703,84 @@ async def run_agentic_task(body: RunAgenticTask):
             'PYTHONUNBUFFERED': '1',
             'PYTHONPATH': f'.:/workspaces/{proj_root}/.py_deps',
         }
-        process = await asyncio.create_subprocess_exec(
-            *args,
-            cwd=str(target_dir),
-            env=child_env,
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            start_new_session=True,
-        )
-        if body.execution_id:
-            active_executions[body.execution_id] = process
-        try:
-            stdout, stderr = await asyncio.wait_for(process.communicate(), body.timeout_seconds)
-        except asyncio.TimeoutError:
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            await process.communicate()
-            raise HTTPException(504, f'Agentic CLI quá thời gian {body.timeout_seconds}s')
-        finally:
-            if body.execution_id:
-                active_executions.pop(body.execution_id, None)
-            if output_file and os.path.exists(output_file):
-                try:
-                    captured_last = Path(output_file).read_text(encoding='utf-8', errors='replace')
-                except OSError:
-                    captured_last = ''
-                try:
-                    os.unlink(output_file)
-                except OSError:
-                    pass
+
+        async def _run_agentic_once(use_sid: str) -> tuple[int, bytes, bytes, str]:
+            output_file = None
+            if provider == 'codex':
+                import tempfile
+                fd, output_file = tempfile.mkstemp(prefix='codex-agentic-', suffix='.txt', dir='/tmp')
+                os.close(fd)
+                if use_sid:
+                    args = [
+                        'codex', 'exec', 'resume', '--json', '--skip-git-repo-check',
+                        '-o', output_file,
+                    ]
+                    if body.model:
+                        args.extend(['--model', body.model])
+                    args.extend([use_sid, body.prompt])
+                else:
+                    args = [
+                        'codex', 'exec', '--json', '--full-auto', '--skip-git-repo-check',
+                        '--sandbox', 'workspace-write', '-C', str(target_dir),
+                        '-o', output_file,
+                    ]
+                    if body.model:
+                        args.extend(['--model', body.model])
+                    args.append(body.prompt)
+            elif provider == 'antigravity':
+                args = [
+                    'agy', '--output-format', 'json', '--mode', 'auto',
+                    '--dangerously-skip-permissions',
+                    '--print-timeout', f'{max(30, body.timeout_seconds - 15)}s',
+                ]
+                if use_sid:
+                    args.extend(['--resume', use_sid])
+                if body.model:
+                    args.extend(['--model', body.model])
+                args.extend(['-p', body.prompt])
             else:
-                captured_last = ''
+                raise HTTPException(422, f'CLI provider không hỗ trợ Agentic mode: {provider}')
+
+            proc = await asyncio.create_subprocess_exec(
+                *args,
+                cwd=str(target_dir),
+                env=child_env,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                start_new_session=True,
+            )
+            if body.execution_id:
+                active_executions[body.execution_id] = proc
+            captured_last = ''
+            try:
+                out_b, err_b = await asyncio.wait_for(proc.communicate(), body.timeout_seconds)
+            except asyncio.TimeoutError:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                await proc.communicate()
+                raise HTTPException(504, f'Agentic CLI quá thời gian {body.timeout_seconds}s')
+            finally:
+                if body.execution_id:
+                    active_executions.pop(body.execution_id, None)
+                if output_file and os.path.exists(output_file):
+                    try:
+                        captured_last = Path(output_file).read_text(encoding='utf-8', errors='replace')
+                    except OSError:
+                        captured_last = ''
+                    try:
+                        os.unlink(output_file)
+                    except OSError:
+                        pass
+            return proc.returncode or 0, out_b, err_b, captured_last
+
+        used_sid = req_sid
+        rc, stdout, stderr, captured_last = await _run_agentic_once(used_sid)
+        if used_sid and rc != 0:
+            used_sid = ''
+            rc, stdout, stderr, captured_last = await _run_agentic_once('')
 
         elapsed = round(time.monotonic() - started, 2)
         if provider == 'antigravity':
@@ -678,7 +789,7 @@ async def run_agentic_task(body: RunAgenticTask):
                 parsed = json.loads(raw)
             except ValueError:
                 raise HTTPException(502, 'Antigravity Agentic không trả JSON hợp lệ: ' + safe_cli_text((stderr + stdout).decode(errors='replace')))
-            if process.returncode != 0 or not isinstance(parsed, dict) or parsed.get('status') != 'SUCCESS':
+            if rc != 0 or not isinstance(parsed, dict) or parsed.get('status') != 'SUCCESS':
                 err_msg = str(parsed.get('error') or parsed.get('response') or stderr.decode(errors='replace')) if isinstance(parsed, dict) else raw
                 raise HTTPException(502, 'Antigravity Agentic lỗi thực thi: ' + safe_cli_text(err_msg))
             raw_usage = parsed.get('usage') if isinstance(parsed.get('usage'), dict) else {}
@@ -686,8 +797,10 @@ async def run_agentic_task(body: RunAgenticTask):
                 'input_tokens': int(raw_usage.get('input_tokens') or 0),
                 'output_tokens': int(raw_usage.get('output_tokens') or 0),
                 'thinking_tokens': int(raw_usage.get('thinking_tokens') or 0),
+                'cache_read_tokens': int(raw_usage.get('cache_read_tokens') or 0),
                 'total_tokens': int(raw_usage.get('total_tokens') or 0),
             }
+            conv_id = str(parsed.get('conversation_id') or used_sid or '').strip()
             return {
                 'status': 'ok',
                 'text': str(parsed.get('response') or '').strip() or 'Agentic Coding hoàn tất cập nhật mã nguồn trong worktree.',
@@ -697,10 +810,14 @@ async def run_agentic_task(body: RunAgenticTask):
                 'usage': usage,
                 'num_turns': int(parsed.get('num_turns') or 1),
                 'mode': 'agentic_workspace',
+                'session_id': conv_id,
+                'resumed': bool(used_sid),
             }
 
-        text = captured_last.strip() or stdout.decode(errors='replace').strip()
-        if process.returncode != 0:
+        stdout_str = stdout.decode(errors='replace')
+        thread_id, jsonl_msg, jsonl_usage = parse_codex_jsonl(stdout_str)
+        text = captured_last.strip() or jsonl_msg or stdout_str.strip()
+        if rc != 0:
             err_msg = (stderr or stdout).decode(errors='replace')
             raise HTTPException(502, 'Codex Agentic lỗi thực thi: ' + safe_cli_text(err_msg))
         return {
@@ -709,7 +826,9 @@ async def run_agentic_task(body: RunAgenticTask):
             'model': body.model,
             'provider': provider,
             'duration_s': elapsed,
-            'usage': parse_codex_usage(stderr.decode(errors='replace')),
+            'usage': jsonl_usage or parse_codex_usage(stderr.decode(errors='replace')),
             'num_turns': 1,
             'mode': 'agentic_workspace',
+            'session_id': thread_id or used_sid,
+            'resumed': bool(used_sid),
         }

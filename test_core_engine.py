@@ -2178,10 +2178,10 @@ def test_zero_token_deploy_templates_and_codex_usage_parser():
     worker_mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(worker_mod)
     assert worker_mod.parse_codex_usage("thinking...\ntokens used\n14,820\n") == {
-        "input_tokens": 0, "output_tokens": 0, "thinking_tokens": 0, "total_tokens": 14820,
+        "input_tokens": 0, "output_tokens": 0, "thinking_tokens": 0, "cache_read_tokens": 0, "total_tokens": 14820,
     }
     assert worker_mod.parse_codex_usage("\x1b[2mtokens used\x1b[0m\n3,210") == {
-        "input_tokens": 0, "output_tokens": 0, "thinking_tokens": 0, "total_tokens": 3210,
+        "input_tokens": 0, "output_tokens": 0, "thinking_tokens": 0, "cache_read_tokens": 0, "total_tokens": 3210,
     }
     assert worker_mod.parse_codex_usage("no usage line") == {}
 
@@ -2448,6 +2448,132 @@ def test_real_app_craft_static_guards_and_visual_ux_qa_gate(tmp_path):
     t2 = store.get_latest_artifact(pid, "test_result")
     assert t2["data_json"]["passed"] is True
     assert t2["data_json"]["visual_ux_score"] == 8
+
+
+def test_persistent_native_cli_sessions_codex_jsonl_coding_autofix_and_pm_thread(tmp_path):
+    """Protocol v2.8: Codex JSONL parser, Coding intra-task session resume across autofix/checkpoint, and PM continuous thread."""
+    import importlib.util
+    from core.contracts import PMTurnResult
+    from core.workspace_git import ProjectWorkspaceManager
+
+    # 1. Codex JSONL parser extracts thread_id, agent message, and exact KV-Cache token usage
+    spec = importlib.util.spec_from_file_location("worker_v28", Path(__file__).parent / "docker" / "worker.py")
+    assert spec and spec.loader
+    wmod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(wmod)
+    sample_jsonl = "\n".join([
+        '{"type":"thread.started","thread_id":"01a21bd9-2d26-76c0-bc1a-37b370aec307"}',
+        '{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"Done step 1"}}',
+        '{"type":"turn.completed","usage":{"input_tokens":16972,"cached_input_tokens":13952,"output_tokens":50,"reasoning_output_tokens":12}}',
+    ])
+    tid, msg, usage = wmod.parse_codex_jsonl(sample_jsonl)
+    assert tid == "01a21bd9-2d26-76c0-bc1a-37b370aec307"
+    assert msg == "Done step 1"
+    assert usage["input_tokens"] == 16972 and usage["cache_read_tokens"] == 13952 and usage["output_tokens"] == 50 and usage["thinking_tokens"] == 12
+
+    store = CoreStore(build_engine(tmp_path / "sess.db"))
+    ws = ProjectWorkspaceManager(tmp_path / "sess_ws")
+    proj = store.create_project(name="SessApp", product_type="web_app", workspace_path="", verify_command="", description="Session test")
+    pid = proj["id"]
+
+    # 2. PM continuous thread persists `pm_session` across turns on the same worker
+    pm_seen_sids: list[str] = []
+
+    class SessionPMRunner(RoleLLMRunner):
+        def __init__(self):
+            pass
+
+        async def invoke_json(self, *, role, system_prompt, user_prompt, output_type, timeout_seconds=180, session_id=""):
+            pm_seen_sids.append(session_id)
+            return (
+                PMTurnResult(reply_to_user="OK", intent="note_only"),
+                {
+                    "connection_name": "codex-w",
+                    "model": "gpt-6",
+                    "session_id": "pm-thread-1234",
+                    "worker_id": "w_pm_1",
+                    "resumed": bool(session_id),
+                    "usage": {"input_tokens": 500, "output_tokens": 50, "cache_read_tokens": 400 if session_id else 0, "total_tokens": 550},
+                },
+            )
+
+    eng_pm = OrchestrationEngine(store, SessionPMRunner(), workspace_mgr=ws, sandbox=FakeSandbox())
+    store.enqueue_job(pid, task_id="PM-1", role="PM", title="PM turn 1", payload={"user_message": "Hi"})
+    asyncio.run(eng_pm._run_pm_job(store.claim_next_job()))
+    store.enqueue_job(pid, task_id="PM-2", role="PM", title="PM turn 2", payload={"user_message": "Follow up"})
+    asyncio.run(eng_pm._run_pm_job(store.claim_next_job()))
+    assert pm_seen_sids == ["", "pm-thread-1234"]
+    p_after = store.get_project(pid)
+    assert p_after["policy_json"]["pm_session"]["session_id"] == "pm-thread-1234"
+    msgs = store.list_messages(pid)
+    assert "pm.session_resumed" in (msgs[-1].get("actions_json") or [])
+
+    # 3. Coding Agentic keeps same CLI session across initial turn -> autofix turn (KV-Cache hit!)
+    task_def = {
+        "id": "T-01",
+        "wave": 1,
+        "title": "Build math",
+        "allowed_files": ["app/*"],
+        "verify_commands": ["python3 -m compileall -q .", "pytest -q"],
+        "requirement_ids": ["FR-01"],
+    }
+    store.save_artifact(pid, kind="requirement", stage_label="BA", owner_role="BA", title="Req", data={"problem_statement": "p", "requirements": [{"id": "FR-01", "title": "t"}]}, status="approved")
+    store.save_artifact(pid, kind="adr", stage_label="Architect", owner_role="Architect", title="ADR", data={"stack_summary": "Py"}, status="approved")
+    store.save_artifact(pid, kind="api_contract", stage_label="Architect", owner_role="Architect", title="API", data={"endpoints": [], "data_entities": []}, status="approved")
+    store.save_artifact(pid, kind="task_contract", stage_label="Architect", owner_role="Architect", title="Tasks", data={"tasks": [task_def]}, status="approved")
+    ws.commit_direct(pid, [{"path": "app/calc.py", "content": "def add(a, b): return 0\n"}, {"path": "tests/test_calc.py", "content": "from app.calc import add\ndef test_add(): assert add(2, 3) == 5\n"}], "init")
+
+    coding_seen_sids: list[str] = []
+
+    class StatefulCodingRunner(RoleLLMRunner):
+        supports_agentic = True
+
+        def __init__(self):
+            pass
+
+        async def invoke_agentic_workspace(self, *, role, prompt, workdir_rel, timeout_seconds=300, seat=None, execution_id="", session_id=""):
+            coding_seen_sids.append(session_id)
+            wt = ws.root / workdir_rel
+            if not session_id:
+                (wt / "app" / "calc.py").write_text("def add(a, b): return a - b\n", encoding="utf-8")
+                return "Initial attempt", {
+                    "connection_name": "agy-1", "model": "gemini-4", "session_id": "conv-coding-9999",
+                    "worker_id": "w_code_1", "resumed": False, "num_turns": 2,
+                    "usage": {"input_tokens": 5000, "output_tokens": 300, "cache_read_tokens": 0, "total_tokens": 5300},
+                }
+            # Resumed autofix turn fixes bug directly!
+            (wt / "app" / "calc.py").write_text("def add(a, b): return a + b\n", encoding="utf-8")
+            return "Fixed in same session", {
+                "connection_name": "agy-1", "model": "gemini-4", "session_id": "conv-coding-9999",
+                "worker_id": "w_code_1", "resumed": True, "num_turns": 1,
+                "usage": {"input_tokens": 5200, "output_tokens": 120, "cache_read_tokens": 4800, "total_tokens": 5320},
+            }
+
+    verify_calls = 0
+
+    class FailOnceSandbox(FakeSandbox):
+        enabled = True
+
+        def run_verify(self, *, project_id, workdir_rel, commands, timeout_seconds=90, image=None, execution_id=""):
+            nonlocal verify_calls
+            verify_calls += 1
+            if verify_calls == 1:
+                return {"ok": False, "exit_code": 1, "logs": "FAILED tests/test_calc.py::test_add\nAssertionError: -1 != 5", "duration_s": 0.2, "mode": "fake"}
+            return {"ok": True, "exit_code": 0, "logs": "1 passed", "duration_s": 0.2, "mode": "fake"}
+
+    eng_code = OrchestrationEngine(store, StatefulCodingRunner(), workspace_mgr=ws, sandbox=FailOnceSandbox())
+    cjob = store.enqueue_job(pid, task_id="CODE-T-01", role="Coding", title="Build math", payload={"kind": "code_task", "task_id": "T-01", "task": task_def})
+    claimed = store.claim_next_job()
+    assert claimed["id"] == cjob["id"]
+    asyncio.run(eng_code._run_coding_job(claimed))
+
+    assert coding_seen_sids == ["", "conv-coding-9999"]
+    evs = [e["event_type"] for e in store.list_events(pid)]
+    assert "coding.session_resumed" in evs
+    done_job = [j for j in store.list_jobs(pid) if j["id"] == cjob["id"]][0]
+    assert done_job["metrics_json"]["cli_session_id"] == "conv-coding-9999"
+    assert done_job["metrics_json"]["cache_read_tokens"] == 4800
+
 
 
 

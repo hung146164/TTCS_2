@@ -10,15 +10,17 @@ from typing import Any
 def normalize_usage_dict(raw: dict[str, Any] | None) -> dict[str, int]:
     """Normalize token usage payloads across CLI tools and LLM APIs."""
     if not isinstance(raw, dict):
-        return {"input_tokens": 0, "output_tokens": 0, "thinking_tokens": 0, "total_tokens": 0}
+        return {"input_tokens": 0, "output_tokens": 0, "thinking_tokens": 0, "cache_read_tokens": 0, "total_tokens": 0}
     in_tok = int(raw.get("input_tokens") or raw.get("prompt_tokens") or raw.get("promptTokenCount") or 0)
     out_tok = int(raw.get("output_tokens") or raw.get("completion_tokens") or raw.get("candidatesTokenCount") or 0)
     think_tok = int(raw.get("thinking_tokens") or raw.get("thoughtsTokenCount") or 0)
+    cache_tok = int(raw.get("cache_read_tokens") or raw.get("cached_input_tokens") or 0)
     tot_tok = int(raw.get("total_tokens") or raw.get("totalTokenCount") or (in_tok + out_tok + think_tok))
     return {
         "input_tokens": max(0, in_tok),
         "output_tokens": max(0, out_tok),
         "thinking_tokens": max(0, think_tok),
+        "cache_read_tokens": max(0, cache_tok),
         "total_tokens": max(0, tot_tok),
     }
 

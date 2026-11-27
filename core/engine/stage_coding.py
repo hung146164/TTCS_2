@@ -357,6 +357,8 @@ class CodingStageMixin:
                 budget_chars=ctx_budget,
             )
         checkpoint_prev_error = str((job.get("metrics_json") or {}).get("checkpoint_error") or job.get("last_error") or "").strip()
+        active_cli_session_id = str((job.get("metrics_json") or {}).get("cli_session_id") or "").strip() if resumed_from_checkpoint else ""
+        active_cli_worker_id = str((job.get("metrics_json") or {}).get("cli_worker_id") or "").strip() if resumed_from_checkpoint else ""
         if resumed_from_checkpoint:
             self.store.add_event(
                 project_id,
@@ -534,6 +536,7 @@ class CodingStageMixin:
 
         try:
             async def _call_agentic(*, prompt_txt: str, seat_name: str, timeout_s: int) -> tuple[str, dict[str, Any]]:
+                nonlocal active_cli_session_id, active_cli_worker_id
                 sig_a = inspect.signature(self.runner.invoke_agentic_workspace)
                 kw_a: dict[str, Any] = {
                     "role": "Coding",
@@ -545,9 +548,36 @@ class CodingStageMixin:
                     kw_a["seat"] = seat_name
                 if "execution_id" in sig_a.parameters:
                     kw_a["execution_id"] = execution_id
+                # Only resume an existing native CLI session when targeting the exact same worker!
+                if "session_id" in sig_a.parameters and active_cli_session_id:
+                    target_wid = ""
+                    if hasattr(self.runner, "resolve_seat"):
+                        t_conn, _ = self.runner.resolve_seat("Coding", seat_name)
+                        target_wid = str((t_conn or {}).get("worker_id") or (t_conn or {}).get("endpoint") or "")
+                    if not active_cli_worker_id or not target_wid or target_wid == active_cli_worker_id:
+                        kw_a["session_id"] = active_cli_session_id
                 t0 = time.monotonic()
                 try:
                     out_s, m_s = await self.runner.invoke_agentic_workspace(**kw_a)
+                    if m_s.get("session_id"):
+                        active_cli_session_id = str(m_s.get("session_id") or "")
+                    if m_s.get("worker_id"):
+                        active_cli_worker_id = str(m_s.get("worker_id") or "")
+                    if m_s.get("resumed"):
+                        cache_hit = int((m_s.get("usage") or {}).get("cache_read_tokens") or 0)
+                        self.store.add_event(
+                            project_id,
+                            "Coding",
+                            "coding.session_resumed",
+                            f"Nối tiếp phiên CLI thật ({active_cli_session_id[:12]}…) giữ nguyên ngữ cảnh"
+                            + (f" · KV-Cache {cache_hit:,} tok" if cache_hit else ""),
+                            {
+                                "job_id": job["id"],
+                                "task_id": task_id,
+                                "session_id": active_cli_session_id,
+                                "cache_read_tokens": cache_hit,
+                            },
+                        )
                     budget.record_attempt(
                         calls=int(m_s.get("llm_calls") or 1),
                         usage=m_s.get("usage"),
@@ -805,6 +835,10 @@ class CodingStageMixin:
                         await asyncio.to_thread(self.sandbox.cancel_execution, execution_id)
                     if execution_id and hasattr(self.runner, "cancel_execution") and not lead_seat_info.get("is_fallback"):
                         await self.runner.cancel_execution(role="Coding", seat=active_seat, execution_id=execution_id)
+                    if not lead_seat_info.get("is_fallback") and lead_seat_info.get("distinct_from_base_role"):
+                        # Handing off to a distinct Lead worker/model -> start fresh conversation on Lead!
+                        active_cli_session_id = ""
+                        active_cli_worker_id = ""
                     active_seat = "lead"
                     lead_used = True
                     if lead_seat_info.get("is_fallback"):
@@ -1128,6 +1162,7 @@ class CodingStageMixin:
                 cp_patch: dict[str, Any] = {
                     "budget": budget.to_dict(),
                     "execution_id": execution_id,
+                    "cache_read_tokens": int(acc_usage.get("cache_read_tokens") or 0),
                     "escalated_to_lead": lead_used,
                     "seat_fallback": seat_fallback_seen,
                     "failure_classifications": failure_history[-6:],
@@ -1135,6 +1170,12 @@ class CodingStageMixin:
                 if saved_cp_sha:
                     cp_patch["checkpoint_sha"] = saved_cp_sha
                     cp_patch["checkpoint_error"] = str(exc)[:2400]
+                if isinstance(exc, asyncio.CancelledError):
+                    cp_patch["cli_session_id"] = ""
+                    cp_patch["cli_worker_id"] = ""
+                elif active_cli_session_id:
+                    cp_patch["cli_session_id"] = active_cli_session_id
+                    cp_patch["cli_worker_id"] = active_cli_worker_id
                 self.store.update_job_metrics(job["id"], cp_patch)
             except Exception:
                 pass
@@ -1282,6 +1323,8 @@ class CodingStageMixin:
                     "autofix_rounds": autofix_rounds_used,
                     "patches_applied": patches_applied_total,
                     "execution_id": execution_id,
+                    "cli_session_id": active_cli_session_id,
+                    "cache_read_tokens": int(acc_usage.get("cache_read_tokens") or 0),
                     "escalated_to_lead": lead_used,
                     "seat_fallback": seat_fallback_seen,
                     "budget": budget.to_dict(),
