@@ -453,13 +453,25 @@ def run_github_ci_apk_build(
 
     with httpx.Client(timeout=30, follow_redirects=True) as client:
         # Poll for the workflow run matching our exact pushed commit_sha
+        consecutive_net_errors = 0
         while time.monotonic() < deadline:
-            r = client.get(
-                f"https://api.github.com/repos/{norm_repo}/actions/runs",
-                params={"branch": branch, "event": "push", "per_page": 5},
-                headers=headers,
-            )
+            try:
+                r = client.get(
+                    f"https://api.github.com/repos/{norm_repo}/actions/runs",
+                    params={"branch": branch, "event": "push", "per_page": 5},
+                    headers=headers,
+                )
+                consecutive_net_errors = 0
+            except (httpx.RequestError, OSError) as exc:
+                consecutive_net_errors += 1
+                if consecutive_net_errors >= 6:
+                    raise RuntimeError(f"Mất kết nối tới GitHub Actions sau {consecutive_net_errors} lần thử liên tiếp: {exc}") from exc
+                time.sleep(min(5 * consecutive_net_errors, 15))
+                continue
             if r.status_code >= 300:
+                if r.status_code in (502, 503, 504):
+                    time.sleep(8)
+                    continue
                 raise RuntimeError(f"GitHub Actions API lỗi ({r.status_code}): {r.text[:300]}")
             runs = (r.json() or {}).get("workflow_runs") or []
             matched = next((x for x in runs if x.get("head_sha") == commit_sha), None)
