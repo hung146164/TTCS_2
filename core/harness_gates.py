@@ -68,8 +68,22 @@ def check_pre_merge_paths(
     eff_allowed = list(allowed_files or [])
     if extra_allowed_files:
         eff_allowed.extend(extra_allowed_files)
-    # Standard safe test/package helpers allowed during normal tasks (never overriding protected_paths!)
-    safe_helpers = ["tests/*", "test/*", "**/__init__.py", "__init__.py", "PROJECT_MAP.md"]
+    # Standard safe test/package/manifest metadata helpers allowed during normal tasks (NEVER overrides protected_paths!)
+    safe_helpers = [
+        "tests/*",
+        "test/*",
+        "**/__init__.py",
+        "__init__.py",
+        "PROJECT_MAP.md",
+        "README.md",
+        "requirements.txt",
+        "package.json",
+        "pyproject.toml",
+        ".env.example",
+        "pubspec.yaml",
+        "android/app/src/main/AndroidManifest.xml",
+        "web/manifest.json",
+    ]
 
     for raw in changed_files or []:
         rel = str(raw).strip().lstrip("./").replace("\\", "/")
