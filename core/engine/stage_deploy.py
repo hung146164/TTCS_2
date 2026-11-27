@@ -72,6 +72,9 @@ class DeployStageMixin:
         for ef in dep_res.extra_files:
             files_to_commit.append(ef.model_dump(mode="json"))
 
+        if not self.store.verify_job_lease(job["id"], job.get("lease_token")):
+            return
+
         async with self._git_lock(project_id):
             committed = await asyncio.to_thread(
                 self.workspace_mgr.commit_direct,
@@ -255,6 +258,7 @@ class DeployStageMixin:
                 "duration_s": elapsed,
             },
             metrics=_build_metrics(meta, elapsed),
+            lease_token=job.get("lease_token"),
         )
 
     def _update_latest_manifest_apk(
@@ -330,6 +334,8 @@ class DeployStageMixin:
         if not res.get("ok"):
             raise RuntimeError(res.get("logs") or "GitHub Actions build APK thất bại.")
 
+        if not self.store.verify_job_lease(job["id"], job.get("lease_token")):
+            return
         self.store.add_message(
             project_id,
             sender="pm",
@@ -347,6 +353,7 @@ class DeployStageMixin:
             model_used=cfg["repo"],
             result={"ci_build": res, "apk": apk_info, "duration_s": elapsed},
             metrics={"duration_s": elapsed, "source": "github_ci"},
+            lease_token=job.get("lease_token"),
         )
 
     async def _run_local_build_apk_job(self, job: dict[str, Any]) -> None:
@@ -370,6 +377,8 @@ class DeployStageMixin:
         elapsed = round(time.monotonic() - started, 1)
         if not res.get("ok"):
             raise RuntimeError(f"Local Sandbox build APK thất bại (exit {res.get('exit_code')}):\n{(res.get('logs') or '')[-1500:]}")
+        if not self.store.verify_job_lease(job["id"], job.get("lease_token")):
+            return
         self.store.add_message(
             project_id,
             sender="pm",
@@ -386,4 +395,5 @@ class DeployStageMixin:
             model_used="android-arm64",
             result={"flutter_build": res, "apk": apk_info, "duration_s": elapsed},
             metrics={"duration_s": elapsed, "source": "local_sandbox"},
+            lease_token=job.get("lease_token"),
         )

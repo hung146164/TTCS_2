@@ -1038,7 +1038,8 @@ class CodingStageMixin:
                     f"{task_id}: {code_res.summary[:90]}",
                     execution_id=execution_id,
                 )
-        except Exception:
+        except BaseException:
+            # Must catch BaseException so asyncio.CancelledError (user Cancel) ALWAYS rolls back & deletes temp worktree/branch!
             try:
                 self.store.update_job_metrics(
                     job["id"],

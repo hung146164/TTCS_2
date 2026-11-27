@@ -121,6 +121,9 @@ class ArchitectStageMixin:
         if not validation["valid"]:
             raise RuntimeError("Validator từ chối Thiết kế Architect: " + "; ".join(validation["errors"]))
 
+        if not self.store.verify_job_lease(job["id"], job.get("lease_token")):
+            return
+
         creator = f"Architect ({meta['connection_name']} · {meta['model']} · {elapsed}s)"
 
         # 1. Save ADR + Architecture/ERD/Sequence Mermaid diagrams
@@ -266,4 +269,5 @@ class ArchitectStageMixin:
                 "duration_s": elapsed,
             },
             metrics=_build_metrics(meta, elapsed),
+            lease_token=job.get("lease_token"),
         )

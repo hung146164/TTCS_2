@@ -337,6 +337,9 @@ class QAStageMixin:
         has_blocking_bug = any(b.severity in ("critical", "high") for b in combined_bugs)
         effective_passed = bool(qa_res.passed and sandbox_res["ok"] and adv_ok and browser_ok and not has_blocking_bug)
 
+        if not self.store.verify_job_lease(job["id"], job.get("lease_token")):
+            return
+
         creator = f"QA ({meta['connection_name']} · {meta['model']} · {elapsed}s)"
         saved_test = self.store.save_artifact(
             project_id,
@@ -487,4 +490,5 @@ class QAStageMixin:
                 "duration_s": elapsed,
             },
             metrics=_build_metrics(meta, elapsed, usage_override=acc_usage, extra={"llm_calls": qa_llm_calls}),
+            lease_token=job.get("lease_token"),
         )
