@@ -265,7 +265,12 @@ def run_audit(config: dict[str, Any]) -> dict[str, Any]:
 
             def _on_console(msg: Any) -> None:
                 if msg.type == "error":
-                    console_errors.append({"route": current_route, "text": str(msg.text)[:300]})
+                    txt = str(msg.text or "")
+                    loc_url = str((getattr(msg, "location", None) or {}).get("url") or "")
+                    # Ignore expected external CDN/font disconnects caused purely by air-gapped `--network none` sandbox
+                    if "ERR_INTERNET_DISCONNECTED" in txt and (not loc_url or not loc_url.startswith(base_url)):
+                        return
+                    console_errors.append({"route": current_route, "text": txt[:300]})
 
             def _on_pageerror(exc: Any) -> None:
                 console_errors.append({"route": current_route, "text": f"Uncaught: {str(exc)[:300]}"})
