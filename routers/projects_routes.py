@@ -10,6 +10,7 @@ from typing import Any, Callable
 
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import PlainTextResponse
+from pydantic import BaseModel, Field
 
 from core.cli_adapters import list_cli_adapters
 from core.db import CoreStore
@@ -178,4 +179,60 @@ def register_project_routes(
             validation=prev["validation_json"],
             created_by="User (Sửa tay)",
         )
+
+    # ---------- Company Memory (Organizational Lessons Learned) ----------
+    class CompanyLessonCreate(BaseModel):
+        title: str = Field(..., min_length=4, max_length=240)
+        rule: str = Field(..., min_length=8, max_length=2000)
+        stack: str = "general"
+        category: str = "general"
+        severity: str = "high"
+        symptom: str = ""
+        root_cause: str = ""
+        source_project_id: str = ""
+
+    class CompanyLessonPatch(BaseModel):
+        title: str | None = None
+        rule: str | None = None
+        stack: str | None = None
+        category: str | None = None
+        severity: str | None = None
+        symptom: str | None = None
+        root_cause: str | None = None
+        active: bool | None = None
+
+    @router.get("/company-lessons")
+    def list_company_lessons(stack: str = "", active_only: bool = False):
+        return store.list_company_lessons(stack=stack or None, active_only=active_only)
+
+    @router.post("/company-lessons", status_code=201)
+    def create_company_lesson(body: CompanyLessonCreate):
+        try:
+            return store.add_company_lesson(
+                title=body.title,
+                rule=body.rule,
+                stack=body.stack,
+                category=body.category,
+                severity=body.severity,
+                symptom=body.symptom,
+                root_cause=body.root_cause,
+                source_project_id=body.source_project_id,
+                source_job_id="manual",
+            )
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    @router.patch("/company-lessons/{lesson_id}")
+    def patch_company_lesson(lesson_id: str, body: CompanyLessonPatch):
+        updated = store.update_company_lesson(lesson_id, **body.model_dump(exclude_none=True))
+        if not updated:
+            raise HTTPException(404, "Không tìm thấy bài học công ty")
+        return updated
+
+    @router.delete("/company-lessons/{lesson_id}")
+    def delete_company_lesson(lesson_id: str):
+        if not store.delete_company_lesson(lesson_id):
+            raise HTTPException(404, "Không tìm thấy bài học công ty")
+        return {"deleted": True, "id": lesson_id}
+
 

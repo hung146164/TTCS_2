@@ -167,6 +167,8 @@ function switchTab(tab) {
   $$('.tab-view').forEach((view) => { view.hidden = view.id !== 'tab-' + tab; });
   if (tab === 'workspace') {
     renderWorkspace({ forceScrollBottom: true });
+  } else if (tab === 'memory' && window.loadCompanyLessons) {
+    window.loadCompanyLessons();
   }
   if (tab === 'artifacts') renderArtifacts();
   if (tab === 'board') renderBoard();

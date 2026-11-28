@@ -564,6 +564,17 @@ def run_audit(config: dict[str, Any]) -> dict[str, Any]:
                         }
                     )
 
+            interactions_report = _run_interactive_flows(
+                page=page,
+                base_url=base_url,
+                evidence_dir=evidence_dir,
+                screenshots=screenshots,
+                issues=issues,
+                console_errors=console_errors,
+                failed_requests=failed_requests,
+                config=config,
+            )
+
             browser.close()
     finally:
         try:
@@ -594,8 +605,252 @@ def run_audit(config: dict[str, Any]) -> dict[str, Any]:
         "issues": unique_issues,
         "pages": pages_report,
         "screenshots": screenshots,
+        "interactions": interactions_report,
         "console_errors": console_errors[:20],
         "failed_requests": failed_requests[:20],
+    }
+
+
+_DESTRUCTIVE_RE = re.compile(r"(delete|xóa|remove|destroy|drop|logout|đăng xuất|reset|clear|hủy tài khoản)", re.I)
+
+
+def _enable_flutter_semantics_if_present(page: Any) -> None:
+    """Activate Flutter Web semantics tree when `flt-semantics-placeholder` exists so Playwright can click real widgets."""
+    try:
+        ph = page.locator("flt-semantics-placeholder")
+        if ph.count() > 0:
+            ph.first.dispatch_event("click")
+            page.wait_for_timeout(350)
+    except Exception:
+        pass
+
+
+def _snapshot_ui_state(page: Any) -> dict[str, Any]:
+    try:
+        return page.evaluate(
+            """() => {
+                const txt = (document.body ? document.body.innerText : '').trim();
+                const dialogs = document.querySelectorAll('[role="dialog"], dialog[open], .modal.show, .modal.open, flt-semantics[role="dialog"]').length;
+                const semNodes = document.querySelectorAll('flt-semantics').length;
+                return {url: location.pathname + location.search + location.hash, textLen: txt.length, textSample: txt.slice(0, 180), dialogs, semNodes};
+            }"""
+        )
+    except Exception:
+        return {"url": "", "textLen": 0, "textSample": "", "dialogs": 0, "semNodes": 0}
+
+
+def _run_interactive_flows(
+    *,
+    page: Any,
+    base_url: str,
+    evidence_dir: Path,
+    screenshots: list[dict[str, str]],
+    issues: list[dict[str, Any]],
+    console_errors: list[dict[str, str]],
+    failed_requests: list[dict[str, Any]],
+    config: dict[str, Any],
+) -> dict[str, Any]:
+    """Execute explicit `qa_scenarios` plus 0-token Smart Multi-Screen Auto-Explorer (clicks safe buttons/tabs/dialogs)."""
+    details: list[dict[str, Any]] = []
+    flows_run = 0
+    flows_passed = 0
+    runtime_errors = 0
+    inter_shots = 0
+
+    # 1. Explicit multi-step scenarios (if supplied)
+    for idx, sc in enumerate(config.get("qa_scenarios") or [], start=1):
+        if idx > 5 or not isinstance(sc, dict):
+            break
+        sc_name = str(sc.get("name") or f"Scenario {idx}")[:80]
+        sc_path = str(sc.get("path") or "/").strip()
+        if not sc_path.startswith("/"):
+            sc_path = "/" + sc_path
+        flows_run += 1
+        c0 = len(console_errors)
+        r0 = len(failed_requests)
+        sc_ok = True
+        sc_err = ""
+        shot_file = ""
+        try:
+            page.goto(base_url + sc_path, wait_until="networkidle", timeout=12000)
+            _enable_flutter_semantics_if_present(page)
+            for st in sc.get("steps") or []:
+                if not isinstance(st, dict):
+                    continue
+                act = str(st.get("action") or "").lower()
+                sel = str(st.get("selector") or "").strip()
+                txt = str(st.get("text") or "").strip()
+                if act == "click":
+                    loc = page.locator(sel).first if sel else page.get_by_text(txt, exact=False).first
+                    loc.click(timeout=5000)
+                    page.wait_for_timeout(400)
+                elif act == "fill" and sel:
+                    page.locator(sel).first.fill(str(st.get("value") or ""), timeout=5000)
+                elif act == "press":
+                    page.keyboard.press(str(st.get("key") or "Enter"))
+                    page.wait_for_timeout(300)
+                elif act == "wait":
+                    page.wait_for_timeout(min(3000, int(st.get("ms") or 400)))
+
+            exp_txt = str(sc.get("expect_text") or "").strip()
+            if exp_txt:
+                body_txt = page.inner_text("body")
+                if exp_txt.lower() not in body_txt.lower():
+                    sc_ok = False
+                    sc_err = f"Không thấy văn bản kỳ vọng '{exp_txt}' sau khi tương tác"
+            exp_sel = str(sc.get("expect_selector") or "").strip()
+            if sc_ok and exp_sel and page.locator(exp_sel).count() == 0:
+                sc_ok = False
+                sc_err = f"Không thấy phần tử `{exp_sel}` sau khi tương tác"
+
+            new_c = console_errors[c0:]
+            new_5xx = [fr for fr in failed_requests[r0:] if int(fr.get("status") or 0) >= 500]
+            if new_c or new_5xx:
+                sc_ok = False
+                runtime_errors += len(new_c) + len(new_5xx)
+                sc_err = (sc_err + "; " if sc_err else "") + f"{len(new_c)} lỗi JS console, {len(new_5xx)} HTTP 5xx"
+                issues.append(
+                    {
+                        "severity": "high",
+                        "kind": "interaction_runtime_error",
+                        "route": sc_path,
+                        "title": f"Lỗi runtime khi chạy kịch bản tương tác '{sc_name}'",
+                        "detail": sc_err,
+                    }
+                )
+            elif not sc_ok:
+                issues.append(
+                    {
+                        "severity": "high",
+                        "kind": "scenario_assertion_failed",
+                        "route": sc_path,
+                        "title": f"Kịch bản E2E '{sc_name}' thất bại",
+                        "detail": sc_err,
+                    }
+                )
+            if inter_shots < 3 and len(screenshots) < 9:
+                slug = _slugify(str(sc.get("screenshot_label") or sc_name))
+                shot_file = f"{len(screenshots)+1:02d}_flow_{slug}.png"
+                page.screenshot(path=str(evidence_dir / shot_file), full_page=False)
+                screenshots.append({"filename": shot_file, "route": f"{sc_path} [{sc_name}]", "status": "flow"})
+                inter_shots += 1
+        except Exception as exc:
+            sc_ok = False
+            sc_err = str(exc)[:260]
+            issues.append(
+                {
+                    "severity": "high",
+                    "kind": "scenario_execution_error",
+                    "route": sc_path,
+                    "title": f"Không thể thực thi kịch bản '{sc_name}'",
+                    "detail": sc_err,
+                }
+            )
+        if sc_ok:
+            flows_passed += 1
+        details.append({"name": sc_name, "type": "scenario", "ok": sc_ok, "error": sc_err, "screenshot": shot_file})
+
+    # 2. 0-token Smart Multi-Screen Auto-Explorer (enabled by default; safely clicks up to 3 primary interactive controls)
+    if config.get("auto_explore_interactions", True) and inter_shots < 3:
+        try:
+            page.goto(base_url + "/", wait_until="networkidle", timeout=12000)
+            page.wait_for_timeout(450)
+            _enable_flutter_semantics_if_present(page)
+            candidates = page.evaluate(
+                """() => {
+                    const out = [];
+                    const seen = new Set();
+                    const sels = 'button, [role="button"], [role="tab"], a.btn, input[type="submit"], flt-semantics[role="button"]';
+                    for (const el of document.querySelectorAll(sels)) {
+                        const r = el.getBoundingClientRect();
+                        const st = window.getComputedStyle(el);
+                        if (st.display === 'none' || st.visibility === 'hidden' || el.disabled) continue;
+                        if (r.width < 24 || r.height < 18 || r.top < 0 || r.left < 0) continue;
+                        const label = (el.getAttribute('aria-label') || el.innerText || el.value || '').trim().replace(/\\s+/g, ' ');
+                        if (!label || label.length > 48) continue;
+                        const key = label.toLowerCase();
+                        if (seen.has(key)) continue;
+                        seen.add(key);
+                        out.push({label, cx: Math.round(r.left + r.width / 2), cy: Math.round(r.top + r.height / 2)});
+                        if (out.length >= 10) break;
+                    }
+                    return out;
+                }"""
+            ) or []
+
+            safe_cands = [c for c in candidates if not _DESTRUCTIVE_RE.search(str(c.get("label") or ""))]
+            for cand in safe_cands[:3]:
+                label = str(cand.get("label") or "").strip()
+                flows_run += 1
+                c0 = len(console_errors)
+                r0 = len(failed_requests)
+                before = _snapshot_ui_state(page)
+                shot_file = ""
+                ok_flow = True
+                err_txt = ""
+                ui_changed = False
+                try:
+                    page.mouse.click(float(cand["cx"]), float(cand["cy"]))
+                    page.wait_for_timeout(550)
+                    after = _snapshot_ui_state(page)
+                    ui_changed = (
+                        after["url"] != before["url"]
+                        or after["dialogs"] != before["dialogs"]
+                        or abs(after["textLen"] - before["textLen"]) >= 12
+                        or after["textSample"] != before["textSample"]
+                        or abs(after["semNodes"] - before["semNodes"]) >= 2
+                    )
+                    new_c = console_errors[c0:]
+                    new_5xx = [fr for fr in failed_requests[r0:] if int(fr.get("status") or 0) >= 500]
+                    if new_c or new_5xx:
+                        ok_flow = False
+                        runtime_errors += len(new_c) + len(new_5xx)
+                        err_txt = f"Bấm '{label}' gây {len(new_c)} lỗi JS console, {len(new_5xx)} HTTP 5xx"
+                        issues.append(
+                            {
+                                "severity": "high",
+                                "kind": "interaction_runtime_error",
+                                "route": after["url"] or "/",
+                                "title": f"Lỗi runtime sau khi bấm nút '{label}'",
+                                "detail": err_txt + (": " + "; ".join(c["text"] for c in new_c[:2]) if new_c else ""),
+                            }
+                        )
+                    if (ui_changed or inter_shots == 0) and inter_shots < 3 and len(screenshots) < 9:
+                        shot_file = f"{len(screenshots)+1:02d}_interact_{_slugify(label)}.png"
+                        page.screenshot(path=str(evidence_dir / shot_file), full_page=False)
+                        screenshots.append({"filename": shot_file, "route": f"click:{label}", "status": "interact"})
+                        inter_shots += 1
+                    # Reset cleanly back to `/` between auto-explored clicks
+                    if after["dialogs"] > before["dialogs"]:
+                        page.keyboard.press("Escape")
+                        page.wait_for_timeout(250)
+                    if after["url"] != before["url"] or ui_changed:
+                        page.goto(base_url + "/", wait_until="networkidle", timeout=10000)
+                        page.wait_for_timeout(300)
+                        _enable_flutter_semantics_if_present(page)
+                except Exception as exc:
+                    ok_flow = False
+                    err_txt = str(exc)[:220]
+                if ok_flow:
+                    flows_passed += 1
+                details.append(
+                    {
+                        "name": f"Click '{label}'",
+                        "type": "auto_explore",
+                        "ok": ok_flow,
+                        "ui_changed": ui_changed,
+                        "error": err_txt,
+                        "screenshot": shot_file,
+                    }
+                )
+        except Exception:
+            pass
+
+    return {
+        "flows_run": flows_run,
+        "flows_passed": flows_passed,
+        "runtime_errors": runtime_errors,
+        "details": details[:12],
     }
 
 

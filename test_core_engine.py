@@ -2903,6 +2903,286 @@ def test_checkpoint_resume_deleted_protected_file_passes_premerge_and_preserves_
     assert gate["ok"] is True, gate["summary"]
 
 
+def test_batch_a_company_memory_cross_ai_review_and_pr_diff_gate(tmp_path):
+    """Đợt A: Company Memory (seed, Top-K retrieval, deduplication, auto-learn), Cross-AI Principal Tech Review, Cross-AI PR Diff Review Gate & Interactive QA."""
+    from core.company_memory import (
+        extract_lesson_from_bugfix,
+        format_lessons_for_prompt,
+        select_relevant_lessons,
+    )
+    from core.contracts import (
+        ADRArtifact,
+        ArchitectureDecisionItem,
+        ArchitectResponseEnvelope,
+        CodingTaskResponseEnvelope,
+        DataEntityItem,
+        InterfaceContractArtifact,
+        MermaidDiagram,
+        PMReviewEnvelope,
+        PRReviewEnvelope,
+        PRReviewFinding,
+        TaskContractItem,
+        TaskPlanArtifact,
+        TechReviewEnvelope,
+        TechReviewFinding,
+    )
+    from core.workspace_git import ProjectWorkspaceManager
+
+    # 1. Company Memory: auto-seed, Top-K retrieval, dedup & times_applied
+    store = CoreStore(build_engine(tmp_path / "batch_a.db"))
+    seeded = store.list_company_lessons(active_only=True)
+    assert len(seeded) >= 6
+
+    picked = select_relevant_lessons(
+        seeded,
+        stack="flutter-mobile",
+        product_type="mobile_app",
+        query_text="game android micro ghi am sherpa_onnx delay offline recognizer",
+        limit=4,
+    )
+    assert len(picked) == 4
+    picked_titles = " ".join(x["title"].lower() for x in picked)
+    assert "record_audio" in picked_titles or "onrequestpermissionsresult" in picked_titles
+    assert "latency" in picked_titles or "trễ" in picked_titles
+    assert "BỘ NHỚ CÔNG TY" in format_lessons_for_prompt(picked)
+
+    store.record_lesson_applications([picked[0]["id"]])
+    reloaded = {r["id"]: r for r in store.list_company_lessons()}
+    assert reloaded[picked[0]["id"]]["times_applied"] == 1
+
+    l1 = store.add_company_lesson(title="Tránh deadlock SQLite", rule="Luôn bật WAL mode", stack="python-fastapi")
+    l2 = store.add_company_lesson(title="tránh deadlock sqlite", rule="Luôn bật WAL mode + timeout 15s", stack="python-fastapi")
+    assert l1["id"] == l2["id"]
+    assert "15s" in l2["rule"]
+    assert store.update_company_lesson(l1["id"], active=False)["active"] is False
+    assert store.delete_company_lesson(l1["id"]) is True
+
+    # 2. Cross-AI Reviewer selection prefers DIFFERENT provider/CLI than Author
+    conns = {
+        "Architect": {"id": "c_a1", "name": "Antigravity 1", "provider": "cli_worker", "cli_tool": "agy", "model": "gemini-4-neon", "worker_id": "w1"},
+        "Coding": {"id": "c_a2", "name": "Antigravity 2", "provider": "cli_worker", "cli_tool": "agy", "model": "gemini-4-hydrogen", "worker_id": "w2"},
+        "PM": {"id": "c_codex", "name": "Codex", "provider": "cli_worker", "cli_tool": "codex", "model": "gpt-6", "worker_id": "w3"},
+        "QA": {"id": "c_a1", "name": "Antigravity 1", "provider": "cli_worker", "cli_tool": "agy", "model": "gemini-4-neon", "worker_id": "w1"},
+    }
+    runner_probe = RoleLLMRunner(lambda r: conns.get(r))
+    rev_role_arch, rev_meta_arch = runner_probe.resolve_cross_ai_reviewer_role("Architect", ("PM", "QA", "Coding"))
+    assert rev_role_arch == "PM" and rev_meta_arch["cross_provider"] is True
+    rev_role_code, rev_meta_code = runner_probe.resolve_cross_ai_reviewer_role("Coding", ("QA", "PM", "Architect"))
+    assert rev_role_code == "QA" and rev_meta_code["cross_provider"] is True
+
+    # 3. Cross-AI Principal Tech Review catches a latency blocker before Gate #2 and triggers 1 Architect revision
+    ws = ProjectWorkspaceManager(tmp_path / "batch_a_ws")
+    proj = store.create_project(name="VoiceRunner", product_type="mobile_app", workspace_path="", verify_command="", description="Game phản xạ giọng nói thời gian thực")
+    pid = proj["id"]
+    store.update_project(pid, policy_json={"runtime_stack": "python-fastapi", "cross_ai_tech_review": "allow", "pr_code_review": "always"})
+    store.save_artifact(
+        pid,
+        kind="requirement",
+        stage_label="BA",
+        owner_role="BA",
+        title="Req",
+        data={
+            "problem_statement": "Game luyện nói",
+            "requirements": [{"id": "FR-01", "title": "Nhận giọng nói realtime", "acceptance_criteria": ["AC-01: Phản hồi < 400ms"]}],
+        },
+        status="approved",
+    )
+
+    arch_seen_lessons: list[bool] = []
+    tech_rev_calls = 0
+
+    class BatchARunner(RoleLLMRunner):
+        def __init__(self):
+            super().__init__(lambda r: conns.get(r))
+            self.pr_calls = 0
+            self.code_calls = 0
+
+        async def invoke_json(self, *, role, system_prompt, user_prompt, output_type, timeout_seconds=180, **kwargs):
+            nonlocal tech_rev_calls
+            if output_type is ArchitectResponseEnvelope:
+                arch_seen_lessons.append("company_lessons" in user_prompt)
+                return (
+                    ArchitectResponseEnvelope(
+                        summary="Thiết kế VoiceRunner",
+                        adr=ADRArtifact(
+                            stack_summary="Python FastAPI",
+                            architecture_style="Modular",
+                            folder_structure=["main.py", "tests/test_app.py"],
+                            security_rules=["Validate input"],
+                            data_strategy="SQLite",
+                            decisions=[ArchitectureDecisionItem(id="ADR-01", title="Streaming ASR", decision="Dùng streaming", rationale="Giảm độ trễ")],
+                            diagrams=[
+                                MermaidDiagram(
+                                    id="diag-arch",
+                                    title="System Architecture",
+                                    kind="flowchart",
+                                    source=(
+                                        "flowchart TD\n"
+                                        "  subgraph Client[Client App]\n"
+                                        "    UI[Game UI]\n"
+                                        "  end\n"
+                                        "  subgraph Core[Backend Core]\n"
+                                        "    API[FastAPI API]\n"
+                                        "    DB[(SQLite DB)]\n"
+                                        "  end\n"
+                                        "  UI -->|HTTP JSON| API\n"
+                                        "  API -->|SQL| DB\n"
+                                    ),
+                                )
+                            ],
+                        ),
+                        interface_contract=InterfaceContractArtifact(
+                            endpoints=[],
+                            data_entities=[DataEntityItem(name="Score", fields=["id", "value"])],
+                            events_or_jobs=[],
+                        ),
+                        task_plan=TaskPlanArtifact(
+                            tasks=[
+                                TaskContractItem(
+                                    id="T-01",
+                                    title="Core API",
+                                    objective="Build Core API",
+                                    requirement_ids=["FR-01"],
+                                    allowed_files=["main.py", "tests/test_app.py"],
+                                    verify_commands=["pytest -q"],
+                                )
+                            ]
+                        ),
+                    ),
+                    {"connection_name": "Antigravity 1", "model": "gemini-4-neon", "usage": {"total_tokens": 500}},
+                )
+            if output_type is TechReviewEnvelope:
+                tech_rev_calls += 1
+                if tech_rev_calls == 1:
+                    return (
+                        TechReviewEnvelope(
+                            verdict="revise",
+                            summary_for_human="Phát hiện lỗi độ trễ vật lý: OfflineRecognizer trễ 2s không kịp nhịp game.",
+                            findings=[
+                                TechReviewFinding(
+                                    severity="blocker",
+                                    dimension="latency_physics",
+                                    title="Độ trễ OfflineRecognizer vượt cửa sổ nhảy",
+                                    detail="VAD 400ms + decode 1s gây trễ 1.5-2s.",
+                                    recommendation="Chuyển sang Streaming OnlineRecognizer hoặc cơ chế dừng chờ đọc.",
+                                )
+                            ],
+                            revision_instructions="Bổ sung cơ chế Pause-to-Speak hoặc OnlineRecognizer vào ADR-01.",
+                        ),
+                        {"connection_name": "Codex", "model": "gpt-6", "usage": {"total_tokens": 200}},
+                    )
+                return (
+                    TechReviewEnvelope(verdict="approved", summary_for_human="Kiến trúc đã đạt ngân sách độ trễ.", findings=[]),
+                    {"connection_name": "Codex", "model": "gpt-6", "usage": {"total_tokens": 150}},
+                )
+            if output_type is PMReviewEnvelope:
+                return (
+                    PMReviewEnvelope(verdict="approved", summary_for_human="Hợp đồng rõ ràng.", issues=[]),
+                    {"connection_name": "Codex", "model": "gpt-6", "usage": {"total_tokens": 100}},
+                )
+            if output_type is CodingTaskResponseEnvelope:
+                self.code_calls += 1
+                if self.code_calls == 1:
+                    return (
+                        CodingTaskResponseEnvelope(
+                            summary="Initial main.py with silent catch bug",
+                            files_to_write=[
+                                {"path": "main.py", "content": "def load_model():\n    try:\n        return 'ok'\n    except Exception:\n        pass\n"},
+                                {"path": "tests/test_app.py", "content": "from main import load_model\ndef test_ok(): assert load_model() == 'ok'\n"},
+                            ],
+                        ),
+                        {"connection_name": "Antigravity 2", "model": "gemini-4-hydrogen", "usage": {"total_tokens": 400}},
+                    )
+                return (
+                    CodingTaskResponseEnvelope(
+                        summary="Fixed silent catch by surfacing last_error",
+                        files_to_write=[
+                            {"path": "main.py", "content": "LAST_ERROR = ''\ndef load_model():\n    return 'ok'\n"},
+                        ],
+                    ),
+                    {"connection_name": "Antigravity 2", "model": "gemini-4-hydrogen", "usage": {"total_tokens": 250}},
+                )
+            if output_type is PRReviewEnvelope:
+                self.pr_calls += 1
+                return (
+                    PRReviewEnvelope(
+                        verdict="request_changes",
+                        summary="Phát hiện nuốt lỗi im lặng trong load_model().",
+                        findings=[
+                            PRReviewFinding(
+                                severity="critical",
+                                file_path="main.py",
+                                title="Nuốt exception im lặng trong load_model()",
+                                detail="except Exception: pass làm mất thông báo lỗi thật.",
+                                fix_instruction="Ghi rõ LAST_ERROR thay vì pass im lặng.",
+                            )
+                        ],
+                    ),
+                    {"connection_name": "Codex", "model": "gpt-6", "usage": {"total_tokens": 180}},
+                )
+            raise AssertionError(f"Unexpected output_type: {output_type}")
+
+    runner = BatchARunner()
+    eng = OrchestrationEngine(store, runner, workspace_mgr=ws, sandbox=FakeSandbox())
+
+    store.enqueue_job(pid, task_id="ARCH-01", role="Architect", title="Design", payload={"kind": "design_architecture"})
+    a1 = store.claim_next_job()
+    asyncio.run(eng._run_architect_job(a1))
+    # Round 1 blocker triggered ARCH-REV revision job!
+    a2 = store.claim_next_job()
+    assert a2 is not None and a2["role"] == "Architect"
+    asyncio.run(eng._run_architect_job(a2))
+    assert tech_rev_calls == 2
+    assert all(arch_seen_lessons)
+    ev_types = [e["event_type"] for e in store.list_events(pid)]
+    assert "architect.tech_review_issues" in ev_types
+    assert "architect.tech_review_passed" in ev_types
+
+    # 4. Cross-AI PR Diff Review catches critical bug in main.py, autofixes, merges, and auto-learns a new Company Lesson!
+    for k in ("adr", "api_contract", "task_contract"):
+        store.approve_artifact(pid, k)
+    ws.commit_direct(pid, [{"path": "README.md", "content": "# VoiceRunner\n"}], "init")
+    cjob_row = store.enqueue_job(
+        pid,
+        task_id="CODE-T-01",
+        role="Coding",
+        title="Core API",
+        payload={"kind": "code_task", "task_id": "T-01", "task": {"id": "T-01", "title": "Core API", "allowed_files": ["main.py", "tests/test_app.py"], "verify_commands": ["pytest -q"]}},
+    )
+    cjob = store.claim_next_job()
+    assert cjob["id"] == cjob_row["id"]
+    asyncio.run(eng._run_coding_job(cjob))
+    assert runner.pr_calls == 1
+    assert runner.code_calls == 2
+    assert "LAST_ERROR" in ws.read_file(pid, "main.py")
+    ev_types2 = [e["event_type"] for e in store.list_events(pid)]
+    assert "coding.pr_review_changes_requested" in ev_types2
+    # Auto-learned critical PR catch into Company Memory!
+    all_lessons = store.list_company_lessons()
+    assert any("[PR Catch]" in l["title"] and "load_model" in l["title"] for l in all_lessons)
+
+    # 5. Post-mortem bugfix extractor & Interactive QA destructive-button guard
+    bf = extract_lesson_from_bugfix(
+        stack="flutter-mobile",
+        title="Chỉnh sửa theo yêu cầu người dùng: Sửa lỗi xin quyền mic Android",
+        instruction="Cài đặt onRequestPermissionsResult trong MainActivity.kt để không bắn permission_denied khi popup đang mở và kiểm tra quyền trước khi ghi âm.",
+        files_changed=["android/app/src/main/kotlin/MainActivity.kt"],
+        source_project_id=pid,
+        source_job_id="CODE-FIX-21",
+    )
+    assert bf is not None and bf["category"] == "hardware_permission"
+
+    import importlib.util
+    spec_qa = importlib.util.spec_from_file_location("qa_audit_batch_a", Path(__file__).parent / "docker" / "qa_browser_audit.py")
+    assert spec_qa and spec_qa.loader
+    qmod = importlib.util.module_from_spec(spec_qa)
+    spec_qa.loader.exec_module(qmod)
+    assert qmod._DESTRUCTIVE_RE.search("Xóa tài khoản") is not None
+    assert qmod._DESTRUCTIVE_RE.search("Delete item") is not None
+    assert qmod._DESTRUCTIVE_RE.search("Kiểm tra Micro & Giọng nói") is None
+
+
+
 
 
 

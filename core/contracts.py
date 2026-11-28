@@ -630,5 +630,44 @@ class DeployResponseEnvelope(BaseModel):
     )
 
 
+class TechReviewFinding(BaseModel):
+    severity: Literal["blocker", "warning"] = "warning"
+    dimension: Literal["latency_physics", "hardware_lifecycle", "security_data", "buildability", "contract"] = "contract"
+    title: str = Field(..., min_length=3, max_length=200)
+    detail: str = Field(..., min_length=5, max_length=600)
+    recommendation: str = Field(default="", max_length=500)
+
+
+class TechReviewEnvelope(BaseModel):
+    verdict: Literal["approved", "revise"] = Field(
+        ...,
+        description="'approved' nếu kiến trúc khả thi vật lý & an toàn; 'revise' CHỈ khi có ít nhất 1 lỗi severity='blocker'",
+    )
+    summary_for_human: str = Field(..., min_length=5, max_length=700)
+    findings: list[TechReviewFinding] = Field(default_factory=list, max_length=8)
+    revision_instructions: str = Field(
+        default="",
+        max_length=1500,
+        description="Hướng dẫn kỹ thuật ngắn gọn để Architect sửa đúng lỗi blocker (nếu verdict='revise')",
+    )
+
+
+class PRReviewFinding(BaseModel):
+    severity: Literal["critical", "warning"] = "warning"
+    file_path: str = Field(default="", max_length=200)
+    title: str = Field(..., min_length=3, max_length=200)
+    detail: str = Field(..., min_length=5, max_length=600)
+    fix_instruction: str = Field(default="", max_length=500)
+
+
+class PRReviewEnvelope(BaseModel):
+    verdict: Literal["approved", "request_changes"] = Field(
+        ...,
+        description="'approved' nếu không có lỗi nghiêm trọng; 'request_changes' CHỈ khi có lỗi severity='critical'",
+    )
+    summary: str = Field(..., min_length=5, max_length=600)
+    findings: list[PRReviewFinding] = Field(default_factory=list, max_length=8)
+
+
 def compact_schema(model_cls: type[BaseModel]) -> str:
     return json.dumps(model_cls.model_json_schema(), ensure_ascii=False)

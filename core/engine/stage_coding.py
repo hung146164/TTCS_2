@@ -16,8 +16,15 @@ from pathlib import Path
 from typing import Any
 
 from ..budget_escalation import TaskBudgetTracker, classify_failure, decide_next_coding_action
+from ..company_memory import (
+    extract_lesson_from_bugfix,
+    extract_lesson_from_pr_finding,
+    format_lessons_for_prompt,
+    select_relevant_lessons,
+)
 from ..contracts import (
     CodingTaskResponseEnvelope,
+    PRReviewEnvelope,
     parse_coding_response,
 )
 from ..context_slicer import build_surgical_repo_context
@@ -32,7 +39,7 @@ from ..llm_runner import AgenticNotSupportedError, RoleLLMRunner
 from ..runtime_stacks import get_runtime_stack
 from ..skills import load_stack_skill
 from .helpers import _build_metrics, _merge_usage
-from .prompts import CODING_AGENTIC_PROMPT, CODING_SYSTEM_PROMPT
+from .prompts import CODING_AGENTIC_PROMPT, CODING_SYSTEM_PROMPT, PR_DIFF_REVIEW_PROMPT
 
 
 class CodingStageMixin:
@@ -515,6 +522,19 @@ class CodingStageMixin:
         stack_skill = load_stack_skill(stack_spec.id)
         if stack_skill:
             context["stack_engineering_skill"] = stack_skill
+
+        matched_lessons = select_relevant_lessons(
+            self.store.list_company_lessons(active_only=True) if hasattr(self.store, "list_company_lessons") else [],
+            stack=stack_spec.id,
+            product_type=proj.get("product_type", ""),
+            query_text=f"{proj.get('name', '')} {proj.get('description', '')} {task_info.get('title', '')} {str(payload.get('user_instruction') or '')[:800]}",
+            limit=6,
+        )
+        lessons_block = format_lessons_for_prompt(matched_lessons)
+        if lessons_block:
+            context["company_lessons"] = lessons_block
+            if hasattr(self.store, "record_lesson_applications"):
+                self.store.record_lesson_applications([str(x["id"]) for x in matched_lessons])
 
         if stack_spec.supports_flutter:
             context["flutter_runtime_guidance"] = (
@@ -1145,6 +1165,177 @@ class CodingStageMixin:
                 )
                 raise RuntimeError(block_msg)
 
+            # Cross-AI PR Diff Code Review Gate (catches real-world async/hardware/latency/security bugs that mock tests miss!)
+            pr_review_mode = str(policy.get("pr_code_review") or "auto").lower()
+            pr_review_summary: dict[str, Any] | None = None
+            if pr_review_mode != "off" and hasattr(self.workspace_mgr, "get_diff_text_since"):
+                diff_txt, changed_app_lines = await asyncio.to_thread(
+                    self.workspace_mgr.get_diff_text_since, wt_dir, base_sha, max_chars=12000
+                )
+                should_run_pr = bool(diff_txt.strip()) and (
+                    pr_review_mode == "always" or changed_app_lines >= 25
+                )
+                if should_run_pr:
+                    pr_rev_role = "PM"
+                    pr_routing: dict[str, Any] = {}
+                    if hasattr(self.runner, "resolve_cross_ai_reviewer_role"):
+                        pr_rev_role, pr_routing = self.runner.resolve_cross_ai_reviewer_role(
+                            "Coding", ("PM", "QA", "Architect")
+                        )
+                    self._emit_progress(
+                        project_id,
+                        job,
+                        f"4.8/5 Cross-AI PR Review ({pr_rev_role}) đang soi diff ({changed_app_lines} dòng) trước khi merge vào main…",
+                    )
+                    pr_ctx = {
+                        "task_id": task_id,
+                        "task_title": task_info.get("title", task_id),
+                        "runtime_stack": stack_spec.id,
+                        "changed_files": final_changed[:30],
+                        "company_lessons": lessons_block,
+                        "git_diff": diff_txt,
+                    }
+                    pr_res: PRReviewEnvelope | None = None
+                    pr_meta: dict[str, Any] = {}
+                    try:
+                        pr_res, pr_meta = await self.runner.invoke_json(
+                            role=pr_rev_role,
+                            system_prompt=PR_DIFF_REVIEW_PROMPT,
+                            user_prompt=json.dumps(pr_ctx, ensure_ascii=False, indent=2),
+                            output_type=PRReviewEnvelope,
+                            timeout_seconds=120,
+                        )
+                        if not isinstance(pr_res, PRReviewEnvelope):
+                            pr_res = None
+                    except Exception:
+                        pr_res = None
+
+                    if pr_res is not None:
+                        acc_usage = _merge_usage(acc_usage, pr_meta.get("usage"))
+                        llm_calls += int(pr_meta.get("llm_calls") or 1)
+                        crit_findings = [f for f in pr_res.findings if f.severity == "critical"]
+                        cross_tag = "Cross-AI" if pr_routing.get("cross_provider") else "Peer"
+                        pr_review_summary = {
+                            "verdict": pr_res.verdict,
+                            "reviewer_role": pr_rev_role,
+                            "reviewer_connection": pr_meta.get("connection_name", ""),
+                            "cross_provider": bool(pr_routing.get("cross_provider")),
+                            "critical_count": len(crit_findings),
+                            "warning_count": len(pr_res.findings) - len(crit_findings),
+                            "summary": pr_res.summary,
+                        }
+                        if pr_res.verdict == "request_changes" and crit_findings:
+                            self.store.add_event(
+                                project_id,
+                                "Coding",
+                                "coding.pr_review_changes_requested",
+                                f"[{cross_tag} PR Review · {pr_meta.get('connection_name') or pr_rev_role}] Phát hiện {len(crit_findings)} lỗi CRITICAL cần vá trước khi merge: {crit_findings[0].title}",
+                                {
+                                    "job_id": job["id"],
+                                    "task_id": task_id,
+                                    **pr_review_summary,
+                                    "findings": [f.model_dump(mode="json") for f in pr_res.findings],
+                                },
+                            )
+                            # Bounded 1-shot autofix inside the SAME persistent CLI session (high KV-Cache hit!)
+                            pr_fix_bullets = "\n".join(
+                                f"- [{f.file_path or 'app'}] {f.title}: {f.detail}"
+                                + (f" → Cách sửa: {f.fix_instruction}" if f.fix_instruction else "")
+                                for f in crit_findings[:5]
+                            )
+                            pr_fix_note = (
+                                f"Cross-AI PR Reviewer phát hiện {len(crit_findings)} lỗi CRITICAL trong `git diff` trước khi merge:\n"
+                                f"{pr_fix_bullets}\n\n"
+                                "Hãy vá dứt điểm đúng các lỗi CRITICAL trên và chạy lại lệnh verify để PASS 100%!"
+                            )
+                            pr_applied = False
+                            if agentic_mode:
+                                try:
+                                    fix_s, fix_m = await _call_agentic(
+                                        prompt_txt=_build_agentic_fix_mission(pr_fix_note, cmds=verify_cmds, is_resume=False),
+                                        seat_name=active_seat,
+                                        timeout_s=240,
+                                    )
+                                    agentic_turns += int(fix_m.get("num_turns") or 1)
+                                    acc_usage = _merge_usage(acc_usage, fix_m.get("usage"))
+                                    llm_calls += int(fix_m.get("llm_calls") or 1)
+                                    code_res = CodingTaskResponseEnvelope(summary=fix_s[:1500])
+                                    pr_applied = True
+                                except Exception:
+                                    pr_applied = False
+                            else:
+                                try:
+                                    fix_res, fix_m = await self._invoke_coding(
+                                        user_prompt=json.dumps({**context, "pr_review_critical_fixes": pr_fix_note}, ensure_ascii=False, indent=2),
+                                        timeout_seconds=220,
+                                        seat=active_seat,
+                                        execution_id=execution_id,
+                                    )
+                                    acc_usage = _merge_usage(acc_usage, fix_m.get("usage"))
+                                    llm_calls += int(fix_m.get("llm_calls") or 1)
+                                    if fix_res.patches:
+                                        await asyncio.to_thread(
+                                            self.workspace_mgr.apply_patches,
+                                            wt_dir,
+                                            allowed_files=allowed_files,
+                                            patches=[p.model_dump(mode="json") for p in fix_res.patches],
+                                            enforce_scope=not is_bugfix,
+                                            extra_allowed_files=sorted(all_extra_patch_files),
+                                        )
+                                        pr_applied = True
+                                    if fix_res.files_to_write or fix_res.files_to_delete:
+                                        await asyncio.to_thread(
+                                            self.workspace_mgr.apply_changes,
+                                            wt_dir,
+                                            allowed_files=allowed_files,
+                                            files_to_write=[f.model_dump(mode="json") for f in fix_res.files_to_write],
+                                            files_to_delete=fix_res.files_to_delete,
+                                            enforce_scope=not is_bugfix,
+                                        )
+                                        pr_applied = True
+                                except Exception:
+                                    pr_applied = False
+
+                            if pr_applied:
+                                sandbox_res = await _execute_verify(verify_cmds)
+                                if not sandbox_res["ok"]:
+                                    raise RuntimeError(
+                                        f"Verify thất bại sau khi vá lỗi PR Review cho {task_id} (exit {sandbox_res['exit_code']}):\n{sandbox_res['logs'][-1200:]}"
+                                    )
+                                final_changed = await asyncio.to_thread(self.workspace_mgr.get_changed_files_since, wt_dir, base_sha)
+                                re_gate = check_pre_merge_paths(
+                                    final_changed,
+                                    allowed_files=allowed_files,
+                                    protected_paths=DEFAULT_PROTECTED_PATHS,
+                                    enforce_scope=not is_bugfix,
+                                    extra_allowed_files=sorted(all_extra_patch_files),
+                                )
+                                if not re_gate["ok"]:
+                                    raise RuntimeError(re_gate["summary"])
+                                # Auto-learn from every CRITICAL PR Review catch into Company Memory!
+                                if hasattr(self.store, "add_company_lesson"):
+                                    for cf in crit_findings[:2]:
+                                        cand_lesson = extract_lesson_from_pr_finding(
+                                            stack=stack_spec.id,
+                                            finding=cf.model_dump(mode="json"),
+                                            source_project_id=project_id,
+                                            source_job_id=task_id,
+                                        )
+                                        if cand_lesson:
+                                            try:
+                                                self.store.add_company_lesson(**cand_lesson)
+                                            except Exception:
+                                                pass
+                                pr_review_summary["fixed_in_pr"] = True
+                        else:
+                            self.store.add_event(
+                                project_id,
+                                "Coding",
+                                "coding.pr_review_passed",
+                                f"[{cross_tag} PR Review · {pr_meta.get('connection_name') or pr_rev_role}] PASS ({len(pr_res.findings)} lưu ý): {pr_res.summary[:160]}",
+                                {"job_id": job["id"], "task_id": task_id, **pr_review_summary},
+                            )
+
             self._emit_progress(
                 project_id,
                 job,
@@ -1295,6 +1486,28 @@ class CodingStageMixin:
                 )
                 actions.append("dispatch.qa(retest)")
                 next_note += "\n\nĐã tự động chuyển sang phòng **QA** kiểm thử lại trong Docker Sandbox."
+            # 0-token Post-Mortem Learning: capture real-world user-reported bugfix lessons into Company Memory!
+            if payload.get("user_instruction") and hasattr(self.store, "add_company_lesson"):
+                cand = extract_lesson_from_bugfix(
+                    stack=stack_spec.id,
+                    title=job.get("title") or task_id,
+                    instruction=str(payload.get("user_instruction") or ""),
+                    files_changed=merged.get("changed_files") or [],
+                    source_project_id=project_id,
+                    source_job_id=task_id,
+                )
+                if cand:
+                    try:
+                        saved_lesson = self.store.add_company_lesson(**cand)
+                        self.store.add_event(
+                            project_id,
+                            "System",
+                            "company_memory.lesson_recorded",
+                            f"🧠 Bộ nhớ Công ty đã tự ghi nhận bài học từ `{task_id}`: {saved_lesson['title'][:120]}",
+                            {"lesson_id": saved_lesson["id"], "stack": saved_lesson["stack"], "category": saved_lesson["category"]},
+                        )
+                    except Exception:
+                        pass
         else:
             next_job = self.enqueue_next_coding_task(project_id, exclude_job_id=job["id"])
             if next_job:
@@ -1334,6 +1547,7 @@ class CodingStageMixin:
                 "commit_sha": merged["commit_sha"],
                 "changed_files": merged["changed_files"],
                 "sandbox": sandbox_res,
+                "pr_review": pr_review_summary,
                 "duration_s": elapsed,
             },
             metrics=_build_metrics(
@@ -1349,6 +1563,7 @@ class CodingStageMixin:
                     "cache_read_tokens": int(acc_usage.get("cache_read_tokens") or 0),
                     "escalated_to_lead": lead_used,
                     "seat_fallback": seat_fallback_seen,
+                    "pr_review": pr_review_summary,
                     "budget": budget.to_dict(),
                 },
             ),

@@ -445,6 +445,65 @@ class ProjectWorkspaceManager:
                     changed.add(entry)
         return sorted(changed)
 
+    @staticmethod
+    def get_diff_text_since(worktree_dir: Path, base_sha: str, *, max_chars: int = 12000) -> tuple[str, int]:
+        """Return a compact unified diff of app source changes since `base_sha` plus changed app-code line count."""
+        skip_names = {"pubspec.lock", "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "poetry.lock", ".flutter-plugins-dependencies"}
+        skip_exts = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".ico", ".onnx", ".bin", ".apk", ".jar", ".zip", ".tar", ".bz2", ".gz", ".so")
+        changed_files = ProjectWorkspaceManager.get_changed_files_since(worktree_dir, base_sha)
+        review_files: list[str] = []
+        for rel in changed_files:
+            low = rel.lower()
+            base = Path(rel).name.lower()
+            if base in skip_names or low.endswith(skip_exts) or low.startswith((".qa_evidence/", ".artifacts/", "assets/models/")):
+                continue
+            review_files.append(rel)
+
+        if not review_files:
+            return "", 0
+
+        chunks: list[str] = []
+        changed_app_lines = 0
+        used = 0
+
+        # Tracked diff via git diff
+        if base_sha:
+            diff_res = _run_git(worktree_dir, ["diff", "-U3", base_sha, "--", *review_files[:30]], check=False)
+            raw_diff = diff_res.stdout or ""
+            for line in raw_diff.splitlines():
+                if (line.startswith("+") and not line.startswith("+++")) or (line.startswith("-") and not line.startswith("---")):
+                    changed_app_lines += 1
+            if raw_diff.strip():
+                piece = raw_diff[:max_chars]
+                chunks.append(piece)
+                used += len(piece)
+
+        # Include untracked new source files not covered by `git diff <base_sha>`
+        if used < max_chars:
+            untracked_res = _run_git(worktree_dir, ["ls-files", "--others", "--exclude-standard"], check=False)
+            untracked_set = {ln.strip().strip('"') for ln in (untracked_res.stdout or "").splitlines() if ln.strip()}
+            for rel in review_files:
+                if rel not in untracked_set:
+                    continue
+                fp = worktree_dir / rel
+                if not fp.is_file():
+                    continue
+                try:
+                    txt = fp.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    continue
+                lines = txt.splitlines()
+                changed_app_lines += len(lines)
+                header = f"\n+++ new file: {rel} ({len(lines)} lines)\n"
+                budget = max_chars - used - len(header)
+                if budget <= 120:
+                    break
+                body = "\n".join(f"+{ln}" for ln in lines)[:budget]
+                chunks.append(header + body)
+                used += len(header) + len(body)
+
+        return "\n".join(chunks)[:max_chars], changed_app_lines
+
     def find_task_merge_commit(self, project_id: str, task_id: str, *, execution_id: str = "") -> str | None:
         """Check if `main` already has a merge commit for `(task_id, execution_id)` (Git-DB crash recovery)."""
         repo = self.project_dir(project_id)

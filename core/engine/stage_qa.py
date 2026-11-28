@@ -277,16 +277,23 @@ class QAStageMixin:
                     mobile_viewport=is_flutter,
                     timeout_seconds=120,
                 )
+                inter_rep = browser_qa_run.get("interactions") or {}
+                inter_run = int(inter_rep.get("flows_run") or 0)
+                inter_pass = int(inter_rep.get("flows_passed") or 0)
                 self.store.add_event(
                     project_id,
                     "QA",
                     "qa.browser_completed",
                     f"BrowserEnv Playwright: {'PASS' if browser_qa_run.get('ok') else 'FAIL'} "
-                    f"({browser_qa_run.get('pages_checked', 0)} trang, {len(browser_qa_run.get('issues') or [])} lỗi, {len(browser_qa_run.get('screenshots') or [])} ảnh)",
+                    f"({browser_qa_run.get('pages_checked', 0)} trang"
+                    + (f", {inter_pass}/{inter_run} luồng bấm thử" if inter_run else "")
+                    + f", {len(browser_qa_run.get('issues') or [])} lỗi, {len(browser_qa_run.get('screenshots') or [])} ảnh)",
                     {
                         "job_id": job["id"],
                         "ok": browser_qa_run.get("ok"),
                         "pages_checked": browser_qa_run.get("pages_checked", 0),
+                        "interactions_run": inter_run,
+                        "interactions_passed": inter_pass,
                         "issues": len(browser_qa_run.get("issues") or []),
                         "screenshots": len(browser_qa_run.get("screenshots") or []),
                     },
@@ -337,6 +344,7 @@ class QAStageMixin:
                 "ok": browser_qa_run.get("ok", True),
                 "skipped": browser_qa_run.get("skipped", True),
                 "pages": browser_qa_run.get("pages") or [],
+                "interactions": browser_qa_run.get("interactions") or {},
                 "issues": browser_qa_run.get("issues") or [],
                 "console_errors": browser_qa_run.get("console_errors") or [],
                 "failed_requests": browser_qa_run.get("failed_requests") or [],
@@ -351,12 +359,12 @@ class QAStageMixin:
             and not bool(prev_test_data.get("visual_capped"))
         )
 
-        # Collect captured `.qa_evidence/*.png` screenshots for Multimodal Visual & UX Critique Gate (T2)
+        # Collect captured `.qa_evidence/*.png` multi-screen screenshots (Home + Interactive flows) for Multimodal Visual & UX Critique Gate (T2)
         qa_abs_images: list[str] = []
         qa_rel_images: list[str] = []
         repo_dir_qa = self.workspace_mgr.root / safe_pid
         if not browser_qa_run.get("skipped") and (browser_qa_run.get("screenshots") or []):
-            for shot in (browser_qa_run.get("screenshots") or [])[:3]:
+            for shot in (browser_qa_run.get("screenshots") or [])[:4]:
                 fname = str((shot or {}).get("filename") or "").strip()
                 if not fname or "/" in fname or "\\" in fname or ".." in fname:
                     continue

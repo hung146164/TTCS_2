@@ -42,6 +42,8 @@ DEFAULT_PROJECT_POLICY: dict[str, Any] = {
     "max_coding_autofix_rounds": 2,     # 0..3
     "max_qa_bugfix_cycles": 1,          # 0..2
     "allow_browser_qa": "allow",        # allow | block
+    "cross_ai_tech_review": "allow",    # allow | off (Principal Tech Reviewer cross-checks Architect before Gate #2)
+    "pr_code_review": "auto",           # auto | always | off (Cross-AI PR Diff Review before merging to main)
     "runtime_stack": DEFAULT_RUNTIME_STACK,  # python-fastapi | node-react-vite | fullstack-py-node
     "task_max_tokens": 1_500_000,  # 0 = unlimited tokens (still bounded by calls & wall time)
 }
@@ -61,6 +63,10 @@ def normalize_policy(raw: dict[str, Any] | None) -> dict[str, Any]:
             merged["auto_merge_main"] = raw["auto_merge_main"]
         if raw.get("allow_browser_qa") in ("allow", "block"):
             merged["allow_browser_qa"] = raw["allow_browser_qa"]
+        if raw.get("cross_ai_tech_review") in ("allow", "off"):
+            merged["cross_ai_tech_review"] = raw["cross_ai_tech_review"]
+        if raw.get("pr_code_review") in ("auto", "always", "off"):
+            merged["pr_code_review"] = raw["pr_code_review"]
         if "runtime_stack" in raw:
             merged["runtime_stack"] = normalize_runtime_stack(raw.get("runtime_stack"))
         if "max_coding_autofix_rounds" in raw:
@@ -221,6 +227,25 @@ domain_events = Table(
     Column("created_at", DateTime(timezone=True), nullable=False),
 )
 
+company_lessons = Table(
+    "company_lessons",
+    metadata,
+    Column("id", String(32), primary_key=True),
+    Column("title", String(240), nullable=False),
+    Column("stack", String(64), nullable=False, default="general", index=True),
+    Column("category", String(48), nullable=False, default="general", index=True),
+    Column("severity", String(20), nullable=False, default="high"),
+    Column("symptom", Text, nullable=False, default=""),
+    Column("root_cause", Text, nullable=False, default=""),
+    Column("rule", Text, nullable=False),
+    Column("source_project_id", String(32), nullable=False, default=""),
+    Column("source_job_id", String(64), nullable=False, default=""),
+    Column("times_applied", Integer, nullable=False, default=0),
+    Column("active", Boolean, nullable=False, default=True),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("updated_at", DateTime(timezone=True), nullable=False),
+)
+
 
 def _ensure_schema_migrations(engine: Engine) -> None:
     """Safely add new v2 columns to existing PostgreSQL / SQLite databases without losing data."""
@@ -281,6 +306,10 @@ class CoreStore:
     def __init__(self, engine: Engine):
         self.engine = engine
         self.is_postgres = engine.dialect.name == "postgresql"
+        try:
+            self.seed_default_company_lessons()
+        except Exception:
+            pass
 
     # ---------- Projects ----------
     def list_projects(self) -> list[dict[str, Any]]:
@@ -1163,6 +1192,143 @@ class CoreStore:
             )
         )
         return int(res.inserted_primary_key[0])
+
+    # ---------- Company Memory (Organizational Lessons Learned) ----------
+    def seed_default_company_lessons(self) -> int:
+        from .company_memory import DEFAULT_SEED_LESSONS
+        with self.engine.begin() as conn:
+            existing = conn.execute(select(company_lessons.c.id).limit(1)).first()
+            if existing is not None:
+                return 0
+            now = utc_now()
+            count = 0
+            for item in DEFAULT_SEED_LESSONS:
+                conn.execute(
+                    insert(company_lessons).values(
+                        id=new_id(),
+                        title=str(item["title"])[:240],
+                        stack=str(item.get("stack") or "general")[:64],
+                        category=str(item.get("category") or "general")[:48],
+                        severity=str(item.get("severity") or "high")[:20],
+                        symptom=str(item.get("symptom") or ""),
+                        root_cause=str(item.get("root_cause") or ""),
+                        rule=str(item["rule"]),
+                        source_project_id="seed",
+                        source_job_id="seed",
+                        times_applied=0,
+                        active=True,
+                        created_at=now,
+                        updated_at=now,
+                    )
+                )
+                count += 1
+            return count
+
+    def list_company_lessons(
+        self,
+        *,
+        stack: str | None = None,
+        active_only: bool = False,
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        with self.engine.begin() as conn:
+            stmt = select(company_lessons)
+            if active_only:
+                stmt = stmt.where(company_lessons.c.active.is_(True))
+            if stack and stack.strip().lower() not in ("", "all"):
+                st = stack.strip().lower()
+                stmt = stmt.where(company_lessons.c.stack.in_([st, "general"]))
+            stmt = stmt.order_by(desc(company_lessons.c.updated_at)).limit(limit)
+            rows = conn.execute(stmt).mappings().all()
+            return [self._ser_row(r) for r in rows]
+
+    def add_company_lesson(
+        self,
+        *,
+        title: str,
+        rule: str,
+        stack: str = "general",
+        category: str = "general",
+        severity: str = "high",
+        symptom: str = "",
+        root_cause: str = "",
+        source_project_id: str = "",
+        source_job_id: str = "",
+        active: bool = True,
+    ) -> dict[str, Any]:
+        clean_title = (title or "").strip()[:240]
+        clean_rule = (rule or "").strip()
+        if not clean_title or not clean_rule:
+            raise ValueError("Bài học cần có đầy đủ tiêu đề và quy tắc áp dụng")
+        norm_key = clean_title.lower()
+        now = utc_now()
+        with self.engine.begin() as conn:
+            existing_rows = conn.execute(select(company_lessons)).mappings().all()
+            for ex in existing_rows:
+                if str(ex["title"] or "").strip().lower() == norm_key:
+                    conn.execute(
+                        update(company_lessons)
+                        .where(company_lessons.c.id == ex["id"])
+                        .values(
+                            rule=clean_rule,
+                            symptom=symptom or ex["symptom"],
+                            root_cause=root_cause or ex["root_cause"],
+                            active=True,
+                            updated_at=now,
+                        )
+                    )
+                    row = conn.execute(select(company_lessons).where(company_lessons.c.id == ex["id"])).mappings().first()
+                    return self._ser_row(row)
+            lid = new_id()
+            conn.execute(
+                insert(company_lessons).values(
+                    id=lid,
+                    title=clean_title,
+                    stack=(stack or "general").strip().lower()[:64] or "general",
+                    category=(category or "general").strip().lower()[:48] or "general",
+                    severity=(severity or "high").strip().lower()[:20] or "high",
+                    symptom=(symptom or "").strip(),
+                    root_cause=(root_cause or "").strip(),
+                    rule=clean_rule,
+                    source_project_id=(source_project_id or "")[:32],
+                    source_job_id=(source_job_id or "")[:64],
+                    times_applied=0,
+                    active=bool(active),
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+            row = conn.execute(select(company_lessons).where(company_lessons.c.id == lid)).mappings().first()
+            return self._ser_row(row)
+
+    def update_company_lesson(self, lesson_id: str, **fields: Any) -> dict[str, Any] | None:
+        allowed = {"title", "stack", "category", "severity", "symptom", "root_cause", "rule", "active"}
+        patch = {k: v for k, v in fields.items() if k in allowed and v is not None}
+        if not patch:
+            with self.engine.begin() as conn:
+                row = conn.execute(select(company_lessons).where(company_lessons.c.id == lesson_id)).mappings().first()
+                return self._ser_row(row) if row else None
+        patch["updated_at"] = utc_now()
+        with self.engine.begin() as conn:
+            conn.execute(update(company_lessons).where(company_lessons.c.id == lesson_id).values(**patch))
+            row = conn.execute(select(company_lessons).where(company_lessons.c.id == lesson_id)).mappings().first()
+            return self._ser_row(row) if row else None
+
+    def delete_company_lesson(self, lesson_id: str) -> bool:
+        with self.engine.begin() as conn:
+            res = conn.execute(delete(company_lessons).where(company_lessons.c.id == lesson_id))
+            return bool(res.rowcount)
+
+    def record_lesson_applications(self, lesson_ids: list[str]) -> None:
+        ids = [str(x).strip() for x in (lesson_ids or []) if str(x).strip()]
+        if not ids:
+            return
+        with self.engine.begin() as conn:
+            conn.execute(
+                update(company_lessons)
+                .where(company_lessons.c.id.in_(ids))
+                .values(times_applied=company_lessons.c.times_applied + 1)
+            )
 
     @staticmethod
     def _ser_project(row: Any) -> dict[str, Any]:

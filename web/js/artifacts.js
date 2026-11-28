@@ -299,6 +299,21 @@ function renderTestResultView(data, projId) {
           </tbody>
         </table>
       </div>` : (br.reason ? `<div class="muted" style="margin-bottom:12px">BrowserEnv: ${esc(br.reason)}</div>` : '')}
+    ${(br.interactions && Array.isArray(br.interactions.details) && br.interactions.details.length) ? `
+      <div class="section-block">
+        <h4>Luồng bấm thử tương tác đa màn hình (${br.interactions.flows_passed || 0}/${br.interactions.flows_run || br.interactions.details.length} đạt)</h4>
+        <table class="clean-table">
+          <thead><tr><th>Luồng thao tác</th><th>Loại</th><th>Kết quả</th><th>Chi tiết</th></tr></thead>
+          <tbody>${br.interactions.details.map((it) => `
+            <tr>
+              <td><strong>${esc(it.name)}</strong></td>
+              <td><span class="tag">${esc(it.type === 'scenario' ? 'Kịch bản E2E' : 'Auto-Explore')}</span></td>
+              <td><span class="tag ${it.ok ? 'ok' : 'danger'}">${it.ok ? 'PASS' : 'FAIL'}</span></td>
+              <td class="muted">${it.error ? esc(it.error) : (it.ui_changed ? 'UI chuyển trạng thái sạch (0 lỗi console)' : '0 lỗi runtime')}</td>
+            </tr>`).join('')}
+          </tbody>
+        </table>
+      </div>` : ''}
     ${brShots.length && projId ? `
       <div class="section-block">
         <h4>Ảnh chụp bằng chứng từ Playwright (${brShots.length})</h4>
@@ -308,7 +323,7 @@ function renderTestResultView(data, projId) {
               <img src="/api/projects/${esc(projId)}/qa-evidence/${encodeURIComponent(s.filename)}" alt="${esc(s.route)}" style="width:100%;height:130px;object-fit:cover;border-radius:6px;border:1px solid var(--border)">
               <div style="margin-top:6px;display:flex;justify-content:space-between;font-size:11.5px">
                 <code>${esc(s.route)}</code>
-                <span class="tag ${Number(s.status) < 400 ? 'ok' : 'danger'}">${esc(s.status)}</span>
+                <span class="tag ${(s.status === 'interact' || s.status === 'flow' || Number(s.status) < 400) ? 'ok' : 'danger'}">${esc(s.status)}</span>
               </div>
             </a>`).join('')}
         </div>

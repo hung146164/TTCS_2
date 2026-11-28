@@ -11,8 +11,10 @@ import logging
 import time
 from typing import Any
 
+from ..company_memory import format_lessons_for_prompt, select_relevant_lessons
 from ..contracts import (
     ArchitectResponseEnvelope,
+    TechReviewEnvelope,
     build_wave_dag_mermaid,
     validate_architect_bundle,
 )
@@ -20,7 +22,7 @@ from ..diagram_standards import COMPANY_DIAGRAM_STANDARD_ARCHITECT
 from ..runtime_stacks import get_runtime_stack
 from ..skills import load_stack_skill
 from .helpers import _build_metrics, _merge_usage
-from .prompts import ARCHITECT_SYSTEM_PROMPT, DiagramRepairBundle
+from .prompts import ARCHITECT_SYSTEM_PROMPT, PRINCIPAL_TECH_REVIEW_PROMPT, DiagramRepairBundle
 
 logger = logging.getLogger("ai_orchestrator.engine")
 
@@ -47,6 +49,16 @@ class ArchitectStageMixin:
         policy = proj.get("policy_json") or {}
         stack_spec = get_runtime_stack(policy.get("runtime_stack"))
         stack_skill = load_stack_skill(stack_spec.id)
+        matched_lessons = select_relevant_lessons(
+            self.store.list_company_lessons(active_only=True) if hasattr(self.store, "list_company_lessons") else [],
+            stack=stack_spec.id,
+            product_type=proj.get("product_type", ""),
+            query_text=f"{proj.get('name', '')} {proj.get('description', '')} {proj.get('tech_constraints', '')} {json.dumps(req_art['data_json'], ensure_ascii=False)[:1800]}",
+            limit=6,
+        )
+        lessons_block = format_lessons_for_prompt(matched_lessons)
+        if matched_lessons and hasattr(self.store, "record_lesson_applications"):
+            self.store.record_lesson_applications([str(x["id"]) for x in matched_lessons])
         context = {
             "project": {
                 "name": proj["name"],
@@ -66,6 +78,8 @@ class ArchitectStageMixin:
         }
         if stack_skill:
             context["stack_engineering_skill"] = stack_skill
+        if lessons_block:
+            context["company_lessons"] = lessons_block
 
         envelope, meta = await self.runner.invoke_json(
             role="Architect",
@@ -220,14 +234,106 @@ class ArchitectStageMixin:
         debate_round = int(arch_payload.get("debate_round") or 0)
         mode = proj.get("oversight_mode", "steer")
 
-        # Internal PM Review & Debate Gate (at least 1 check with Architect, up to 2 revision rounds before handing to Human!)
+        # Cross-AI Principal Technical Review (Latency/Hardware/Security reality check by a distinct AI model/provider!)
+        tech_review: TechReviewEnvelope | None = None
+        tech_rev_meta: dict[str, Any] = {}
+        tech_rev_routing: dict[str, Any] = {}
+        if not has_new_blocking_obj and policy.get("cross_ai_tech_review", "allow") != "off":
+            rev_role = "PM"
+            if hasattr(self.runner, "resolve_cross_ai_reviewer_role"):
+                rev_role, tech_rev_routing = self.runner.resolve_cross_ai_reviewer_role(
+                    "Architect", ("PM", "QA", "Coding")
+                )
+            else:
+                tech_rev_routing = {"author_role": "Architect", "reviewer_role": rev_role, "cross_provider": False}
+            self._emit_progress(
+                project_id,
+                job,
+                f"Principal Tech Reviewer ({rev_role}) đang phản biện chéo kiến trúc v{saved_adr['version']} (độ trễ, phần cứng, bảo mật)…",
+            )
+            tech_ctx = {
+                "project": {
+                    "name": proj["name"],
+                    "product_type": proj["product_type"],
+                    "description": str(proj["description"] or "")[:1200],
+                    "runtime_stack": stack_spec.id,
+                },
+                "company_lessons": lessons_block,
+                "adr": {
+                    "stack_summary": envelope.adr.stack_summary,
+                    "architecture_style": envelope.adr.architecture_style,
+                    "data_strategy": envelope.adr.data_strategy,
+                    "security_rules": envelope.adr.security_rules,
+                    "decisions": [
+                        {"id": d.id, "title": d.title, "decision": d.decision, "rationale": d.rationale[:300]}
+                        for d in envelope.adr.decisions[:12]
+                    ],
+                },
+                "tasks": [
+                    {
+                        "id": t["id"],
+                        "title": t["title"],
+                        "wave": t["wave"],
+                        "allowed_files": t.get("allowed_files", [])[:10],
+                        "verify_commands": t.get("verify_commands", [])[:4],
+                    }
+                    for t in task_rows[:12]
+                ],
+                "debate_round": debate_round,
+            }
+            try:
+                tech_review, tech_rev_meta = await self.runner.invoke_json(
+                    role=rev_role,
+                    system_prompt=PRINCIPAL_TECH_REVIEW_PROMPT,
+                    user_prompt=json.dumps(tech_ctx, ensure_ascii=False, indent=2),
+                    output_type=TechReviewEnvelope,
+                    timeout_seconds=120,
+                )
+                if not isinstance(tech_review, TechReviewEnvelope):
+                    tech_review = None
+            except Exception as trev_exc:
+                logger.info("Cross-AI Principal Tech Review skipped: %s", trev_exc)
+                tech_review = None
+
+            if tech_review is not None:
+                if not self.store.verify_job_lease(job["id"], job.get("lease_token")):
+                    return
+                blockers = [f for f in tech_review.findings if f.severity == "blocker"]
+                rev_label = f"{tech_rev_meta.get('connection_name') or rev_role} ({tech_rev_meta.get('model') or 'CLI'})"
+                cross_tag = "Cross-AI" if tech_rev_routing.get("cross_provider") else "Internal"
+                self.store.add_event(
+                    project_id,
+                    "Architect",
+                    "architect.tech_review_issues" if blockers else "architect.tech_review_passed",
+                    (
+                        f"[{cross_tag} Tech Review · {rev_label}] Phát hiện {len(blockers)} lỗi blocker kiến trúc: {tech_review.summary_for_human[:180]}"
+                        if blockers
+                        else f"[{cross_tag} Tech Review · {rev_label}] Đạt kiểm định khả thi kỹ thuật ({len(tech_review.findings)} lưu ý): {tech_review.summary_for_human[:180]}"
+                    ),
+                    {
+                        "job_id": job["id"],
+                        "reviewer_role": rev_role,
+                        "reviewer_connection": tech_rev_meta.get("connection_name", ""),
+                        "reviewer_model": tech_rev_meta.get("model", ""),
+                        "author_connection": meta.get("connection_name", ""),
+                        "cross_provider": bool(tech_rev_routing.get("cross_provider")),
+                        "verdict": tech_review.verdict,
+                        "blocker_count": len(blockers),
+                        "findings": [f.model_dump(mode="json") for f in tech_review.findings],
+                    },
+                )
+                actions.append(
+                    f"tech_review.{tech_review.verdict}({rev_role},cross={bool(tech_rev_routing.get('cross_provider'))},blockers={len(blockers)})"
+                )
+
+        # Internal PM Review & Debate Gate (at least 1 check with Architect, up to 1 revision round before handing to Human!)
         pm_review = None
         pm_rev_meta: dict[str, Any] = {}
         if not has_new_blocking_obj and hasattr(self, "_pm_review_stage"):
             self._emit_progress(
                 project_id,
                 job,
-                f"PM đang đọc & kiểm duyệt Hợp đồng Thiết kế v{saved_adr['version']} cùng Architect (vòng {debate_round + 1}/3)…",
+                f"PM đang đọc & kiểm duyệt Hợp đồng Thiết kế v{saved_adr['version']} cùng Architect (vòng {debate_round + 1}/2)…",
             )
             pm_review, pm_rev_meta = await self._pm_review_stage(
                 project_id=project_id,
@@ -242,6 +348,7 @@ class ArchitectStageMixin:
                     "uncovered_frs": validation["uncovered_frs"],
                     "endpoint_count": validation["endpoint_count"],
                     "entity_count": validation["entity_count"],
+                    "tech_review_summary": tech_review.summary_for_human if tech_review else "",
                     "tasks": [
                         {
                             "id": t["id"],
@@ -257,8 +364,26 @@ class ArchitectStageMixin:
             )
             if not self.store.verify_job_lease(job["id"], job.get("lease_token")):
                 return
-            if pm_review and pm_review.verdict == "revise" and debate_round < 1:
-                next_round = debate_round + 1
+
+        tech_blockers = [f for f in (tech_review.findings if tech_review else []) if f.severity == "blocker"]
+        needs_arch_revise = debate_round < 1 and (
+            (pm_review is not None and pm_review.verdict == "revise")
+            or (tech_review is not None and tech_review.verdict == "revise" and len(tech_blockers) > 0)
+        )
+        if not has_new_blocking_obj and needs_arch_revise:
+            next_round = debate_round + 1
+            combined_issues: list[str] = []
+            if tech_blockers:
+                combined_issues.extend(f"[{f.dimension}] {f.title}: {f.detail}" for f in tech_blockers[:4])
+            if pm_review and pm_review.issues:
+                combined_issues.extend(pm_review.issues[:4])
+            feedback_parts: list[str] = []
+            if tech_review and tech_blockers:
+                feedback_parts.append("Phản biện kỹ thuật (Principal Tech Reviewer): " + (tech_review.revision_instructions or "; ".join(f.recommendation or f.detail for f in tech_blockers)))
+            if pm_review and pm_review.verdict == "revise":
+                feedback_parts.append("Phản biện hợp đồng (PM): " + (pm_review.revision_instruction or "; ".join(pm_review.issues)))
+
+            if pm_review and pm_review.verdict == "revise":
                 self.store.add_event(
                     project_id,
                     "PM",
@@ -266,55 +391,67 @@ class ArchitectStageMixin:
                     f"PM phản biện Architect vòng {next_round}/1: siết chặt {len(pm_review.issues)} điểm trong hợp đồng thiết kế trước khi trình Human.",
                     {"job_id": job["id"], "debate_round": next_round, "issues": pm_review.issues},
                 )
-                seq_num = len(self.store.list_jobs(project_id)) + 1
-                rev_job = self.store.enqueue_job(
-                    project_id,
-                    task_id=f"ARCH-REV-{seq_num:02d}",
-                    role="Architect",
-                    title=f"Siết lại Thiết kế & Task Contract theo phản biện PM (vòng {next_round}/1)",
-                    payload={
-                        "kind": "design_architecture",
-                        "focus_points": list(arch_payload.get("focus_points") or []) + list(pm_review.issues[:5]),
-                        "user_message": arch_payload.get("user_message") or "",
-                        "pm_feedback": pm_review.revision_instruction or "; ".join(pm_review.issues),
-                        "debate_round": next_round,
-                    },
-                )
-                actions.append(f"pm.review_architect=revise(round={next_round}/2)")
-                actions.append(f"dispatch_architect({rev_job['task_id']})")
-                issues_md = "\n".join(f"- {it}" for it in pm_review.issues[:6])
-                self.store.add_message(
-                    project_id,
-                    sender="pm",
-                    role="PM",
-                    content=(
-                        f"🔄 **PM kiểm duyệt nội bộ Architect (vòng {next_round}/2)** — chưa mở Cổng #2 vội vì hợp đồng code cần siết chặt thêm:\n\n"
-                        f"{pm_review.summary_for_human}\n"
-                        + (f"\n{issues_md}\n" if issues_md else "")
-                        + f"\n→ Đã yêu cầu phòng **Architect** cập nhật lại thiết kế (`{rev_job['task_id']}`) rồi báo lại cho bạn chốt."
-                    ),
-                    actions=actions,
-                )
-                self.notify()
-                merged_usage = _merge_usage(meta.get("usage"), pm_rev_meta.get("usage"))
-                self.store.complete_job(
-                    job["id"],
-                    worker_name=meta["connection_name"],
-                    model_used=meta["model"],
-                    result={"adr_id": saved_adr["id"], "pm_review": pm_review.model_dump(mode="json"), "duration_s": elapsed},
-                    metrics=_build_metrics(meta, elapsed, usage_override=merged_usage, extra={"pm_review_verdict": "revise", "debate_round": debate_round}),
-                    lease_token=job.get("lease_token"),
-                )
-                return
-            if pm_review:
-                self.store.add_event(
-                    project_id,
-                    "PM",
-                    "pm.review_architect_confirmed",
-                    f"PM đã đọc & xác nhận bộ Thiết kế v{saved_adr['version']} sau {debate_round} vòng phản biện — trình Human chốt.",
-                    {"job_id": job["id"], "debate_round": debate_round},
-                )
-                actions.append(f"pm.review_architect=approved(rounds={debate_round})")
+            seq_num = len(self.store.list_jobs(project_id)) + 1
+            rev_job = self.store.enqueue_job(
+                project_id,
+                task_id=f"ARCH-REV-{seq_num:02d}",
+                role="Architect",
+                title=f"Siết lại Thiết kế & Task Contract theo phản biện nội bộ (vòng {next_round}/1)",
+                payload={
+                    "kind": "design_architecture",
+                    "focus_points": list(arch_payload.get("focus_points") or []) + combined_issues[:6],
+                    "user_message": arch_payload.get("user_message") or "",
+                    "pm_feedback": "\n".join(feedback_parts),
+                    "debate_round": next_round,
+                },
+            )
+            actions.append(f"pm.review_architect=revise(round={next_round}/1)")
+            actions.append(f"dispatch_architect({rev_job['task_id']})")
+            issues_md = "\n".join(f"- {it}" for it in combined_issues[:6])
+            review_header = (
+                f"🔄 **Phản biện nội bộ Architect (vòng {next_round}/1"
+                + (" · Cross-AI Tech Review" if tech_blockers else "")
+                + ")** — chưa mở Cổng #2 vội vì phát hiện điểm cần siết chặt:"
+            )
+            self.store.add_message(
+                project_id,
+                sender="pm",
+                role="PM",
+                content=(
+                    f"{review_header}\n\n"
+                    + ((tech_review.summary_for_human + "\n") if (tech_review and tech_blockers) else "")
+                    + ((pm_review.summary_for_human + "\n") if (pm_review and pm_review.summary_for_human) else "")
+                    + (f"\n{issues_md}\n" if issues_md else "")
+                    + f"\n→ Đã yêu cầu phòng **Architect** cập nhật lại thiết kế (`{rev_job['task_id']}`) rồi báo lại cho bạn chốt."
+                ),
+                actions=actions,
+            )
+            self.notify()
+            merged_usage = _merge_usage(_merge_usage(meta.get("usage"), pm_rev_meta.get("usage")), tech_rev_meta.get("usage"))
+            self.store.complete_job(
+                job["id"],
+                worker_name=meta["connection_name"],
+                model_used=meta["model"],
+                result={
+                    "adr_id": saved_adr["id"],
+                    "pm_review": pm_review.model_dump(mode="json") if pm_review else None,
+                    "tech_review": tech_review.model_dump(mode="json") if tech_review else None,
+                    "duration_s": elapsed,
+                },
+                metrics=_build_metrics(meta, elapsed, usage_override=merged_usage, extra={"pm_review_verdict": "revise", "debate_round": debate_round}),
+                lease_token=job.get("lease_token"),
+            )
+            return
+
+        if pm_review:
+            self.store.add_event(
+                project_id,
+                "PM",
+                "pm.review_architect_confirmed",
+                f"PM đã đọc & xác nhận bộ Thiết kế v{saved_adr['version']} sau {debate_round} vòng phản biện — trình Human chốt.",
+                {"job_id": job["id"], "debate_round": debate_round},
+            )
+            actions.append(f"pm.review_architect=approved(rounds={debate_round})")
 
         auto_gate2 = mode == "autonomous" and not has_new_blocking_obj
 
@@ -336,6 +473,12 @@ class ArchitectStageMixin:
             actions.append("gate.opened(GATE-2)")
             gate_line = "Mời bạn xem sơ đồ kiến trúc, ERD & Wave DAG ở Tab **Hồ sơ & Sơ đồ**, rồi bấm **Chốt Thiết kế & Bắt đầu Code (Cổng #2)**."
 
+        tech_line = None
+        if tech_review is not None:
+            tr_tag = "Cross-AI Tech Review" if tech_rev_routing.get("cross_provider") else "Principal Tech Review"
+            tr_who = tech_rev_meta.get("connection_name") or tech_rev_routing.get("reviewer_role") or "Reviewer"
+            tech_line = f"🛡️ **{tr_tag} ({tr_who}):** {tech_review.summary_for_human}"
+
         summary_lines = [
             f"Phòng **Architect** ({meta['connection_name']} · `{meta['model']}` · {elapsed}s) đã hoàn tất trọn bộ thiết kế **Giai đoạn 2**:",
             "",
@@ -344,6 +487,7 @@ class ArchitectStageMixin:
             f"- **Stack**: {envelope.adr.stack_summary}",
             f"- **Hồ sơ đã tạo**: ADR v{saved_adr['version']} ({len(envelope.adr.decisions)} quyết định, {len(adr_diagrams)} sơ đồ) · Interface Contract v{saved_api['version']} ({validation['endpoint_count']} endpoints, {validation['entity_count']} bảng dữ liệu) · Task Plan v{saved_tasks['version']} (**{validation['task_count']} Task / {validation['wave_count']} Wave**).",
             f"- **Độ phủ Requirement**: **{validation['fr_coverage_percent']}% FR**" + (f" *(cảnh báo: {', '.join(validation['uncovered_frs'])})*" if validation["uncovered_frs"] else " (đầy đủ 100%)."),
+            (f"\n{tech_line}" if tech_line else None),
             (f"\n✅ **PM đã kiểm duyệt hợp đồng cùng Architect ({debate_round} vòng chỉnh sửa):** {pm_review.summary_for_human}" if (pm_review and pm_review.summary_for_human) else None),
             objection_note,
             "",
@@ -357,6 +501,7 @@ class ArchitectStageMixin:
             content="\n".join(line for line in summary_lines if line is not None),
             actions=actions,
         )
+        final_usage = _merge_usage(_merge_usage(meta.get("usage"), pm_rev_meta.get("usage")), tech_rev_meta.get("usage"))
         self.store.complete_job(
             job["id"],
             worker_name=meta["connection_name"],
@@ -366,8 +511,9 @@ class ArchitectStageMixin:
                 "api_version": saved_api["version"],
                 "task_version": saved_tasks["version"],
                 "validation": validation,
+                "tech_review": tech_review.model_dump(mode="json") if tech_review else None,
                 "duration_s": elapsed,
             },
-            metrics=_build_metrics(meta, elapsed),
+            metrics=_build_metrics(meta, elapsed, usage_override=final_usage),
             lease_token=job.get("lease_token"),
         )

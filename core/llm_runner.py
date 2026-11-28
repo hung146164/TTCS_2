@@ -274,6 +274,85 @@ class RoleLLMRunner:
             "connection_id": base_id,
         }
 
+    def resolve_cross_ai_reviewer_role(
+        self,
+        author_role: str,
+        preferred_roles: tuple[str, ...] = ("PM", "QA", "Architect", "Coding"),
+    ) -> tuple[str, dict[str, Any]]:
+        """
+        Pick a reviewer role backed by a DIFFERENT AI provider / CLI / worker than `author_role` whenever available
+        (true Cross-AI Peer Review, e.g. Codex reviewing Antigravity/Gemini or Claude reviewing Codex).
+        Falls back gracefully to the first available preferred role if only one connection is configured.
+        """
+        resolver = getattr(self, "resolve_role_connection", None)
+        if not callable(resolver):
+            fallback = next((r for r in preferred_roles if r != author_role), preferred_roles[0])
+            return fallback, {
+                "author_role": author_role,
+                "reviewer_role": fallback,
+                "cross_provider": False,
+                "author_connection": "",
+                "reviewer_connection": "",
+            }
+
+        author_conn = resolver(author_role) or {}
+        author_id = str(author_conn.get("id") or author_conn.get("name") or "")
+        author_sig = (
+            str(author_conn.get("provider") or "").lower(),
+            str(author_conn.get("cli_tool") or "").lower(),
+            str(author_conn.get("model") or "").lower(),
+            str(author_conn.get("worker_id") or "").lower(),
+        )
+
+        # Pass 1: Prefer truly different provider/CLI/model
+        same_provider_distinct_conn: tuple[str, dict[str, Any]] | None = None
+        first_available: tuple[str, dict[str, Any]] | None = None
+        for cand_role in preferred_roles:
+            if cand_role == author_role:
+                continue
+            cand_conn = resolver(cand_role)
+            if not cand_conn:
+                continue
+            cand_id = str(cand_conn.get("id") or cand_conn.get("name") or "")
+            cand_sig = (
+                str(cand_conn.get("provider") or "").lower(),
+                str(cand_conn.get("cli_tool") or "").lower(),
+                str(cand_conn.get("model") or "").lower(),
+                str(cand_conn.get("worker_id") or "").lower(),
+            )
+            if first_available is None:
+                first_available = (cand_role, cand_conn)
+            # True cross-AI: different provider/CLI/model family
+            if author_conn and (cand_sig[0] != author_sig[0] or cand_sig[1] != author_sig[1] or cand_sig[2] != author_sig[2]):
+                return cand_role, {
+                    "author_role": author_role,
+                    "reviewer_role": cand_role,
+                    "cross_provider": True,
+                    "author_connection": str(author_conn.get("name") or author_id),
+                    "reviewer_connection": str(cand_conn.get("name") or cand_id),
+                }
+            if same_provider_distinct_conn is None and cand_id and cand_id != author_id:
+                same_provider_distinct_conn = (cand_role, cand_conn)
+
+        picked = same_provider_distinct_conn or first_available
+        if picked:
+            p_role, p_conn = picked
+            return p_role, {
+                "author_role": author_role,
+                "reviewer_role": p_role,
+                "cross_provider": bool(same_provider_distinct_conn),
+                "author_connection": str(author_conn.get("name") or author_id),
+                "reviewer_connection": str(p_conn.get("name") or p_conn.get("id") or ""),
+            }
+        fallback = next((r for r in preferred_roles if r != author_role), author_role)
+        return fallback, {
+            "author_role": author_role,
+            "reviewer_role": fallback,
+            "cross_provider": False,
+            "author_connection": str(author_conn.get("name") or author_id),
+            "reviewer_connection": "",
+        }
+
     async def cancel_execution(self, *, role: str, seat: str | None = None, execution_id: str = "") -> bool:
         """Ask the managed worker controlling `(role, seat)` to stop & confirm termination of `execution_id`."""
         if not execution_id:
