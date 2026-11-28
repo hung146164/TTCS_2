@@ -366,7 +366,7 @@ def register_project_routes(
                     p_cache += cr
                     if int(j.get("attempt") or 1) <= 1 and int(m.get("autofix_rounds") or 0) == 0:
                         p_fp += 1
-                    if tok == 0 and str(m.get("model") or "").startswith("0-token"):
+                    if tok == 0 and str(j.get("model_used") or m.get("model") or "").startswith("0-token"):
                         p_zt += 1
                 elif st in ("failed", "blocked", "cancelled"):
                     p_fail += 1

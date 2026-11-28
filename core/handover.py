@@ -71,7 +71,7 @@ def build_executive_summary_markdown(
             tok = int(m.get("total_tokens") or 0)
             total_tokens += tok
             cache_tokens += int(m.get("cache_read_tokens") or 0)
-            if tok == 0 and str(m.get("model") or "").startswith("0-token"):
+            if tok == 0 and str(j.get("model_used") or m.get("model") or "").startswith("0-token"):
                 zero_token_jobs += 1
         elif st in ("failed", "blocked", "cancelled"):
             failed += 1
