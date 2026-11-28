@@ -169,6 +169,8 @@ function switchTab(tab) {
     renderWorkspace({ forceScrollBottom: true });
   } else if (tab === 'memory' && window.loadCompanyLessons) {
     window.loadCompanyLessons();
+  } else if (tab === 'executive' && window.loadExecutiveOverview) {
+    window.loadExecutiveOverview();
   }
   if (tab === 'artifacts') renderArtifacts();
   if (tab === 'board') renderBoard();
@@ -373,6 +375,8 @@ $('#newProjectForm').onsubmit = async (e) => {
         oversight_mode: $('#newProjOversight')?.value || 'steer',
         policy_json: { runtime_stack: $('#newProjRuntimeStack')?.value || 'python-fastapi' },
         workspace_path: $('#newProjPath').value.trim(),
+        import_repo_url: ($('#newProjRepoUrl')?.value || '').trim(),
+        import_repo_branch: ($('#newProjRepoBranch')?.value || '').trim(),
         description: $('#newProjBrief').value.trim(),
       })
     });
@@ -398,4 +402,13 @@ $('#deleteProjectBtn').onclick = async () => {
     toast('Đã xóa dự án');
   } catch (err) { toast(err.message); }
 };
+
+$('#exportHandoverBtn')?.addEventListener('click', () => {
+  if (!activeProjectId) {
+    toast('Hãy chọn dự án để xuất gói bàn giao');
+    return;
+  }
+  window.location.href = `/api/projects/${encodeURIComponent(activeProjectId)}/handover/download`;
+  toast('Đang xuất Gói Bàn Giao Khách Hàng (.zip)…');
+});
 

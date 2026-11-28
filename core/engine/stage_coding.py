@@ -37,7 +37,7 @@ from ..harness_gates import (
 )
 from ..llm_runner import AgenticNotSupportedError, RoleLLMRunner
 from ..runtime_stacks import get_runtime_stack
-from ..skills import load_stack_skill
+from ..skills import load_domain_playbook, load_stack_skill
 from .helpers import _build_metrics, _merge_usage
 from .prompts import CODING_AGENTIC_PROMPT, CODING_SYSTEM_PROMPT, PR_DIFF_REVIEW_PROMPT
 
@@ -522,6 +522,13 @@ class CodingStageMixin:
         stack_skill = load_stack_skill(stack_spec.id)
         if stack_skill:
             context["stack_engineering_skill"] = stack_skill
+        dom_id, dom_playbook = load_domain_playbook(
+            product_type=proj.get("product_type", ""),
+            description=proj.get("description", ""),
+            stack_id=stack_spec.id,
+        )
+        if dom_playbook:
+            context["domain_playbook"] = f"[{dom_id}]\n{dom_playbook}"
 
         matched_lessons = select_relevant_lessons(
             self.store.list_company_lessons(active_only=True) if hasattr(self.store, "list_company_lessons") else [],

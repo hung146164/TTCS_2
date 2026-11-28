@@ -20,6 +20,35 @@ class ProjectCreate(BaseModel):
     description: str = Field(min_length=1, max_length=6000)
     oversight_mode: str = Field(default="steer", max_length=24)
     policy_json: dict[str, Any] | None = None
+    import_repo_url: str = Field(default="", max_length=600)
+    import_repo_branch: str = Field(default="", max_length=120)
+
+
+class RepoImportInput(BaseModel):
+    repo_url: str = Field(min_length=8, max_length=600)
+    branch: str = Field(default="", max_length=120)
+
+
+class CompanyLessonCreate(BaseModel):
+    title: str = Field(..., min_length=4, max_length=240)
+    rule: str = Field(..., min_length=8, max_length=2000)
+    stack: str = "general"
+    category: str = "general"
+    severity: str = "high"
+    symptom: str = ""
+    root_cause: str = ""
+    source_project_id: str = ""
+
+
+class CompanyLessonPatch(BaseModel):
+    title: str | None = None
+    rule: str | None = None
+    stack: str | None = None
+    category: str | None = None
+    severity: str | None = None
+    symptom: str | None = None
+    root_cause: str | None = None
+    active: bool | None = None
 
 
 class ProjectUpdate(BaseModel):

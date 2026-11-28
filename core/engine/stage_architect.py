@@ -20,7 +20,7 @@ from ..contracts import (
 )
 from ..diagram_standards import COMPANY_DIAGRAM_STANDARD_ARCHITECT
 from ..runtime_stacks import get_runtime_stack
-from ..skills import load_stack_skill
+from ..skills import load_domain_playbook, load_stack_skill
 from .helpers import _build_metrics, _merge_usage
 from .prompts import ARCHITECT_SYSTEM_PROMPT, PRINCIPAL_TECH_REVIEW_PROMPT, DiagramRepairBundle
 
@@ -78,6 +78,13 @@ class ArchitectStageMixin:
         }
         if stack_skill:
             context["stack_engineering_skill"] = stack_skill
+        dom_id, dom_playbook = load_domain_playbook(
+            product_type=proj.get("product_type", ""),
+            description=proj.get("description", ""),
+            stack_id=stack_spec.id,
+        )
+        if dom_playbook:
+            context["domain_playbook"] = f"[{dom_id}]\n{dom_playbook}"
         if lessons_block:
             context["company_lessons"] = lessons_block
 

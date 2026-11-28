@@ -3182,6 +3182,108 @@ def test_batch_a_company_memory_cross_ai_review_and_pr_diff_gate(tmp_path):
     assert qmod._DESTRUCTIVE_RE.search("Kiểm tra Micro & Giọng nói") is None
 
 
+def test_batch_b_brownfield_profiler_domain_playbooks_handover_zip_and_executive_api(tmp_path):
+    """Đợt B: Brownfield Repo Profiler + SSRF URL Guard, Multi-Industry Domain Playbooks, 1-Click Client Handover ZIP & Executive Overview API."""
+    import io
+    import zipfile
+    import pytest
+    from core.repo_profiler import format_profile_markdown, profile_repository, validate_git_repo_url
+    from core.skills import list_domain_playbooks, load_domain_playbook
+
+    # 1. Git URL SSRF & scheme guard
+    assert validate_git_repo_url("https://github.com/hung146164/TTCS_2.git") == "https://github.com/hung146164/TTCS_2.git"
+    for bad_url in (
+        "file:///etc/passwd",
+        "http://github.com/a/b",
+        "https://127.0.0.1/a/b",
+        "https://localhost/a/b",
+        "https://169.254.169.254/latest",
+        "https://github.com/a/b;rm -rf /",
+    ):
+        with pytest.raises(ValueError):
+            validate_git_repo_url(bad_url)
+
+    # 2. 0-token Repo Profiler detects Flutter, FastAPI, and Fullstack accurately
+    fl_dir = tmp_path / "repo_fl"
+    (fl_dir / "lib").mkdir(parents=True)
+    (fl_dir / "test").mkdir(parents=True)
+    (fl_dir / "pubspec.yaml").write_text("name: demo\ndependencies:\n  flutter:\n    sdk: flutter\n  sherpa_onnx: ^2.0.3\n", encoding="utf-8")
+    (fl_dir / "lib" / "main.dart").write_text("void main() {}\n", encoding="utf-8")
+    (fl_dir / "test" / "a_test.dart").write_text("void main() {}\n", encoding="utf-8")
+    prof_fl = profile_repository(fl_dir)
+    assert prof_fl["detected_stack"] == "flutter-mobile"
+    assert prof_fl["mode"] == "brownfield"
+    assert "Sherpa-ONNX (On-Device ASR)" in prof_fl["frameworks"]
+    assert "flutter analyze" in prof_fl["suggested_verify_command"]
+    assert "Brownfield Auto-Profiler" in format_profile_markdown(prof_fl, repo_url="https://github.com/x/y")
+
+    fs_dir = tmp_path / "repo_fs"
+    (fs_dir / "app").mkdir(parents=True)
+    (fs_dir / "src").mkdir(parents=True)
+    (fs_dir / "requirements.txt").write_text("fastapi\nsqlalchemy\npytest\n", encoding="utf-8")
+    (fs_dir / "package.json").write_text('{"dependencies":{"react":"19","vite":"6"}}', encoding="utf-8")
+    (fs_dir / "app" / "main.py").write_text("app = None\n", encoding="utf-8")
+    prof_fs = profile_repository(fs_dir)
+    assert prof_fs["detected_stack"] == "fullstack-py-node"
+    assert "FastAPI" in prof_fs["frameworks"] and "React" in prof_fs["frameworks"]
+
+    # 3. Domain Playbooks matcher
+    assert len(list_domain_playbooks()) == 5
+    d1, md1 = load_domain_playbook(product_type="Web App", description="Website thương mại điện tử bán hàng có giỏ hàng và checkout")
+    assert d1 == "ecommerce" and "Giỏ hàng" in md1
+    d2, md2 = load_domain_playbook(product_type="Web App", description="Hệ thống CRM quản lý khách hàng, phân quyền RBAC và dashboard kế toán")
+    assert d2 == "saas_crm" and "RBAC" in md2
+    d3, md3 = load_domain_playbook(product_type="Mobile App", description="Game luyện phát âm giọng nói dùng micro và ONNX", stack_id="flutter-mobile")
+    assert d3 == "realtime_media_mobile" and "Latency Budget" in md3
+
+    # 4. End-to-end API: Executive Overview + Company Lessons CRUD + 1-Click Client Handover ZIP + Profile Repo
+    runner = RoleLLMRunner(lambda role: {"id": f"c_{role}", "name": f"Conn-{role}", "provider": "cli_worker", "cli_tool": "codex" if role == "PM" else "agy", "model": "m1"})
+    client, store, eng = _make_app(tmp_path, runner)
+    created = client.post("/api/projects", json={"name": "ShopDemo", "product_type": "Web App", "description": "Cửa hàng bán sách online"}).json()
+    pid = created["project"]["id"]
+    store.save_artifact(pid, kind="requirement", stage_label="BA", owner_role="BA", title="SRS", data={"problem_statement": "Bán sách", "requirements": [{"id": "FR-01", "title": "Xem sách"}]}, status="approved")
+    eng.workspace_mgr.commit_direct(pid, [{"path": "main.py", "content": "print('hello')\n"}, {"path": "requirements.txt", "content": "fastapi\n"}], "init")
+    ev_dir = eng.workspace_mgr.project_dir(pid) / ".qa_evidence"
+    ev_dir.mkdir(parents=True, exist_ok=True)
+    (ev_dir / "01_home.png").write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 24)
+
+    # Profile repo API
+    pr_resp = client.post(f"/api/projects/{pid}/profile-repo")
+    assert pr_resp.status_code == 200
+    assert pr_resp.json()["profile"]["detected_stack"] == "python-fastapi"
+
+    # Company Lessons CRUD API
+    ls_resp = client.get("/api/company-lessons")
+    assert ls_resp.status_code == 200 and len(ls_resp.json()) >= 6
+    add_resp = client.post("/api/company-lessons", json={"title": "Luôn validate giá sản phẩm phía server", "rule": "Không tin tổng tiền gửi từ client", "stack": "python-fastapi", "category": "security"})
+    assert add_resp.status_code == 201
+    lid = add_resp.json()["id"]
+    assert client.patch(f"/api/company-lessons/{lid}", json={"active": False}).json()["active"] is False
+    assert client.delete(f"/api/company-lessons/{lid}").json()["deleted"] is True
+
+    # 1-Click Client Handover ZIP download
+    hz = client.get(f"/api/projects/{pid}/handover/download")
+    assert hz.status_code == 200
+    assert hz.headers["content-type"] == "application/zip"
+    with zipfile.ZipFile(io.BytesIO(hz.content), "r") as zf:
+        names = set(zf.namelist())
+        assert "HANDOVER_REPORT.md" in names
+        assert "docs/01_REQUIREMENT_SRS.md" in names
+        assert "qa_evidence/01_home.png" in names
+        assert "source_code/main.py" in names
+        assert not any(n.startswith("source_code/.git/") for n in names)
+
+    # Executive Overview API
+    ex = client.get("/api/executive/overview")
+    assert ex.status_code == 200
+    ex_data = ex.json()
+    assert ex_data["summary"]["total_projects"] >= 1
+    assert len(ex_data["org_roster"]) == 6
+    assert ex_data["cross_ai_pairs"]["Architect"]["cross_provider"] is True
+    assert any(p["id"] == pid and p["handover_url"].endswith("/handover/download") for p in ex_data["projects"])
+
+
+
 
 
 

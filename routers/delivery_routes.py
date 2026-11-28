@@ -183,6 +183,35 @@ def register_delivery_routes(
             headers={"Content-Disposition": f'attachment; filename="{slug}-source.zip"'},
         )
 
+    @router.get("/projects/{project_id}/handover/download")
+    def download_client_handover_pack(project_id: str):
+        from core.handover import build_client_handover_zip
+
+        proj = require_project(project_id)
+        ws_dir = engine.workspace_mgr.project_dir(project_id)
+        zip_bytes, fname = build_client_handover_zip(
+            project=proj,
+            artifacts=store.list_latest_artifacts(project_id),
+            jobs=store.list_jobs(project_id),
+            events=store.list_events(project_id, limit=250),
+            workspace_dir=ws_dir,
+        )
+        store.add_event(
+            project_id,
+            "User",
+            "handover.exported",
+            f"Đã xuất Gói Bàn Giao Khách Hàng `{fname}` ({round(len(zip_bytes)/1024, 1)} KB)",
+            {"filename": fname, "size_bytes": len(zip_bytes)},
+        )
+        return Response(
+            content=zip_bytes,
+            media_type="application/zip",
+            headers={
+                "Content-Disposition": f'attachment; filename="{fname}"',
+                "Cache-Control": "no-store",
+            },
+        )
+
 
     @router.get("/projects/{project_id}/events/stream")
     async def stream_events(project_id: str, request: Request, after_seq: int = 0):
