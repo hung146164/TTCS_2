@@ -580,6 +580,17 @@ def run_audit(config: dict[str, Any]) -> dict[str, Any]:
                 config=config,
             )
 
+            viewport_matrix_report = _run_resolution_matrix(
+                browser=browser,
+                base_url=base_url,
+                evidence_dir=evidence_dir,
+                screenshots=screenshots,
+                issues=issues,
+                config=config,
+                is_mobile_mode=is_mobile,
+                pages_report=pages_report,
+            )
+
             browser.close()
     finally:
         try:
@@ -611,6 +622,7 @@ def run_audit(config: dict[str, Any]) -> dict[str, Any]:
         "pages": pages_report,
         "screenshots": screenshots,
         "interactions": interactions_report,
+        "viewport_matrix": viewport_matrix_report,
         "console_errors": console_errors[:20],
         "failed_requests": failed_requests[:20],
     }
@@ -856,6 +868,276 @@ def _run_interactive_flows(
         "flows_passed": flows_passed,
         "runtime_errors": runtime_errors,
         "details": details[:12],
+    }
+
+
+_WEB_VIEWPORT_MATRIX: list[dict[str, Any]] = [
+    {"name": "mobile_sm", "label": "360×640", "width": 360, "height": 640, "dpr": 2, "touch": True},
+    {"name": "mobile", "label": "390×844", "width": 390, "height": 844, "dpr": 2, "touch": True},
+    {"name": "tablet", "label": "768×1024", "width": 768, "height": 1024, "dpr": 2, "touch": False},
+    {"name": "desktop", "label": "1440×900", "width": 1440, "height": 900, "dpr": 1, "touch": False},
+]
+
+
+def _inspect_viewport_matrix_dom(page: Any, *, is_touch: bool) -> dict[str, Any]:
+    """0-token DOM check for horizontal overflow, clipped text, tiny mobile tap targets, and blurry canvases."""
+    return page.evaluate(
+        """(isTouch) => {
+          const isFlutter = Boolean(
+            document.querySelector('flt-glass-pane, flutter-view') ||
+            document.querySelector('script[src*="flutter"]')
+          );
+          if (isFlutter) {
+            return { is_flutter: true };
+          }
+          const dpr = window.devicePixelRatio || 1;
+          const vw = window.innerWidth || 0;
+          const scrollW = document.documentElement ? document.documentElement.scrollWidth : 0;
+          const overflowPx = Math.max(0, Math.round(scrollW - vw));
+
+          const isVisible = (el) => {
+            const st = window.getComputedStyle(el);
+            if (!st || st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) === 0) return false;
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+          };
+
+          const clippedTexts = [];
+          const textSel = 'h1, h2, h3, h4, button, a, label, .btn, .card-title, [role="button"]';
+          for (const el of document.querySelectorAll(textSel)) {
+            if (!isVisible(el)) continue;
+            const txt = (el.innerText || el.textContent || '').trim();
+            if (!txt) continue;
+            const st = window.getComputedStyle(el);
+            const clipX = st.overflowX === 'hidden' || st.overflowX === 'clip';
+            const clipY = st.overflowY === 'hidden' || st.overflowY === 'clip';
+            if (!clipX && !clipY) continue;
+            const intentionalEllipsis = st.textOverflow === 'ellipsis' && st.whiteSpace === 'nowrap';
+            if (intentionalEllipsis && !clipY) continue;
+            const dx = el.scrollWidth - el.clientWidth;
+            const dy = el.scrollHeight - el.clientHeight;
+            if ((clipX && dx > 6 && !intentionalEllipsis) || (clipY && dy > 6)) {
+              clippedTexts.push({
+                tag: el.tagName.toLowerCase(),
+                text: txt.slice(0, 50),
+                dx: Math.round(dx),
+                dy: Math.round(dy),
+              });
+              if (clippedTexts.length >= 8) break;
+            }
+          }
+
+          const tinyTapTargets = [];
+          if (isTouch) {
+            const tapSel = 'button, a[href], input:not([type="hidden"]), select, [role="button"]';
+            for (const el of document.querySelectorAll(tapSel)) {
+              if (!isVisible(el)) continue;
+              if (el.disabled) continue;
+              // Skip inline prose links inside paragraphs
+              if (el.tagName === 'A' && el.closest('p, li') && window.getComputedStyle(el).display === 'inline') {
+                continue;
+              }
+              const r = el.getBoundingClientRect();
+              if (r.width < 32 || r.height < 28) {
+                const lbl = (el.getAttribute('aria-label') || el.innerText || el.getAttribute('name') || el.tagName).trim();
+                tinyTapTargets.push({
+                  tag: el.tagName.toLowerCase(),
+                  label: lbl.slice(0, 40),
+                  w: Math.round(r.width),
+                  h: Math.round(r.height),
+                });
+                if (tinyTapTargets.length >= 8) break;
+              }
+            }
+          }
+
+          const blurryCanvases = [];
+          if (dpr > 1) {
+            for (const c of document.querySelectorAll('canvas')) {
+              if (!isVisible(c)) continue;
+              const r = c.getBoundingClientRect();
+              if (r.width < 120 || r.height < 80) continue;
+              const ratioW = c.width / (r.width * dpr);
+              const ratioH = c.height / (r.height * dpr);
+              if (ratioW < 0.72 || ratioH < 0.72) {
+                blurryCanvases.push({
+                  id: c.id || 'canvas',
+                  css_w: Math.round(r.width),
+                  css_h: Math.round(r.height),
+                  backing_w: c.width,
+                  backing_h: c.height,
+                  dpr,
+                });
+                if (blurryCanvases.length >= 5) break;
+              }
+            }
+          }
+
+          return {
+            is_flutter: false,
+            viewport_w: vw,
+            scroll_w: Math.round(scrollW),
+            overflow_px: overflowPx,
+            clipped_texts: clippedTexts,
+            tiny_tap_targets: tinyTapTargets,
+            blurry_canvases: blurryCanvases,
+          };
+        }""",
+        is_touch,
+    )
+
+
+def _run_resolution_matrix(
+    *,
+    browser: Any,
+    base_url: str,
+    evidence_dir: Path,
+    screenshots: list[dict[str, str]],
+    issues: list[dict[str, Any]],
+    config: dict[str, Any],
+    is_mobile_mode: bool,
+    pages_report: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Run 0-token responsive Resolution Matrix (360/390/768/1440) for Web apps ONLY (strictly skipped for Flutter)."""
+    if is_mobile_mode or config.get("skip_viewport_matrix"):
+        return {"skipped": True, "reason": "flutter_or_mobile_viewport", "viewports": []}
+
+    # Double-check none of the crawled pages is a Flutter CanvasKit app
+    if any(p.get("is_flutter_canvaskit") for p in pages_report):
+        return {"skipped": True, "reason": "flutter_canvaskit_detected", "viewports": []}
+
+    route = "/"
+    results: list[dict[str, Any]] = []
+    total_issues = 0
+    captured_names = {s.get("filename") for s in screenshots}
+
+    for vp in _WEB_VIEWPORT_MATRIX:
+        vp_label = vp["label"]
+        vp_errors: list[str] = []
+        ctx = browser.new_context(
+            viewport={"width": vp["width"], "height": vp["height"]},
+            device_scale_factor=vp["dpr"],
+            has_touch=vp["touch"],
+        )
+        try:
+            p = ctx.new_page()
+            p.on("console", lambda msg: vp_errors.append(msg.text[:200]) if msg.type == "error" and "ERR_INTERNET_DISCONNECTED" not in msg.text else None)
+            p.on("pageerror", lambda exc: vp_errors.append(f"PageError: {exc}"[:200]))
+            p.goto(f"{base_url}{route}", wait_until="domcontentloaded", timeout=12000)
+            p.wait_for_timeout(450)
+            metrics = _inspect_viewport_matrix_dom(p, is_touch=vp["touch"])
+            if metrics.get("is_flutter"):
+                return {"skipped": True, "reason": "flutter_dom_detected", "viewports": []}
+
+            overflow_px = int(metrics.get("overflow_px") or 0)
+            clipped = list(metrics.get("clipped_texts") or [])
+            tiny_taps = list(metrics.get("tiny_tap_targets") or [])
+            blurry = list(metrics.get("blurry_canvases") or [])
+
+            vp_issue_count = 0
+            if overflow_px > 4:
+                vp_issue_count += 1
+                issues.append(
+                    {
+                        "severity": "high" if overflow_px > 16 else "medium",
+                        "kind": "viewport_overflow",
+                        "route": f"{route} [{vp_label}]",
+                        "title": f"Tràn ngang +{overflow_px}px ở viewport {vp_label}",
+                        "detail": f"scrollWidth={metrics.get('scroll_w')}px > innerWidth={metrics.get('viewport_w')}px tại độ phân giải {vp_label}.",
+                    }
+                )
+            if clipped:
+                vp_issue_count += 1
+                sample = ", ".join(f"{c['tag']}:'{c['text']}'" for c in clipped[:3])
+                issues.append(
+                    {
+                        "severity": "high" if len(clipped) >= 3 else "medium",
+                        "kind": "clipped_text",
+                        "route": f"{route} [{vp_label}]",
+                        "title": f"Cắt chữ (clipped text) trên {len(clipped)} phần tử ở {vp_label}",
+                        "detail": f"Các phần tử bị cắt chữ: {sample}",
+                    }
+                )
+            if tiny_taps:
+                vp_issue_count += 1
+                sample = ", ".join(f"{t['label']}({t['w']}×{t['h']}px)" for t in tiny_taps[:3])
+                issues.append(
+                    {
+                        "severity": "medium",
+                        "kind": "tiny_tap_target",
+                        "route": f"{route} [{vp_label}]",
+                        "title": f"{len(tiny_taps)} nút bấm quá nhỏ trên mobile ({vp_label})",
+                        "detail": f"Cần tối thiểu ~32×28px cho thao tác chạm: {sample}",
+                    }
+                )
+            if blurry:
+                vp_issue_count += 1
+                sample = ", ".join(f"{b['id']}({b['backing_w']}×{b['backing_h']} @DPR {b['dpr']})" for b in blurry[:2])
+                issues.append(
+                    {
+                        "severity": "medium",
+                        "kind": "blurry_canvas",
+                        "route": f"{route} [{vp_label}]",
+                        "title": f"Canvas bị mờ do thiếu scale DPR ở {vp_label}",
+                        "detail": f"Canvas chưa nhân theo devicePixelRatio: {sample}",
+                    }
+                )
+            if vp_errors:
+                vp_issue_count += 1
+                issues.append(
+                    {
+                        "severity": "high",
+                        "kind": "viewport_console_error",
+                        "route": f"{route} [{vp_label}]",
+                        "title": f"Lỗi JS console ở viewport {vp_label}",
+                        "detail": "; ".join(vp_errors[:3]),
+                    }
+                )
+
+            shot_file = ""
+            if vp["name"] in ("mobile", "tablet") or vp_issue_count > 0:
+                fname = f"matrix_{vp['width']}x{vp['height']}.png"
+                if fname not in captured_names:
+                    try:
+                        p.screenshot(path=str(evidence_dir / fname), full_page=False)
+                        screenshots.append({"filename": fname, "route": f"{route} [{vp_label}]", "status": "matrix"})
+                        captured_names.add(fname)
+                        shot_file = fname
+                    except Exception:
+                        pass
+
+            total_issues += vp_issue_count
+            results.append(
+                {
+                    "name": vp["name"],
+                    "label": vp_label,
+                    "width": vp["width"],
+                    "height": vp["height"],
+                    "dpr": vp["dpr"],
+                    "ok": vp_issue_count == 0,
+                    "overflow_px": overflow_px,
+                    "clipped_count": len(clipped),
+                    "tiny_tap_count": len(tiny_taps),
+                    "blurry_canvas_count": len(blurry),
+                    "console_error_count": len(vp_errors),
+                    "screenshot": shot_file,
+                }
+            )
+        except Exception as exc:
+            results.append({"name": vp["name"], "label": vp_label, "ok": False, "error": str(exc)[:180]})
+        finally:
+            try:
+                ctx.close()
+            except Exception:
+                pass
+
+    return {
+        "skipped": False,
+        "route": route,
+        "viewports_checked": len(results),
+        "viewports_passed": sum(1 for r in results if r.get("ok")),
+        "total_issues": total_issues,
+        "viewports": results,
     }
 
 
