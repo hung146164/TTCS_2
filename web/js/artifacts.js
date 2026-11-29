@@ -382,10 +382,38 @@ function renderDeploymentManifestView(data, projId) {
   const prev = data.preview || {};
   const apk = data.apk || {};
   const ci = data.ci_build || null;
+  const aqa = data.android_qa || null;
   const ghCfg = aiState?.github_ci || {};
   const ghReady = Boolean(ghCfg.configured);
   const managerUrl = (aiState?.manager_url || 'http://127.0.0.1:8060/').replace(/\/+$/, '') + '/#github-ci';
   const isFlutter = data.runtime_stack === 'flutter-mobile' || Boolean(apk.available) || Boolean(data.flutter_build) || Boolean(ci);
+  const aqaShots = (aqa?.screenshots || []).map((rel) => rel.split('/').pop()).filter(Boolean);
+  const aqaCardHtml = aqa ? `
+    <div class="card-surface" style="padding:14px;margin-bottom:14px;border-left:3px solid ${aqa.passed ? 'var(--ok)' : 'var(--danger)'}">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px">
+        <strong>🤖 Android Device QA (${esc(aqa.device_model || aqa.target || 'ADB')} · Android ${esc(aqa.android_version || '—')})</strong>
+        <span class="tag ${aqa.passed ? 'ok' : 'err'}">${aqa.passed ? 'PASS · 0 Crash' : `FAIL · ${(aqa.crashes || []).length} Crash`}</span>
+      </div>
+      <p style="margin:0 0 8px;font-size:12.5px;color:var(--ink-secondary)">${esc(aqa.summary || '')}</p>
+      <div style="display:flex;gap:10px;flex-wrap:wrap;font-size:11.5px;color:var(--ink-muted);margin-bottom:${aqaShots.length ? '10px' : '0'}">
+        <span>Package: <code>${esc(aqa.package_name || '—')}</code></span>
+        <span>ABIs: <code>${esc((aqa.device_abis || []).join(', ') || '—')}</code></span>
+        <span>UI Nodes: <strong>${esc(aqa.ui_nodes_count ?? 0)}</strong></span>
+        ${(aqa.tapped_actions || []).length ? `<span>Đã bấm: ${aqa.tapped_actions.map((t) => `<code>${esc(t.label)}</code>`).join(', ')}</span>` : ''}
+      </div>
+      ${aqaShots.length ? `
+        <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(160px,1fr));gap:10px;margin-top:8px">
+          ${aqaShots.map((fname) => `
+            <a href="/api/projects/${esc(projId)}/qa-evidence/${encodeURIComponent(fname)}" target="_blank" rel="noopener" style="display:block;border:1px solid var(--border);border-radius:8px;overflow:hidden;text-decoration:none">
+              <img src="/api/projects/${esc(projId)}/qa-evidence/${encodeURIComponent(fname)}?t=${Date.now()}" alt="${esc(fname)}" style="width:100%;height:auto;display:block">
+              <div style="padding:4px 8px;font-size:11px;color:var(--ink-secondary);background:var(--surface-2)">${esc(fname)}</div>
+            </a>
+          `).join('')}
+        </div>` : ''}
+      ${(aqa.crashes || []).length ? `<pre class="code-view" style="margin-top:10px;max-height:180px;color:#fecaca">${esc(aqa.crashes.map((c) => `[${c.kind}] ${c.summary}\n${c.snippet}`).join('\n\n'))}</pre>` : ''}
+      ${aqa.logcat_tail ? `<details style="margin-top:8px"><summary style="cursor:pointer;font-size:12px;color:var(--ink-secondary)">Xem logcat Android (${esc(aqa.duration_s)}s)</summary><pre class="code-view" style="margin-top:6px;max-height:200px">${esc(aqa.logcat_tail)}</pre></details>` : ''}
+    </div>
+  ` : '';
   const url = prev.url || '';
   const running = Boolean(prev.running);
   const apkTime = apk.built_at ? ` · ${fmtTime(apk.built_at)}` : '';
@@ -414,6 +442,7 @@ function renderDeploymentManifestView(data, projId) {
           : `<a class="btn sm" href="${esc(managerUrl)}" target="_blank" rel="noopener" title="Nhập GitHub PAT 1 lần tại Manager để build APK trên cloud">☁️ Cài GitHub CI Build APK ↗</a>`
         ) : ''}
         ${isFlutter ? `<button class="btn sm" type="button" id="flutterRebuildApkBtn">📱 Build APK (Local)</button>` : ''}
+        ${apk.available ? `<button class="btn sm" type="button" id="androidDeviceQaBtn" title="Cài APK lên Docker Android Emulator (hoặc điện thoại ADB Wi-Fi), bấm UI, chụp màn hình thật &amp; kiểm tra logcat">🤖 Chạy Android Device QA</button>` : ''}
         <button class="btn sm" type="button" id="previewStartBtn">Khởi động / Chạy lại</button>
         <button class="btn sm ghost-danger" type="button" id="previewStopBtn">Dừng container</button>
         <button class="btn sm ghost" type="button" id="previewRefreshBtn">Làm mới Logs</button>
@@ -423,6 +452,7 @@ function renderDeploymentManifestView(data, projId) {
       ${ci?.logs ? `<details style="margin-top:10px"><summary style="cursor:pointer;font-size:12px;color:var(--ink-secondary)">Xem log GitHub Actions CI (${ci.ok ? 'PASS' : 'FAIL'} · ${esc(ci.duration_s)}s)</summary><pre class="code-view" style="margin-top:6px;max-height:220px">${esc(ci.logs)}</pre></details>` : ''}
       ${data.flutter_build?.logs ? `<details style="margin-top:10px"><summary style="cursor:pointer;font-size:12px;color:var(--ink-secondary)">Xem log biên dịch Flutter Local (${data.flutter_build.ok ? 'PASS' : 'FAIL'} · ${esc(data.flutter_build.duration_s)}s)</summary><pre class="code-view" style="margin-top:6px;max-height:220px">${esc(data.flutter_build.logs)}</pre></details>` : ''}
     </div>
+    ${aqaCardHtml}
     <p style="margin:0 0 14px;font-size:13.5px;color:var(--ink-secondary)">${esc(data.summary || '')}</p>
     ${(data.run_instructions || []).length ? `
       <div class="section-block">
@@ -607,6 +637,21 @@ async function renderArtifacts() {
           switchTab('workspace');
         } catch (err) { toast(err.message); }
         finally { if (btn) { btn.disabled = false; btn.textContent = '📱 Build APK (Local)'; } }
+      });
+      $('#androidDeviceQaBtn')?.addEventListener('click', async () => {
+        const btn = $('#androidDeviceQaBtn');
+        if (btn) { btn.disabled = true; btn.textContent = '🤖 Đang cài APK & chạy ADB QA…'; }
+        try {
+          toast('🤖 Đang cài APK lên Android Emulator / ADB và chụp ảnh màn hình thật (~20–40s)…');
+          const r = await api(`projects/${snapshot.project.id}/android-qa/run`, {
+            method: 'POST',
+            body: JSON.stringify({ max_taps: 2 }),
+          });
+          await loadProjectSnapshot(snapshot.project.id, false);
+          renderArtifacts();
+          toast(r.passed ? `✅ Android Device QA PASS (${r.screenshots?.length || 0} ảnh · 0 crash)!` : `⚠️ ${r.summary || 'Android Device QA chưa đạt'}`);
+        } catch (err) { toast(err.message); }
+        finally { if (btn) { btn.disabled = false; btn.textContent = '🤖 Chạy Android Device QA'; } }
       });
       $('#previewStartBtn')?.addEventListener('click', async () => {
         try {

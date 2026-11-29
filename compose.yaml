@@ -26,9 +26,12 @@ services:
       SANDBOX_WORKSPACE_VOLUME: ai-orchestrator-workspaces
       SANDBOX_IMAGE: ai-orchestrator-sandbox:latest
       CLI_WORKER_REQUIRED: "1"
+      ANDROID_ADB_TARGET: ${ANDROID_ADB_TARGET:-android-emulator:5556}
+      ADB_VENDOR_KEYS: /adb-keys/adbkey
     volumes:
       - app-data:/app/data
       - workspaces-data:/app/data/workspaces
+      - adb-keys:/adb-keys:ro
     networks: [default, docker-control]
     depends_on:
       postgres:
@@ -132,6 +135,22 @@ services:
       dockerfile: docker/sandbox-flutter.Dockerfile
     image: ai-orchestrator-sandbox-flutter:latest
 
+  android-emulator:
+    profiles: [android-qa]
+    build:
+      context: .
+      dockerfile: docker/android-emulator.Dockerfile
+    image: ai-orchestrator-android-emulator:latest
+    devices:
+      - /dev/kvm:/dev/kvm
+    environment:
+      EMULATOR_MEMORY_MB: ${EMULATOR_MEMORY_MB:-2048}
+      EMULATOR_CORES: ${EMULATOR_CORES:-3}
+    volumes:
+      - adb-keys:/adb-keys
+    networks: [default]
+    restart: unless-stopped
+
 volumes:
   pg-data:
   manager-data:
@@ -140,6 +159,7 @@ volumes:
     name: ai-orchestrator-workspaces
   flutter-cache:
     name: ai-orchestrator-flutter-cache
+  adb-keys:
   codex-auth:
   antigravity-auth:
 networks:

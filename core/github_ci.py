@@ -238,7 +238,12 @@ def test_github_ci_connection(repo: str, token: str) -> dict[str, Any]:
         return {"ok": False, "status": "error", "detail": f"Lỗi mạng khi gọi GitHub API: {type(exc).__name__}: {exc}"}
 
 
-def build_flutter_ci_workflow_yaml(*, build_mode: str = "release", artifact_basename: str = "app") -> str:
+def build_flutter_ci_workflow_yaml(
+    *,
+    build_mode: str = "release",
+    artifact_basename: str = "app",
+    build_seq: int = 0,
+) -> str:
     """Generate a fast cached GitHub Actions workflow that compiles an arm64 Flutter APK."""
     mode = "debug" if build_mode == "debug" else "release"
     safe_base = re.sub(r"[^a-zA-Z0-9_-]+", "-", artifact_basename or "app").strip("-").lower() or "app"
@@ -247,7 +252,9 @@ def build_flutter_ci_workflow_yaml(*, build_mode: str = "release", artifact_base
         if mode == "debug"
         else "build/app/outputs/flutter-apk/app-release.apk"
     )
-    out_name = f"{safe_base}-{mode}.apk"
+    ver_tag = f"-v{build_seq}" if build_seq > 0 else ""
+    out_name = f"{safe_base}{ver_tag}-{mode}.apk"
+    version_flags = f" --build-number={build_seq} --build-name=1.0.{build_seq}" if build_seq > 0 else ""
     return f"""name: AI Orchestrator Flutter APK
 
 on:
@@ -295,7 +302,7 @@ jobs:
 
       - name: Build Android APK ({mode} · arm64)
         run: |
-          flutter build apk --{mode} --target-platform android-arm64
+          flutter build apk --{mode} --target-platform android-arm64{version_flags}
           mkdir -p dist
           cp -f {apk_src} dist/{out_name}
           ls -lh dist/{out_name}
@@ -338,6 +345,63 @@ def _copy_workspace_snapshot(src_dir: Path, dst_dir: Path) -> int:
     return copied
 
 
+def _apply_android_build_suffix(stage_dir: Path, build_seq: int) -> dict[str, str]:
+    """Append incrementing `.v<N>` to Android applicationId & `(v<N>)` to launcher label in CI staging snapshot.
+
+    Keeps `namespace` untouched so Kotlin package / MainActivity / MethodChannels stay intact,
+    while allowing multiple APK builds to install side-by-side on the same Android device.
+    """
+    info: dict[str, str] = {"application_id": "", "app_label": ""}
+    if build_seq <= 0:
+        return info
+
+    suffix = f".v{build_seq}"
+    for gradle_rel in ("android/app/build.gradle.kts", "android/app/build.gradle"):
+        gpath = stage_dir / gradle_rel
+        if not gpath.is_file():
+            continue
+        raw = gpath.read_text(encoding="utf-8", errors="ignore")
+
+        def _repl_app_id(m: re.Match[str]) -> str:
+            prefix, quote, cur_id = m.group(1), m.group(2), m.group(3)
+            base_id = re.sub(r"\.v\d+$", "", cur_id)
+            new_id = f"{base_id}{suffix}"
+            info["application_id"] = new_id
+            return f"{prefix}{quote}{new_id}{quote}"
+
+        updated, count = re.subn(
+            r'(\bapplicationId\s*(?:=\s*|\s+))(["\'])([^"\']+)\2',
+            _repl_app_id,
+            raw,
+            count=1,
+        )
+        if count > 0:
+            gpath.write_text(updated, encoding="utf-8")
+        break
+
+    manifest_path = stage_dir / "android/app/src/main/AndroidManifest.xml"
+    if manifest_path.is_file():
+        mraw = manifest_path.read_text(encoding="utf-8", errors="ignore")
+
+        def _repl_label(m: re.Match[str]) -> str:
+            prefix, quote, cur_lbl = m.group(1), m.group(2), m.group(3)
+            base_lbl = re.sub(r"\s*\(v\d+\)\s*$", "", cur_lbl).strip()
+            new_lbl = f"{base_lbl} (v{build_seq})" if base_lbl else f"App (v{build_seq})"
+            info["app_label"] = new_lbl
+            return f"{prefix}{quote}{new_lbl}{quote}"
+
+        mupdated, mcount = re.subn(
+            r'(android:label=)(["\'])([^"\']+)\2',
+            _repl_label,
+            mraw,
+            count=1,
+        )
+        if mcount > 0:
+            manifest_path.write_text(mupdated, encoding="utf-8")
+
+    return info
+
+
 def _git_push_snapshot(
     *,
     workspace_dir: Path,
@@ -346,6 +410,7 @@ def _git_push_snapshot(
     branch: str,
     project_name: str,
     build_mode: str,
+    build_seq: int = 0,
 ) -> dict[str, Any]:
     """Create an isolated 1-commit snapshot with the CI workflow and push via ephemeral HTTP header (no token stored on disk)."""
     norm_repo = normalize_github_repo(repo)
@@ -361,10 +426,16 @@ def _git_push_snapshot(
         if not (stage / "android").exists():
             raise RuntimeError("Workspace chưa có thư mục `android/` — hãy đảm bảo Flutter template đã được scaffold.")
 
+        suffix_info = _apply_android_build_suffix(stage, build_seq)
+
         wf_dir = stage / ".github" / "workflows"
         wf_dir.mkdir(parents=True, exist_ok=True)
         (wf_dir / "build-apk.yml").write_text(
-            build_flutter_ci_workflow_yaml(build_mode=build_mode, artifact_basename=project_name or "app"),
+            build_flutter_ci_workflow_yaml(
+                build_mode=build_mode,
+                artifact_basename=project_name or "app",
+                build_seq=build_seq,
+            ),
             encoding="utf-8",
         )
 
@@ -402,7 +473,15 @@ def _git_push_snapshot(
             ],
             redact=True,
         )
-        return {"commit_sha": commit_sha, "branch": branch, "files_pushed": file_count, "repo": norm_repo}
+        return {
+            "commit_sha": commit_sha,
+            "branch": branch,
+            "files_pushed": file_count,
+            "repo": norm_repo,
+            "build_seq": build_seq,
+            "application_id": suffix_info.get("application_id", ""),
+            "app_label": suffix_info.get("app_label", ""),
+        }
 
 
 def run_github_ci_apk_build(
@@ -413,6 +492,7 @@ def run_github_ci_apk_build(
     repo: str,
     token: str,
     build_mode: str = "release",
+    build_seq: int = 0,
     timeout_seconds: int = 720,
     on_progress: Callable[[str, dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
@@ -438,11 +518,15 @@ def run_github_ci_apk_build(
         branch=branch,
         project_name=project_name,
         build_mode=mode,
+        build_seq=build_seq,
     )
     commit_sha = pushed["commit_sha"]
+    app_id = pushed.get("application_id") or ""
+    app_label = pushed.get("app_label") or ""
+    suffix_note = f" · `{app_id}`" if app_id else ""
     _emit(
-        f"2/4 Đã đẩy {pushed['files_pushed']} tệp (commit `{commit_sha[:8]}`) — đang chờ GitHub Actions khởi chạy…",
-        {"commit_sha": commit_sha, "branch": branch},
+        f"2/4 Đã đẩy {pushed['files_pushed']} tệp (commit `{commit_sha[:8]}`{suffix_note}) — đang chờ GitHub Actions khởi chạy…",
+        {"commit_sha": commit_sha, "branch": branch, "application_id": app_id, "build_seq": build_seq},
     )
 
     headers = _gh_headers(token)
@@ -591,6 +675,9 @@ def run_github_ci_apk_build(
         meta = {
             "source": "github_ci",
             "build_mode": mode,
+            "build_seq": build_seq,
+            "application_id": app_id,
+            "app_label": app_label,
             "filename": out_filename,
             "original_filename": extracted_name,
             "size_bytes": size_bytes,
@@ -608,6 +695,9 @@ def run_github_ci_apk_build(
             "ok": True,
             "source": "github_ci",
             "build_mode": mode,
+            "build_seq": build_seq,
+            "application_id": app_id,
+            "app_label": app_label,
             "repo": norm_repo,
             "branch": branch,
             "commit_sha": commit_sha,
@@ -617,5 +707,5 @@ def run_github_ci_apk_build(
             "size_bytes": size_bytes,
             "size_mb": size_mb,
             "duration_s": round(time.monotonic() - started, 1),
-            "logs": f"✓ GitHub Actions ({norm_repo}) build xong {out_filename} ({size_mb} MB) trong {round(time.monotonic() - started, 1)}s.\nRun: {run_url}",
+            "logs": f"✓ GitHub Actions ({norm_repo}) build xong {out_filename} ({size_mb} MB{f' · {app_id}' if app_id else ''}) trong {round(time.monotonic() - started, 1)}s.\nRun: {run_url}",
         }

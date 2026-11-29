@@ -11,6 +11,7 @@ import json
 import time
 from typing import Any
 
+from ..android_qa import check_android_device_status, run_android_device_qa
 from ..contracts import DeployResponseEnvelope
 from ..deploy_templates import build_deterministic_deploy_envelope
 from ..docker_sandbox import deterministic_preview_port
@@ -327,6 +328,10 @@ class DeployStageMixin:
         payload = job.get("payload_json") or {}
         build_mode = payload.get("build_mode") or cfg.get("build_mode") or "release"
         ws_dir = self.workspace_mgr.project_dir(project_id)
+        build_seq = max(
+            1,
+            sum(1 for j in self.store.list_jobs(project_id) if str(j.get("task_id", "")).startswith("CI-APK")),
+        )
 
         def _on_prog(msg: str, extra: dict[str, Any]) -> None:
             detail = f"Run URL: {extra['run_url']}" if extra.get("run_url") else ""
@@ -340,6 +345,7 @@ class DeployStageMixin:
             repo=cfg["repo"],
             token=cfg["token"],
             build_mode=build_mode,
+            build_seq=build_seq,
             timeout_seconds=720,
             on_progress=_on_prog,
         )
@@ -350,24 +356,71 @@ class DeployStageMixin:
         if not res.get("ok"):
             raise RuntimeError(res.get("logs") or "GitHub Actions build APK thất bại.")
 
+        # Optional automatic Android Emulator / ADB Device QA if an emulator/device is online
+        android_qa_res: dict[str, Any] | None = None
+        if apk_info.get("available"):
+            try:
+                adb_st = await asyncio.to_thread(check_android_device_status)
+                if adb_st.get("available") and adb_st.get("booted"):
+                    self._emit_progress(
+                        project_id,
+                        job,
+                        f"5/5 Đang tự động chạy Android Device QA trên `{adb_st.get('model')}` (`{adb_st.get('target')}`)…",
+                    )
+                    apk_path = ws_dir / ".artifacts" / str(apk_info["filename"])
+                    apk_meta_path = ws_dir / ".artifacts" / "apk_meta.json"
+                    ev_dir = ws_dir / ".qa_evidence"
+                    android_qa_res = await asyncio.to_thread(
+                        run_android_device_qa,
+                        apk_path,
+                        ev_dir,
+                        apk_meta_path=apk_meta_path,
+                    )
+                    dep = self.store.get_latest_artifact(project_id, "deployment_manifest")
+                    if dep:
+                        ddata = dict(dep.get("data_json") or {})
+                        ddata["android_qa"] = android_qa_res
+                        dval = dict(dep.get("validation_json") or {})
+                        dval["android_qa_ok"] = bool(android_qa_res.get("passed"))
+                        self.store.save_artifact(
+                            project_id,
+                            kind="deployment_manifest",
+                            title=dep.get("title") or "Deployment Manifest · Bàn giao & Chạy thử",
+                            stage_label=dep.get("stage_label") or "Giai đoạn 5",
+                            owner_role=dep.get("owner_role") or "Deploy",
+                            status=dep.get("status") or "approved",
+                            data=ddata,
+                            diagrams=dep.get("diagrams_json") or [],
+                            validation=dval,
+                            created_by="Deploy (GitHub Actions CI + Android QA)",
+                        )
+            except Exception:
+                android_qa_res = None
+
         if not self.store.verify_job_lease(job["id"], job.get("lease_token")):
             return
+        app_id_txt = f" · `{res['application_id']}`" if res.get("application_id") else ""
+        qa_line = ""
+        if android_qa_res:
+            qa_icon = "✅" if android_qa_res.get("passed") else "⚠️"
+            qa_line = f"\n- {qa_icon} **Android Device QA:** {android_qa_res.get('summary')}"
         self.store.add_message(
             project_id,
             sender="pm",
             role="PM",
             content=(
-                f"☁️ **GitHub Actions CI** (`{res.get('repo')}`) đã build xong Android APK (**`{apk_info['filename']}` · {apk_info['size_mb']} MB**) trong **{elapsed}s**!\n\n"
+                f"☁️ **GitHub Actions CI** (`{res.get('repo')}`) đã build xong Android APK (**`{apk_info['filename']}` · {apk_info['size_mb']} MB{app_id_txt}**) trong **{elapsed}s**!\n\n"
+                f"- Bản **v{build_seq}** cài song song độc lập trên cùng điện thoại (không ghi đè bản cũ).{qa_line}\n"
                 f"- Tải trực tiếp (hoặc quét mã QR cài lên điện thoại) tại Tab **Hồ sơ → Deployment Manifest**.\n"
                 f"- Link GitHub Run: {res.get('run_url') or '—'}"
             ),
-            actions=[f"github_ci.apk({apk_info['size_mb']}MB · {elapsed}s)"],
+            actions=[f"github_ci.apk(v{build_seq} · {apk_info['size_mb']}MB · {elapsed}s)"],
         )
         self.store.complete_job(
             job["id"],
             worker_name="GitHub Actions CI",
             model_used=cfg["repo"],
-            result={"ci_build": res, "apk": apk_info, "duration_s": elapsed},
+            result={"ci_build": res, "apk": apk_info, "android_qa": android_qa_res, "duration_s": elapsed},
             metrics={"duration_s": elapsed, "source": "github_ci"},
             lease_token=job.get("lease_token"),
         )

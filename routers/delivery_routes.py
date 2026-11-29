@@ -14,6 +14,7 @@ from typing import Any, Callable
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import Response, StreamingResponse
 
+from core.android_qa import check_android_device_status, run_android_device_qa, select_compatible_apk
 from core.db import CoreStore
 from core.engine import OrchestrationEngine
 from core.runtime_stacks import get_runtime_stack
@@ -139,6 +140,84 @@ def register_delivery_routes(
         )
         engine.notify()
         return {"queued": True, "job": job, "repo": pub["repo"], "build_mode": eff_mode}
+
+    @router.get("/android-qa/status")
+    def android_qa_status(target: str = ""):
+        return check_android_device_status(target or None)
+
+    @router.post("/projects/{project_id}/android-qa/run")
+    async def run_project_android_qa(project_id: str, request: Request):
+        require_project(project_id)
+        body: dict[str, Any] = {}
+        try:
+            raw = await request.body()
+            if raw.strip():
+                body = json.loads(raw.decode("utf-8"))
+        except Exception:
+            body = {}
+        target = str(body.get("target") or "").strip() or None
+        max_taps = max(0, min(4, int(body.get("max_taps", 2) or 2)))
+
+        apk_info = engine.workspace_mgr.get_apk_info(project_id)
+        if not apk_info.get("available"):
+            raise HTTPException(404, "Dự án chưa có file Android `.apk` nào để kiểm thử. Hãy build APK trước.")
+
+        ws_dir = engine.workspace_mgr.project_dir(project_id)
+        artifacts_dir = ws_dir / ".artifacts"
+        preferred_apk = artifacts_dir / str(apk_info["filename"])
+        dev_st = await asyncio.to_thread(check_android_device_status, target)
+        apk_path, apk_meta_path = select_compatible_apk(
+            artifacts_dir,
+            list(dev_st.get("abis") or []),
+            preferred_apk=preferred_apk,
+        )
+        if not apk_path:
+            raise HTTPException(404, "Không tìm thấy tệp `.apk` trong `.artifacts/`.")
+        ev_dir = ws_dir / ".qa_evidence"
+
+        res = await asyncio.to_thread(
+            run_android_device_qa,
+            apk_path,
+            ev_dir,
+            apk_meta_path=apk_meta_path,
+            target=target,
+            max_taps=max_taps,
+        )
+
+        # Persist result into latest deployment_manifest artifact
+        dep = store.get_latest_artifact(project_id, "deployment_manifest")
+        if dep:
+            data = dict(dep.get("data_json") or {})
+            data["android_qa"] = res
+            val = dict(dep.get("validation_json") or {})
+            val["android_qa_ok"] = bool(res.get("passed"))
+            store.save_artifact(
+                project_id,
+                kind="deployment_manifest",
+                title=dep.get("title") or "Deployment Manifest · Bàn giao & Chạy thử",
+                stage_label=dep.get("stage_label") or "Giai đoạn 5",
+                owner_role=dep.get("owner_role") or "Deploy",
+                status=dep.get("status") or "approved",
+                data=data,
+                diagrams=dep.get("diagrams_json") or [],
+                validation=val,
+                created_by="QA (Android Device ADB)",
+            )
+
+        store.add_event(
+            project_id,
+            "QA",
+            "android_qa.completed",
+            str(res.get("summary") or "Hoàn tất Android Device QA"),
+            {
+                "passed": bool(res.get("passed")),
+                "target": res.get("target"),
+                "package_name": res.get("package_name"),
+                "screenshots": res.get("screenshots") or [],
+                "crash_count": len(res.get("crashes") or []),
+            },
+        )
+        return res
 
     @router.get("/projects/{project_id}/qa-evidence/{filename}")
     def get_qa_evidence(project_id: str, filename: str):
