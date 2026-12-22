@@ -139,8 +139,11 @@ docker compose up -d --build web
 # Tắt sạch toàn bộ (gồm cả CLI worker và container Preview đang chạy)
 bash scripts/stop-all.sh
 
-# Chạy toàn bộ bộ Unit Test tự động (94+ test cases)
+# Chạy toàn bộ bộ Unit Test tự động (70+ test cases)
 .venv/bin/python -m pytest -q
+
+# Chạy Bot kiểm tra giao diện Web 0-token (Playwright trong Docker — quét 40 màn hình, modal & Mermaid)
+bash scripts/ui_audit.sh
 
 # Chạy Audio-in-the-Loop QA trên file Android APK nhúng Sherpa-ONNX
 python3 scripts/audio_qa_benchmark.py --apk /path/to/app-release.apk

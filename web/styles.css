@@ -1184,7 +1184,7 @@ code, pre { font-family: var(--font-mono); }
   color: var(--ink-secondary);
   margin: 12px 0;
 }
-.field input, .field select, .field textarea {
+.field input:not([type="checkbox"]):not([type="radio"]), .field select, .field textarea {
   width: 100%;
   padding: 8px 10px;
   border: 1px solid var(--border-strong);
@@ -1193,7 +1193,16 @@ code, pre { font-family: var(--font-mono); }
   font-weight: 400;
   color: var(--ink);
 }
-.field input:focus, .field select:focus, .field textarea:focus {
+.field input[type="checkbox"], .field input[type="radio"] {
+  width: 16px;
+  height: 16px;
+  min-width: 16px;
+  padding: 0;
+  flex: 0 0 auto;
+  accent-color: var(--brand);
+  cursor: pointer;
+}
+.field input:not([type="checkbox"]):not([type="radio"]):focus, .field select:focus, .field textarea:focus {
   outline: none;
   border-color: var(--ink);
 }
@@ -2290,4 +2299,16 @@ dialog footer { display: flex; justify-content: flex-end; gap: 8px; margin-top: 
   flex-direction: column;
   gap: 8px;
 }
+
+/* Global anti-horizontal-overflow guard (artifacts, wide tables, code blocks, dialogs) */
+html, body { overflow-x: clip; }
+.app-shell, .main-area, .tab-view, .artifacts-split, .artifacts-split > *, .page-pad, .section-block, .mermaid-box {
+  min-width: 0;
+  max-width: 100%;
+}
+.section-block { overflow-x: auto; }
+.code-view { max-width: 100%; overflow-x: auto; box-sizing: border-box; }
+.mermaid-stage { max-width: 100%; overflow-x: auto; }
+dialog { max-width: min(92vw, 620px); overflow-x: hidden; }
+dialog.wide { max-width: min(94vw, 960px); }
 

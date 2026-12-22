@@ -65,6 +65,7 @@ let removingBusy = false;
 if (window.mermaid) {
   mermaid.initialize({
     startOnLoad: false,
+    suppressErrorRendering: true,
     securityLevel: 'strict',
     theme: 'base',
     flowchart: { curve: 'basis', nodeSpacing: 42, rankSpacing: 52, padding: 14, useMaxWidth: true },

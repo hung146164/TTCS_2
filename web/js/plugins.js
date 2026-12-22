@@ -21,8 +21,8 @@ function renderNewProjectPluginsPicker() {
   wrap.innerHTML = installedPlugins.map((p) => {
     const match = p.stack === selStack || p.stack === 'general';
     return `
-      <label style="display:flex;align-items:flex-start;gap:8px;padding:8px 10px;border:1px solid var(--border);border-radius:8px;background:${match ? '#fafaf8' : '#f8f8f8'};opacity:${match ? '1' : '0.68'};cursor:pointer;font-size:12px">
-        <input type="checkbox" data-new-proj-plugin="${esc(p.id)}" style="margin-top:2px" />
+      <label style="display:flex;align-items:flex-start;gap:10px;padding:9px 11px;border:1px solid var(--border);border-radius:8px;background:${match ? '#fafaf8' : '#f8f8f8'};opacity:${match ? '1' : '0.68'};cursor:pointer;font-size:12px;width:100%;box-sizing:border-box">
+        <input type="checkbox" data-new-proj-plugin="${esc(p.id)}" style="margin-top:2px;width:16px;height:16px;flex:0 0 auto" />
         <div style="flex:1;min-width:0">
           <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
             <strong>${esc(p.name)}</strong>
