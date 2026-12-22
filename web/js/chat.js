@@ -94,15 +94,30 @@ $('#savePolicyBtn')?.addEventListener('click', async () => {
 
 function renderEvidenceList() {
   const list = snapshot?.evidence || [];
-  $('#evidenceList').innerHTML = list.map((ev) => `
-    <div class="evidence-row">
-      <div style="display:flex;justify-content:space-between;gap:8px;align-items:baseline">
-        <strong>${esc(ev.code)} · ${esc(ev.title)}</strong>
-        <span class="muted">${esc(fmtTime(ev.created_at))}</span>
-      </div>
-      <p>${esc(ev.content.slice(0, 260))}${ev.content.length > 260 ? '…' : ''}</p>
-    </div>
-  `).join('') || '<div class="muted">Chưa có bằng chứng đầu vào.</div>';
+  const projDescNorm = String(snapshot?.project?.description || '').trim().replace(/\s+/g, ' ');
+  $('#evidenceList').innerHTML = list.map((ev) => {
+    const evNorm = String(ev.content || '').trim().replace(/\s+/g, ' ');
+    const isDupOfDesc = projDescNorm.length > 40 && evNorm.length > 40
+      && (evNorm === projDescNorm || projDescNorm.startsWith(evNorm.slice(0, 120)) || evNorm.startsWith(projDescNorm.slice(0, 120)));
+    if (isDupOfDesc) {
+      return `
+        <details class="evidence-synced-row">
+          <summary>
+            <span><strong>${esc(ev.code)}</strong> · Đồng bộ từ Mô tả dự án</span>
+            <span class="muted">${esc(fmtTime(ev.created_at))}</span>
+          </summary>
+          <p>${formatReadableInline(ev.content.slice(0, 260))}${ev.content.length > 260 ? '…' : ''}</p>
+        </details>`;
+    }
+    return `
+      <div class="evidence-row">
+        <div style="display:flex;justify-content:space-between;gap:8px;align-items:baseline">
+          <strong>${esc(ev.code)} · ${esc(ev.title)}</strong>
+          <span class="muted">${esc(fmtTime(ev.created_at))}</span>
+        </div>
+        <p>${formatReadableInline(ev.content.slice(0, 220))}${ev.content.length > 220 ? '…' : ''}</p>
+      </div>`;
+  }).join('') || '<div class="muted">Chưa có bằng chứng đầu vào.</div>';
 }
 
 function renderDecisionCards() {
@@ -275,7 +290,9 @@ function renderDecisionCards() {
     const bugCount = (bugArt?.data_json?.bugs || []).length;
     const uatList = testArt.data_json?.human_uat_checklist || [];
     const visScore = testArt.data_json?.visual_ux_score;
-    blocks.push(`
+    const hasHandoverStage5 = Boolean(depArt && proj.stage >= 5);
+    const preferBugfix = !passed && Boolean(bugArt) && !codingRunning;
+    const qaInnerHtml = `
       <section class="decision-card ${passed ? 'done' : 'objection'}">
         <div class="decision-head">
           <h3>Cổng duyệt #3 · Kiểm thử độc lập (QA v${testArt.version})</h3>
@@ -286,23 +303,43 @@ function renderDecisionCards() {
         </div>
         ${renderReadableQaSummary(testArt.data_json?.summary)}
         ${uatList.length ? `
-          <div style="margin:8px 0 12px;padding:10px 12px;border-radius:8px;background:var(--surface-2);border:1px solid var(--border)">
+          <div style="margin:8px 0 12px;padding:10px 12px;border-radius:8px;background:var(--surface-2, var(--surface-subtle));border:1px solid var(--border)">
             <div style="font-size:12px;font-weight:600;margin-bottom:6px">Phiếu Nghiệm Thu Con Người · 2 phút (Tầng T3 — phần máy không tự test được):</div>
             ${uatList.map((u) => `
               <label style="display:flex;gap:8px;align-items:flex-start;font-size:12.5px;margin:4px 0;cursor:pointer">
-                <input type="checkbox" style="margin-top:3px">
+                <input type="checkbox" style="margin-top:3px;width:15px;height:15px;flex:0 0 auto">
                 <span><strong>[${esc(u.fr_id || 'UAT')}]</strong> ${formatReadableInline(u.check || '')}</span>
               </label>`).join('')}
           </div>` : ''}
         <div class="decision-actions">
-          <button class="btn sm primary" type="button" id="approveGate3Btn">Duyệt QA &amp; Chạy thử Docker (Cổng #3)</button>
-          ${!passed && bugArt && !codingRunning ? `<button class="btn sm" type="button" id="dispatchBugfixBtn">Giao Coding sửa Bug</button>` : ''}
+          ${preferBugfix
+            ? `<button class="btn sm primary" type="button" id="dispatchBugfixBtn">Giao Coding sửa Bug</button>
+               <button class="btn sm ghost" type="button" id="approveGate3Btn" title="Bỏ qua cảnh báo QA và đóng gói ngay">Duyệt cưỡng bức &amp; Đóng gói</button>`
+            : `<button class="btn sm ${hasHandoverStage5 ? '' : 'primary'}" type="button" id="approveGate3Btn">Duyệt QA &amp; Chạy thử Docker (Cổng #3)</button>
+               ${!passed && bugArt && !codingRunning ? `<button class="btn sm" type="button" id="dispatchBugfixBtn">Giao Coding sửa Bug</button>` : ''}`}
           <button class="btn sm" type="button" id="openTestArtifactBtn">Xem Test Result</button>
           ${bugArt ? `<button class="btn sm ghost" type="button" id="openBugArtifactBtn">Xem Bug Ticket</button>` : ''}
           ${!qaRunning ? `<button class="btn sm ghost" type="button" id="startQaBtn">Chạy lại QA</button>` : ''}
         </div>
       </section>
-    `);
+    `;
+    if (hasHandoverStage5) {
+      blocks.push(`
+        <details class="past-gate-collapse">
+          <summary>
+            <span>📋 Lịch sử Cổng #3 · QA v${testArt.version}</span>
+            <span class="past-gate-badges">
+              ${visScore != null ? `<span class="tag ${visScore >= 6 ? 'ok' : 'warn'}">Visual/UX ${esc(visScore)}/10</span>` : ''}
+              <span class="tag ${passed ? 'ok' : 'warn'}">${passed ? 'QA PASS' : `${bugCount || 1} lỗi cần xem`}</span>
+              <span class="muted">Bấm xem / chạy lại ▾</span>
+            </span>
+          </summary>
+          <div class="past-gate-body">${qaInnerHtml}</div>
+        </details>
+      `);
+    } else {
+      blocks.push(qaInnerHtml);
+    }
   }
 
   if (depArt && proj.stage >= 5) {

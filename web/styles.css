@@ -2598,3 +2598,77 @@ dialog.wide { max-width: min(94vw, 960px); }
   color: var(--ink) !important;
 }
 
+/* ==================== COMPACT SYNCED EVIDENCE & COLLAPSED PAST GATES ==================== */
+.evidence-synced-row {
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px dashed var(--border);
+  background: var(--surface-subtle);
+  margin-bottom: 8px;
+  font-size: 12px;
+}
+.evidence-synced-row > summary {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+  cursor: pointer;
+  color: var(--ink-secondary);
+  list-style: none;
+}
+.evidence-synced-row > summary::-webkit-details-marker { display: none; }
+.evidence-synced-row > summary strong { color: var(--brand); }
+.evidence-synced-row > p {
+  margin: 7px 0 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--ink-secondary);
+}
+
+.past-gate-collapse {
+  margin: 10px 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface-subtle);
+  overflow: hidden;
+}
+.past-gate-collapse > summary {
+  padding: 10px 14px;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+  user-select: none;
+}
+.past-gate-collapse > summary:hover { color: var(--ink); }
+.past-gate-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 500;
+}
+.past-gate-body {
+  padding: 0 12px 12px;
+}
+.past-gate-body .decision-card { margin: 0; }
+
+/* Prevent long subtitles on Tab 6 (AI) / Tab 7 (Memory) from crushing H1 title */
+#tab-ai .view-header-left,
+#tab-memory .view-header-left,
+#tab-executive .view-header-left {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+}
+#tab-ai .view-meta,
+#tab-memory .view-meta,
+#tab-executive .view-meta {
+  max-width: 100%;
+  font-size: 12px;
+}
+

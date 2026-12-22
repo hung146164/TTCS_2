@@ -114,6 +114,18 @@ function initMermaidTheme() {
   });
 }
 
+function syncCrossAppThemeLinks(pref) {
+  ['#managerLink', '#managerInlineLink'].forEach((sel) => {
+    const a = $(sel);
+    if (!a || !a.getAttribute('href')) return;
+    try {
+      const u = new URL(a.href, window.location.origin);
+      u.searchParams.set('theme', pref);
+      a.href = u.toString();
+    } catch (_) {}
+  });
+}
+
 function applyThemePreference(pref, rerenderDiagrams = false) {
   const clean = ['system', 'light', 'dark'].includes(pref) ? pref : 'system';
   const prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
@@ -121,6 +133,7 @@ function applyThemePreference(pref, rerenderDiagrams = false) {
   document.documentElement.dataset.themePref = clean;
   document.documentElement.dataset.theme = resolved;
   try { localStorage.setItem('ai_orch_theme', clean); } catch (_) {}
+  syncCrossAppThemeLinks(clean);
   $$('#themeSegmented [data-theme-set]').forEach((btn) => {
     const active = btn.dataset.themeSet === clean;
     btn.classList.toggle('active', active);
@@ -133,7 +146,14 @@ function applyThemePreference(pref, rerenderDiagrams = false) {
 }
 
 initMermaidTheme();
-applyThemePreference(localStorage.getItem('ai_orch_theme') || 'system', false);
+{
+  let urlTheme = '';
+  try { urlTheme = new URLSearchParams(window.location.search).get('theme') || ''; } catch (_) {}
+  const initialTheme = ['system', 'light', 'dark'].includes(urlTheme)
+    ? urlTheme
+    : (localStorage.getItem('ai_orch_theme') || 'system');
+  applyThemePreference(initialTheme, false);
+}
 $$('#themeSegmented [data-theme-set]').forEach((btn) => {
   btn.addEventListener('click', () => applyThemePreference(btn.dataset.themeSet, true));
 });

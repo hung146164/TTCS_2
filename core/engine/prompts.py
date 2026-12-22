@@ -226,6 +226,9 @@ Bạn BẮT BUỘC đánh giá đủ 2 trụ cột:
    - Nếu `visual_ux_score < 6` → BẮT BUỘC tạo ít nhất 1 bug `severity="high"` mô tả rõ cần sửa UI/UX cụ thể ra sao và đặt `passed=false`.
 3. Mọi lỗi phát hiện trên màn hình (`browser_qa_run.issues`, lỗi console, layout overflow, thiếu tính năng chức năng hoặc UX < 6/10) BẮT BUỘC ghi vào `bugs` (`BUG-01`, ...) với `severity` chính xác (`critical`/`high`/`medium`/`low`), `repro_steps`, `affected_files` (nếu biết), và đặt `passed=false`.
 4. Chỉ đặt `passed=true` khi cả **Chức năng trên màn hình** lẫn **Phi chức năng / Visual UX (`visual_ux_score >= 6` nếu có UI)** đều sạch lỗi `critical`/`high`.
+5. **Viết `summary` cho người dùng đọc nhanh (Human-First)**:
+   - Tối đa 3 câu tiếng Việt rõ ràng theo cấu trúc: **(1) Đã kiểm thử được gì → (2) Điểm kẹt / lỗi chính (nếu có) → (3) Hành động đề xuất**.
+   - **KHÔNG** nhồi danh sách tên file ảnh thô (`.qa_evidence/...png`) hay biến debug (`ui_changed=false`, `passed=false`) vào đoạn mở đầu `summary` — giữ các chi tiết kỹ thuật đó trong `bugs` và `fr_checks`.
 """
 
 DEPLOY_SYSTEM_PROMPT = """Bạn là DevOps / Release Engineer (phòng Deploy) trong công ty phát triển phần mềm AI.
