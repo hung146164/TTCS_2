@@ -20,7 +20,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="/static/styles.css?v=17">
+  <link rel="stylesheet" href="/static/styles.css?v=18">
 </head>
 <body>
   <div class="app-shell">
@@ -675,6 +675,21 @@
     </footer>
   </dialog>
 
+  <dialog id="diffDialog" class="wide">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:8px;flex-wrap:wrap">
+      <div>
+        <h3 id="diffDialogTitle" style="margin:0">Git Diff</h3>
+        <div id="diffDialogMeta" class="muted" style="font-size:12px;margin-top:2px"></div>
+      </div>
+      <div style="display:flex;gap:6px">
+        <button class="btn sm" id="copyDiffBtn" type="button">Copy Diff</button>
+        <button class="btn sm" id="closeDiffDialog" type="button">Đóng</button>
+      </div>
+    </div>
+    <pre id="diffDialogStat" class="code-view" hidden style="max-height:110px;margin:0 0 10px;font-size:11.5px"></pre>
+    <div id="diffDialogBody" class="diff-viewer" style="max-height:58vh"></div>
+  </dialog>
+
   <dialog id="jobDialog" class="wide">
     <h3 id="jobDialogTitle">Chi tiết Ticket</h3>
     <div id="jobDialogMeta" style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px"></div>
@@ -741,11 +756,11 @@
   <div id="toast" role="status"></div>
 
   <script src="/static/vendor/mermaid.min.js"></script>
-  <script src="/static/js/state.js?v=25"></script>
-<script src="/static/js/chat.js?v=20"></script>
+  <script src="/static/js/state.js?v=26"></script>
+<script src="/static/js/chat.js?v=21"></script>
 <script src="/static/js/flight_tracker.js?v=4"></script>
 <script src="/static/js/mermaid.js?v=19"></script>
-<script src="/static/js/artifacts.js?v=20"></script>
+<script src="/static/js/artifacts.js?v=21"></script>
 <script src="/static/js/board.js?v=17"></script>
 <script src="/static/js/team.js?v=20"></script>
 <script src="/static/js/plugins.js?v=2"></script>

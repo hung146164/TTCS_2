@@ -241,9 +241,27 @@ $('#chatScroll')?.addEventListener('scroll', updateScrollBottomBtn, { passive: t
 $('#scrollBottomBtn')?.addEventListener('click', () => scrollChatToBottom(true));
 
 function formatMessageHtml(text) {
-  return esc(text)
+  const raw = String(text || '');
+  // Clean raw markdown file links like [home_screen.dart](file:///workspaces/.../.worktrees/.../home_screen.dart#L202-L273)
+  const cleaned = raw.replace(/\[([^\]]+)\]\(file:\/\/\/[^)]*?(?:#(L\d+(?:-L?\d+)?))?\)/g, (_, name, lines) => {
+    return lines ? `\`${name}:${lines}\`` : `\`${name}\``;
+  });
+  // Break overly long unbroken walls of text (> 340 chars without newline) cleanly at sentence boundaries
+  const paragraphs = cleaned.split(/\n{2,}/).map((para) => {
+    const trimmed = para.trim();
+    if (!trimmed.includes('\n') && trimmed.length > 340) {
+      const sents = trimmed.split(/(?<=[.!?])\s+(?=[A-ZĐÀ-Ỹ0-9])/).filter(Boolean);
+      if (sents.length >= 3) {
+        return sents.map((s) => `• ${s}`).join('\n');
+      }
+    }
+    return para;
+  }).join('\n\n');
+
+  return esc(paragraphs)
     .replace(/`([^`\n]+)`/g, '<code>$1</code>')
-    .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
+    .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
+    .replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s).,!?]|$)/g, '$1<em>$2</em>');
 }
 
 function switchTab(tab) {

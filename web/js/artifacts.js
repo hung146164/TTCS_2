@@ -266,6 +266,86 @@ function renderTaskContractView(data) {
   `;
 }
 
+function formatDevSummary(text) {
+  const raw = String(text || '').trim();
+  if (!raw) return '';
+  const cleaned = raw
+    .replace(/\[([^\]]+)\]\(file:\/\/\/[^)]*?(?:#(L\d+(?:-L?\d+)?))?\)/g, (_, name, lines) => (
+      lines ? `\`${name}:${lines}\`` : `\`${name}\``
+    ))
+    .replace(/\/workspaces\/[a-f0-9]+\/\.worktrees\/[^/\s]+\//gi, '')
+    .replace(/\s+(\d+\.\s+)/g, '\n$1');
+  return esc(cleaned)
+    .replace(/`([^`\n]+)`/g, '<code>$1</code>')
+    .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
+    .replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s).,!?]|$)/g, '$1<em>$2</em>')
+    .replace(/\n/g, '<br>');
+}
+
+function cleanSandboxLogs(logs) {
+  return String(logs || '')
+    .replace(/\/workspaces\/[a-f0-9]+\/\.worktrees\/[^/\s]+\//gi, '')
+    .replace(/\/app\/data\/workspaces\/[a-f0-9]+\//gi, '');
+}
+
+function renderColoredUnifiedDiff(diffText) {
+  const lines = String(diffText || '').split('\n');
+  if (!lines.length || (lines.length === 1 && !lines[0])) {
+    return '<div class="muted" style="padding:12px">Commit này không có thay đổi nội dung văn bản.</div>';
+  }
+  return lines.map((line) => {
+    let cls = 'diff-ctx';
+    if (line.startsWith('diff --git ') || line.startsWith('index ') || line.startsWith('--- ') || line.startsWith('+++ ')) {
+      cls = 'diff-file';
+    } else if (line.startsWith('@@')) {
+      cls = 'diff-hunk';
+    } else if (line.startsWith('+')) {
+      cls = 'diff-add';
+    } else if (line.startsWith('-')) {
+      cls = 'diff-del';
+    }
+    return `<div class="diff-line ${cls}">${esc(line || ' ')}</div>`;
+  }).join('');
+}
+
+async function openCommitDiffModal(projId, commitSha, taskLabel) {
+  const dlg = $('#diffDialog');
+  if (!dlg) return;
+  $('#diffDialogTitle').textContent = `Git Diff · ${commitSha}${taskLabel ? ` (${taskLabel})` : ''}`;
+  $('#diffDialogMeta').textContent = 'Đang đọc git show từ Git Workspace…';
+  $('#diffDialogStat').textContent = '';
+  $('#diffDialogStat').hidden = true;
+  $('#diffDialogBody').innerHTML = '<div class="muted" style="padding:14px">Đang tải diff…</div>';
+  dlg.dataset.rawDiff = '';
+  dlg.showModal();
+  try {
+    const res = await api(`projects/${encodeURIComponent(projId)}/git/commit/${encodeURIComponent(commitSha)}`);
+    $('#diffDialogMeta').textContent = `${res.subject || commitSha} · ${res.author || 'Coding'} · ${(res.date || '').slice(0, 19)}`;
+    if (res.stat) {
+      $('#diffDialogStat').textContent = res.stat;
+      $('#diffDialogStat').hidden = false;
+    }
+    dlg.dataset.rawDiff = res.diff || '';
+    $('#diffDialogBody').innerHTML = renderColoredUnifiedDiff(res.diff || '');
+  } catch (err) {
+    $('#diffDialogMeta').textContent = 'Không tải được Git Diff';
+    $('#diffDialogBody').innerHTML = `<div class="error-detail" style="padding:12px">${esc(err.message)}</div>`;
+  }
+}
+
+function renderChangedFilesChips(files) {
+  const list = Array.isArray(files) ? files : [];
+  if (!list.length) return '';
+  const visible = list.slice(0, 6);
+  const rest = list.slice(6);
+  const chip = (f) => `<button type="button" class="file-chip-btn" data-view-file="${esc(f)}" title="Bấm xem nội dung tệp ${esc(f)}">${esc(f)}</button>`;
+  return `
+    <div class="file-chip-list">
+      ${visible.map(chip).join('')}
+      ${rest.length ? `<details class="file-chip-more"><summary>+${rest.length} tệp khác</summary><div class="file-chip-list" style="margin-top:4px">${rest.map(chip).join('')}</div></details>` : ''}
+    </div>`;
+}
+
 function renderSourceCodeView(data, projId) {
   const done = data.completed_tasks || [];
   const total = data.total_tasks || done.length;
@@ -303,13 +383,17 @@ function renderSourceCodeView(data, projId) {
                 <span class="tag">Wave ${t.wave || 1}</span>
                 ${t.owner_seat ? `<div style="margin-top:3px"><span class="tag ok" style="font-size:10.5px">${esc(t.owner_seat)}</span></div>` : ''}
               </td>
-              <td><code>${esc(t.commit_sha || '—')}</code></td>
+              <td>
+                ${t.commit_sha && /^[0-9a-fA-F]{6,40}$/.test(String(t.commit_sha).trim())
+                  ? `<button type="button" class="btn sm commit-diff-btn" data-view-commit="${esc(t.commit_sha)}" data-commit-task="${esc(t.task_id || '')}" title="Xem thay đổi mã nguồn (git diff) của commit này"><code>${esc(String(t.commit_sha).slice(0, 7))}</code> · Diff</button>`
+                  : `<code>${esc(t.commit_sha || '-')}</code>`}
+              </td>
               <td>
                 <strong>${esc(t.title || t.task_id)}</strong>
-                <div class="muted">${esc(t.summary || '')}</div>
-                <div style="margin-top:3px"><code style="font-size:11px">${esc((t.changed_files || []).join(', '))}</code></div>
+                <div class="muted dev-summary">${formatDevSummary(t.summary || '')}</div>
+                ${renderChangedFilesChips(t.changed_files || [])}
               </td>
-              <td class="muted">${esc(t.duration_s ?? '—')}s</td>
+              <td class="muted">${esc(t.duration_s ?? '-')}s</td>
             </tr>`).join('')}
           </tbody>
         </table>
@@ -355,12 +439,12 @@ function renderSourceCodeView(data, projId) {
     ${data.latest_diff ? `
       <div class="section-block">
         <h4>Diff gần nhất (${esc(data.latest_task_id || '')})</h4>
-        <pre class="code-view" style="max-height:320px">${esc(data.latest_diff)}</pre>
+        <div class="diff-viewer" style="max-height:360px">${renderColoredUnifiedDiff(data.latest_diff)}</div>
       </div>` : ''}
     ${latestVerify.logs ? `
       <div class="section-block">
         <h4>Log chạy Verify trong Docker Sandbox (<code>--network none</code>)</h4>
-        <pre class="code-view" style="max-height:240px">${esc(latestVerify.logs)}</pre>
+        <pre class="code-view" style="max-height:240px">${esc(cleanSandboxLogs(latestVerify.logs))}</pre>
       </div>` : ''}
   `;
 }
@@ -391,7 +475,7 @@ function renderTestResultView(data, projId) {
       <span class="tag">${esc(data.bug_count ?? 0)} Bug</span>
       <button class="btn sm" type="button" id="artRerunQaBtn" style="margin-left:auto">Chạy lại QA Cấp 2 &amp; BrowserEnv</button>
     </div>
-    <p style="margin:0 0 14px;font-size:13.5px;color:var(--ink-secondary)">${esc(data.summary || '')}</p>
+    ${typeof renderReadableQaSummary === 'function' ? renderReadableQaSummary(data.summary || '') : `<p style="margin:0 0 14px;font-size:13.5px;color:var(--ink-secondary)">${esc(data.summary || '')}</p>`}
     ${visNotes ? `<div class="card-surface" style="padding:10px 14px;margin-bottom:14px;font-size:13px"><strong>Đánh giá Visual &amp; UX (${visScore != null ? `${esc(visScore)}/10` : '—'}):</strong> ${esc(visNotes)}</div>` : ''}
     ${uatList.length ? `
       <div class="card-surface" style="padding:10px 14px;margin-bottom:14px">
@@ -489,12 +573,17 @@ function renderTestResultView(data, projId) {
     ${adv.logs ? `
       <div class="section-block">
         <h4>Log bộ test phản biện độc lập QA Cấp 2 (<code>tests_qa_adversarial</code>)</h4>
-        <pre class="code-view" style="max-height:280px">${esc(adv.logs)}</pre>
+        <pre class="code-view" style="max-height:280px">${esc(cleanSandboxLogs(adv.logs))}</pre>
       </div>` : ''}
     ${sb.logs ? `
       <div class="section-block">
-        <h4>Kết quả chạy lệnh kiểm thử nền (<code>${esc((data.commands || []).join(' && '))}</code>)</h4>
-        <pre class="code-view" style="max-height:280px">${esc(sb.logs)}</pre>
+        <h4>Kết quả chạy lệnh kiểm thử nền (${sb.ok ? 'PASS' : 'FAIL'} · ${esc(sb.duration_s ?? 0)}s)</h4>
+        ${(data.commands || []).length ? `
+          <details class="cmd-collapse">
+            <summary>Xem lệnh đã chạy (${(data.commands || []).length} bước)</summary>
+            <pre class="code-view" style="margin-top:6px;max-height:140px;white-space:pre-wrap;word-break:break-word">${esc((data.commands || []).join(' &&\n'))}</pre>
+          </details>` : ''}
+        <pre class="code-view" style="max-height:280px">${esc(cleanSandboxLogs(sb.logs))}</pre>
       </div>` : ''}
     ${recs.length ? `<div class="section-block"><h4>Gợi ý cải thiện</h4><div class="card-surface" style="padding:12px"><ul style="margin:0;padding-left:16px;font-size:12.5px">${recs.map((x) => `<li>${esc(x)}</li>`).join('')}</ul></div></div>` : ''}
   `;
@@ -597,7 +686,7 @@ function renderDeploymentManifestView(data, projId) {
       ${data.flutter_build?.logs ? `<details style="margin-top:10px"><summary style="cursor:pointer;font-size:12px;color:var(--ink-secondary)">Xem log biên dịch Flutter Local (${data.flutter_build.ok ? 'PASS' : 'FAIL'} · ${esc(data.flutter_build.duration_s)}s)</summary><pre class="code-view" style="margin-top:6px;max-height:220px">${esc(data.flutter_build.logs)}</pre></details>` : ''}
     </div>
     ${aqaCardHtml}
-    <p style="margin:0 0 14px;font-size:13.5px;color:var(--ink-secondary)">${esc(data.summary || '')}</p>
+    ${typeof renderReadableQaSummary === 'function' ? renderReadableQaSummary(data.summary || '') : `<p style="margin:0 0 14px;font-size:13.5px;color:var(--ink-secondary)">${esc(data.summary || '')}</p>`}
     ${(data.run_instructions || []).length ? `
       <div class="section-block">
         <h4>Hướng dẫn chạy độc lập</h4>
@@ -731,10 +820,18 @@ async function renderArtifacts() {
         const viewer = $('#workspaceFileViewer');
         if (!viewer || !snapshot) return;
         viewer.textContent = 'Đang đọc tệp…';
+        viewer.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
         try {
           const res = await api(`projects/${snapshot.project.id}/workspace/files?path=${encodeURIComponent(btn.dataset.viewFile)}`);
           viewer.textContent = res.content;
         } catch (err) { viewer.textContent = 'Lỗi đọc tệp: ' + err.message; }
+      };
+    });
+
+    $$('[data-view-commit]').forEach((btn) => {
+      btn.onclick = () => {
+        if (!snapshot) return;
+        openCommitDiffModal(snapshot.project.id, btn.dataset.viewCommit, btn.dataset.commitTask || '');
       };
     });
 
@@ -875,4 +972,11 @@ $('#saveEditArtifact').onclick = async () => {
     $('#editArtifactError').textContent = err.message;
   }
 };
+$('#closeDiffDialog')?.addEventListener('click', () => $('#diffDialog')?.close());
+$('#copyDiffBtn')?.addEventListener('click', async () => {
+  const txt = $('#diffDialog')?.dataset?.rawDiff || '';
+  if (!txt) return;
+  try { await navigator.clipboard.writeText(txt); toast('Đã copy toàn bộ Git Diff'); }
+  catch { toast('Không copy tự động được'); }
+});
 

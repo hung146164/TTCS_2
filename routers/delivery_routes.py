@@ -544,8 +544,8 @@ def register_delivery_routes(
         jobs = store.list_jobs(project_id)
         events = store.list_events(project_id, limit=80)
         ws_dir = (
-            engine.workspace_mgr.root / engine.workspace_mgr._safe_id(project_id)
-            if hasattr(engine.workspace_mgr, "_safe_id")
+            engine.workspace_mgr.project_dir(project_id)
+            if hasattr(engine.workspace_mgr, "project_dir")
             else None
         )
 
@@ -1002,4 +1002,59 @@ def register_delivery_routes(
             {"demo": True},
         )
         return {"created": True, "project": store.get_project(pid)}
+
+    @router.get("/projects/{project_id}/git/commit/{commit_sha}")
+    def get_project_git_commit_diff(project_id: str, commit_sha: str):
+        """Return structured git show (--stat + unified diff) for developer code review in the UI."""
+        import subprocess
+
+        require_project(project_id)
+        sha = str(commit_sha or "").strip()
+        if not re.fullmatch(r"[0-9a-fA-F]{6,40}", sha):
+            raise HTTPException(400, "Mã commit SHA không hợp lệ.")
+        ws_dir = (
+            engine.workspace_mgr.project_dir(project_id)
+            if hasattr(engine.workspace_mgr, "project_dir")
+            else None
+        )
+        if not ws_dir or not (ws_dir / ".git").exists():
+            raise HTTPException(404, "Dự án chưa có Git Workspace để xem diff.")
+        try:
+            meta_raw = subprocess.check_output(
+                ["git", "-C", str(ws_dir), "show", "-s", "--format=%H%n%an%n%ai%n%s", sha],
+                text=True,
+                timeout=5,
+                stderr=subprocess.DEVNULL,
+            ).splitlines()
+            stat_out = subprocess.check_output(
+                ["git", "-C", str(ws_dir), "show", "-m", "--first-parent", "--stat", "--format=", "--no-color", sha],
+                text=True,
+                timeout=5,
+                stderr=subprocess.DEVNULL,
+            ).strip()
+            patch_out = subprocess.check_output(
+                ["git", "-C", str(ws_dir), "show", "-m", "--first-parent", "--patch", "--format=", "--no-color", sha],
+                text=True,
+                timeout=8,
+                stderr=subprocess.DEVNULL,
+            )
+        except subprocess.CalledProcessError as exc:
+            raise HTTPException(404, f"Không tìm thấy commit `{sha}` trong Git Workspace.") from exc
+        except Exception as exc:
+            raise HTTPException(500, f"Lỗi đọc git diff: {exc}") from exc
+
+        max_chars = 240_000
+        truncated = len(patch_out) > max_chars
+        if truncated:
+            patch_out = patch_out[:max_chars] + "\n... (Diff quá dài, đã rút gọn 240KB đầu — tải mã nguồn .zip hoặc xem trực tiếp trong repo) ..."
+        return {
+            "sha": (meta_raw[0] if len(meta_raw) > 0 else sha)[:12],
+            "full_sha": meta_raw[0] if len(meta_raw) > 0 else sha,
+            "author": meta_raw[1] if len(meta_raw) > 1 else "",
+            "date": meta_raw[2] if len(meta_raw) > 2 else "",
+            "subject": meta_raw[3] if len(meta_raw) > 3 else "",
+            "stat": stat_out,
+            "diff": patch_out,
+            "truncated": truncated,
+        }
 

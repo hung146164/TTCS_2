@@ -2672,3 +2672,105 @@ dialog.wide { max-width: min(94vw, 960px); }
   font-size: 12px;
 }
 
+/* ==================== DEVELOPER CODE REVIEW: COLORED DIFF, FILE CHIPS & COLLAPSED CMD ==================== */
+.commit-diff-btn {
+  padding: 3px 8px;
+  font-size: 11.5px;
+  gap: 4px;
+  color: var(--brand);
+  border-color: var(--border-strong);
+  background: var(--brand-soft);
+}
+.commit-diff-btn:hover {
+  border-color: var(--brand);
+}
+.dev-summary {
+  margin-top: 4px;
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+.dev-summary code {
+  font-size: 11.5px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  color: var(--ink);
+}
+.file-chip-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 6px;
+  align-items: center;
+}
+.file-chip-btn {
+  padding: 2px 7px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+  color: var(--ink-secondary);
+  cursor: pointer;
+}
+.file-chip-btn:hover {
+  border-color: var(--brand);
+  color: var(--brand);
+  background: var(--brand-soft);
+}
+.file-chip-more > summary {
+  cursor: pointer;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--brand);
+  list-style: none;
+  padding: 2px 6px;
+}
+.cmd-collapse {
+  margin: 0 0 10px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+  font-size: 12px;
+}
+.cmd-collapse > summary {
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--ink-secondary);
+}
+
+.diff-viewer {
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: #0d1016;
+  color: #e2e8f0;
+  font: 12px/1.55 var(--font-mono);
+  overflow: auto;
+}
+.diff-line {
+  padding: 0 12px;
+  white-space: pre;
+  min-width: max-content;
+}
+.diff-file {
+  background: #161d2b;
+  color: #93c5fd;
+  font-weight: 600;
+  padding-top: 4px;
+  padding-bottom: 2px;
+}
+.diff-hunk {
+  background: rgba(56, 189, 248, 0.12);
+  color: #7dd3fc;
+}
+.diff-add {
+  background: rgba(34, 197, 94, 0.16);
+  color: #86efac;
+}
+.diff-del {
+  background: rgba(244, 63, 94, 0.16);
+  color: #fda4af;
+}
+

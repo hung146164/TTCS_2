@@ -13,7 +13,7 @@
       <a class="docs-brand" href="#getting-started">
         <span class="brand-badge">◈</span>
         <span>AI Orchestrator Docs</span>
-        <span class="ver-pill">Outsource v4 · Harness v3</span>
+        <span class="ver-pill">v1.0 · Ratchet OS · Live Diff</span>
       </a>
 
       <button type="button" class="search-trigger" id="openSearchBtn" aria-label="Tìm kiếm tài liệu">
@@ -84,21 +84,27 @@
           </figure>
         </section>
 
-        <section class="doc-section" id="quickstart-5min" data-keywords="cai dat khoi dong docker compose tao du an dau tien">
-          <h2>Khởi chạy nhanh trong 5 phút <a class="anchor-hash" href="#getting-started/quickstart-5min">#</a></h2>
-          <p>Toàn bộ hạ tầng (Web `:8040`, Manager `:8060`, PostgreSQL 17, Docker Proxy giới hạn quyền và các ảnh Sandbox) được đóng gói sẵn trong <code>compose.yaml</code>.</p>
+        <section class="doc-section" id="quickstart-5min" data-keywords="cai dat khoi dong docker compose start-windows.bat setup.sh doctor.sh ui_audit.sh git diff flight tracker demo ratchet os">
+          <h2>Khởi chạy nhanh 1-Click (Windows · Linux · macOS) <a class="anchor-hash" href="#getting-started/quickstart-5min">#</a></h2>
+          <p>Toàn bộ hạ tầng (Web <code>:8040</code>, Manager <code>:8060</code>, PostgreSQL 17, Docker Proxy và Sandbox) được đóng gói sẵn trong <code>compose.yaml</code>, hỗ trợ đồng bộ <strong>Dark / Light Mode</strong>, <strong>Live Flight Tracker</strong>, <strong>1-Click Git Diff Review</strong> và <strong>Dự án Mẫu 0 cần API Key</strong>.</p>
 
           <div class="steps">
             <div class="step-card">
               <div class="step-num">1</div>
               <div class="step-body">
-                <h4>Khởi động nền tảng bằng Docker Compose</h4>
-                <p>Chạy lệnh sau tại thư mục dự án <code>ai-orchestrator</code>. Bật thêm profile <code>images</code> (Web/Node/Playwright QA) và <code>mobile</code> (Flutter 3) nếu cần chạy đa stack.</p>
+                <h4>Khởi động 1-Click trên Windows hoặc Linux / macOS</h4>
+                <p><strong>Trên Windows:</strong> Mở Docker Desktop, sau đó <strong>nháy đúp <code>start-windows.bat</code></strong> (tự dựng container và tự mở trình duyệt tới <code>http://127.0.0.1:8040</code>). Tắt sạch bằng <code>stop-windows.bat</code>.</p>
+                <p><strong>Trên Linux / macOS:</strong></p>
                 <div class="code-wrap">
                   <div class="code-head"><span>bash</span><button type="button" class="copy-btn">Copy</button></div>
-                  <pre><code>docker compose up -d --build
-# Build sẵn ảnh Docker Sandbox cho Web/Node/QA và Mobile Flutter:
-docker compose --profile images --profile mobile build</code></pre>
+                  <pre><code># Cài đặt &amp; khởi chạy 1 lệnh (tự kiểm tra Docker, RAM, cổng và mở web)
+bash scripts/setup.sh
+
+# Kiểm tra sức khỏe môi trường &amp; dịch vụ
+bash scripts/doctor.sh
+
+# Quét kiểm tra giao diện 42 màn hình 0-token bằng Playwright trong Docker
+bash scripts/ui_audit.sh</code></pre>
                 </div>
               </div>
             </div>
@@ -106,16 +112,17 @@ docker compose --profile images --profile mobile build</code></pre>
             <div class="step-card">
               <div class="step-num">2</div>
               <div class="step-body">
-                <h4>Kết nối ít nhất 2 AI khác họ (khuyên dùng cho Cross-AI Review)</h4>
-                <p>Mở <a href="http://127.0.0.1:8060/" target="_blank" rel="noopener">AI Worker Manager (:8060) ↗</a> để tạo CLI Worker (VD: <code>Codex</code> + <code>Antigravity</code>) và đăng nhập, hoặc thêm API Key (Gemini/OpenAI/Anthropic/Groq). Xem chi tiết tại <a href="#ai-team/connect-workers">module Đội ngũ AI →</a>.</p>
+                <h4>Xem ngay Dự án Mẫu (0 cần API Key) hoặc kết nối AI thật</h4>
+                <p>Muốn xem trọn quy trình 5 giai đoạn ngay lập tức: bấm <strong><code>⋯ Khác → ✨ Xem Dự án Mẫu (0 cần API)</code></strong> để nạp dự án mẫu đủ hội thoại PM, 7 hồ sơ kỹ thuật, 3 sơ đồ Mermaid và 7 task hoàn tất.</p>
+                <p>Khi chạy dự án thật: mở <a href="http://127.0.0.1:8060/" target="_blank" rel="noopener">AI Worker Manager (:8060) ↗</a> để đăng nhập CLI Worker (<code>Codex</code> / <code>Antigravity</code>) hoặc thêm API Key.</p>
               </div>
             </div>
 
             <div class="step-card">
               <div class="step-num">3</div>
               <div class="step-body">
-                <h4>Phân công 6 vai trò &amp; Squad Seats</h4>
-                <p>Quay lại <a href="/" target="_blank" rel="noopener">AI Orchestrator (:8040) ↗</a> → chọn tab <strong>Đội ngũ AI</strong> → bấm <strong>↻ Tải lại kết nối</strong> → gán model cho 6 vai trò (<code>PM, BA, Architect, Coding, QA, Deploy</code>) và bấm <strong>Lưu cấu hình</strong>. Khi có từ 2 họ AI trở lên (VD: PM/QA dùng Codex, Coding dùng Antigravity), hệ thống tự động kích hoạt <strong>Cross-AI Review chéo họ</strong>!</p>
+                <h4>Review minh bạch cho Lập trình viên (Không còn hộp đen)</h4>
+                <p>Trong lúc AI chạy, thanh <strong>Live Flight Tracker</strong> hiển thị trực tiếp 5 chặng, đồng hồ và danh sách file đang sửa trong <code>.worktrees/</code>. Tại tab <strong>Hồ sơ &amp; Sơ đồ → Source Code</strong>, bấm trực tiếp vào nút <strong><code>Commit · Diff</code></strong> để mở trình xem <strong>Git Diff tô màu (+/-)</strong> và bấm từng chip tệp để đọc thẳng mã nguồn trước khi duyệt.</p>
               </div>
             </div>
 

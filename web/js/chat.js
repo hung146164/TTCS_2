@@ -423,7 +423,15 @@ function renderWorkspace(opts = {}) {
   const descEl = $('#projectDesc');
   const descToggle = $('#projectDescToggle');
   const rawDesc = String(proj.description || '').trim();
-  descEl.innerHTML = formatReadableInline(rawDesc || 'Chưa có mô tả dự án.');
+  const formattedDesc = rawDesc
+    ? rawDesc
+        .replace(/\s+-\s+(?=[A-ZĐÀ-Ỹ])/g, '\n• ')
+        .split('\n')
+        .map((line) => formatReadableInline(line.trim()))
+        .filter(Boolean)
+        .join('<br>')
+    : 'Chưa có mô tả dự án.';
+  descEl.innerHTML = formattedDesc;
   const isLongDesc = rawDesc.length > 210;
   descEl.classList.toggle('is-clamped', isLongDesc);
   if (descToggle) {
