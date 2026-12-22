@@ -641,8 +641,6 @@ async def run_prompt(body: RunTask):
                     args.extend(['--resume', use_sid])
                 if resolved_images:
                     args.append('--dangerously-skip-permissions')
-                if eff_effort:
-                    args.extend(['--effort', eff_effort])
                 if body.model:
                     args.extend(['--model', body.model])
             else:
@@ -815,8 +813,6 @@ async def run_agentic_task(body: RunAgenticTask):
                 ]
                 if use_sid:
                     args.extend(['--resume', use_sid])
-                if eff_effort:
-                    args.extend(['--effort', eff_effort])
                 if body.model:
                     args.extend(['--model', body.model])
             else:
