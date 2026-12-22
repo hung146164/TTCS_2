@@ -115,7 +115,7 @@ function initMermaidTheme() {
 }
 
 function syncCrossAppThemeLinks(pref) {
-  ['#managerLink', '#managerInlineLink'].forEach((sel) => {
+  ['#managerLink', '#managerInlineLink', 'a[href^="/docs"]'].forEach((sel) => {
     const a = $(sel);
     if (!a || !a.getAttribute('href')) return;
     try {

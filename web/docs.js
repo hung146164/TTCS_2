@@ -313,14 +313,27 @@
   });
   lightbox?.addEventListener('click', () => (lightbox.hidden = true));
 
-  /* ---------- Dark / Light Theme Toggle ---------- */
+  /* ---------- Dark / Light Theme Toggle (Synced with AI Orchestrator & Worker Manager) ---------- */
   const themeBtn = $('#themeToggle');
-  function applyTheme(theme) {
-    document.documentElement.dataset.theme = theme;
-    localStorage.setItem('ai_orch_docs_theme', theme);
-    if (themeBtn) themeBtn.textContent = theme === 'dark' ? '☀️ Sáng' : '🌙 Tối';
+  function resolveTheme(pref) {
+    if (pref === 'dark' || pref === 'light') return pref;
+    return (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) ? 'dark' : 'light';
   }
-  applyTheme(localStorage.getItem('ai_orch_docs_theme') || 'light');
+  function applyTheme(pref) {
+    const clean = ['system', 'light', 'dark'].includes(pref) ? pref : 'system';
+    const resolved = resolveTheme(clean);
+    document.documentElement.dataset.themePref = clean;
+    document.documentElement.dataset.theme = resolved;
+    try { localStorage.setItem('ai_orch_theme', clean); } catch (_) {}
+    if (themeBtn) themeBtn.textContent = resolved === 'dark' ? '☀️ Sáng' : '🌙 Tối';
+    const mgr = $('a[href*="127.0.0.1:8060"]');
+    if (mgr) {
+      try { const u = new URL(mgr.href); u.searchParams.set('theme', clean); mgr.href = u.toString(); } catch (_) {}
+    }
+  }
+  let qsTheme = '';
+  try { qsTheme = new URLSearchParams(window.location.search).get('theme') || ''; } catch (_) {}
+  applyTheme(['system', 'light', 'dark'].includes(qsTheme) ? qsTheme : (localStorage.getItem('ai_orch_theme') || 'system'));
   themeBtn?.addEventListener('click', () => {
     applyTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark');
   });

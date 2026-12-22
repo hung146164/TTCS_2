@@ -4,6 +4,18 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Tài liệu hướng dẫn · AI Orchestrator Docs</title>
+  <script>
+    (function () {
+      try {
+        var qs = new URLSearchParams(window.location.search).get('theme');
+        if (qs === 'system' || qs === 'light' || qs === 'dark') localStorage.setItem('ai_orch_theme', qs);
+        var pref = localStorage.getItem('ai_orch_theme') || 'system';
+        var dark = pref === 'dark' || (pref === 'system' && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+        document.documentElement.dataset.themePref = pref;
+        document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+      } catch (e) {}
+    })();
+  </script>
   <link rel="stylesheet" href="/static/docs.css?v=2">
 </head>
 <body>
@@ -79,8 +91,8 @@
               <span>http://127.0.0.1:8040/ · Không gian làm việc chính</span>
               <span>Bấm ảnh để phóng to 🔍</span>
             </div>
-            <img src="/static/docs_assets/01-workspace.png" alt="Giao diện chính AI Orchestrator với thanh điều hướng, chat PM và tiến độ 5 giai đoạn">
-            <figcaption><strong>Hình 1.1 — Giao diện chính AI Orchestrator (:8040):</strong> Thanh bên trái chuyển nhanh giữa nhóm <em>Không gian dự án</em> (PM &amp; Điều phối, Hồ sơ &amp; Sơ đồ, Bảng việc, Sự kiện) và nhóm <em>Hệ thống</em> (Tổng quan Công ty, Đội ngũ AI, Bộ nhớ Công ty, Hướng dẫn Docs).</figcaption>
+            <img src="/static/docs_assets/01-workspace.png?v=2" alt="Giao diện chính AI Orchestrator với thanh điều hướng 2 tầng, Live Flight Tracker, chat PM và tiến độ 5 giai đoạn">
+            <figcaption><strong>Hình 1.1: Giao diện chính AI Orchestrator (:8040):</strong> Thanh bên trái tách rõ nhóm <em>Làm việc chính</em> (PM &amp; Điều phối, Hồ sơ &amp; Sơ đồ, Bảng việc) và nhóm <em>Hệ thống &amp; Kỹ thuật</em> (Sự kiện, Tổng quan Công ty, Đội ngũ AI, Bộ nhớ Công ty, Docs), kèm nút chuyển <strong>System / Light / Dark</strong> đồng bộ.</figcaption>
           </figure>
         </section>
 
@@ -148,13 +160,13 @@ bash scripts/ui_audit.sh</code></pre>
               <tr><th>Nhóm &amp; Tab</th><th>Chức năng chính</th><th>Khi nào cần dùng?</th></tr>
             </thead>
             <tbody>
-              <tr><td><strong>Dự án · PM &amp; Điều phối</strong></td><td>Trò chuyện trực tiếp với PM, duyệt 3 Cổng (Gate #1–#3), xử lý Objection và gửi yêu cầu chỉnh sửa (Change Request) sau khi Deploy.</td><td>Khởi tạo yêu cầu, duyệt chuyển giai đoạn, yêu cầu nâng cấp/vá lỗi app.</td></tr>
-              <tr><td><strong>Dự án · Hồ sơ &amp; Sơ đồ</strong></td><td>Xem toàn bộ 9 Artifact theo phiên bản (PRD, ADR, API Contract, Task DAG, Source Diff, QA Report + ảnh Playwright, Deploy Preview, tải APK &amp; <strong>Client Handover ZIP</strong>).</td><td>Kiểm tra kiến trúc Mermaid, mở Live Preview, tải APK hoặc gói bàn giao khách hàng.</td></tr>
-              <tr><td><strong>Dự án · Bảng việc (Kanban)</strong></td><td>Theo dõi từng Ticket (<code>Pending / Running / Blocked / Completed</code>), xem log realtime, chạy lại (Retry) và theo dõi KV-Cache &amp; Token Telemetry.</td><td>Giám sát tiến độ coding, mở modal log kiểm tra lỗi, xem thống kê 0-token gates.</td></tr>
-              <tr><td><strong>Dự án · Sự kiện</strong></td><td>Nhật ký Domain Events theo thời gian thực (<code>coding.pr_review_changes_requested</code>, <code>company_memory.lesson_recorded</code>, <code>job.completed</code>…).</td><td>Truy vết minh bạch mọi quyết định của Harness v3, Cross-AI Review và các phòng ban.</td></tr>
-              <tr><td><strong>Hệ thống · Tổng quan Công ty</strong></td><td><strong>Executive Outsource Dashboard:</strong> tổng số dự án, tổng token mới vs KV-Cache tiết kiệm, số 0-token gates, tỷ lệ thành công toàn công ty.</td><td>Theo dõi hiệu suất toàn tổ chức AI và trình diễn báo cáo điều hành.</td></tr>
-              <tr><td><strong>Hệ thống · Đội ngũ AI</strong></td><td>Đồng bộ Worker, kiểm tra hàng loạt kết nối, gán 6 vai trò chính và <strong>Squad Seats</strong> nâng cao (<code>Coding:dev_1</code>, <code>Coding:lead</code>, <code>QA:triage</code>).</td><td>Đổi model, ghép cặp 2 họ AI khác nhau cho Cross-AI Review, tách Dev rẻ &amp; Lead mạnh.</td></tr>
-              <tr><td><strong>Hệ thống · Bộ nhớ Công ty</strong></td><td><strong>Company Memory (Self-Learning):</strong> kho bài học rút ra từ thực chiến &amp; lỗi PR Review; hỗ trợ thêm, sửa, bật/tắt bài học theo từng stack.</td><td>Dạy hệ thống nhớ vĩnh viễn các quy chuẩn dự án để không bao giờ lặp lại lỗi cũ.</td></tr>
+              <tr><td><strong>Làm việc chính · PM &amp; Điều phối</strong></td><td>Trò chuyện với PM, theo dõi <strong>Live Flight Tracker</strong> (5 chặng + file đang sửa real-time), duyệt 3 Cổng (Gate #1 đến #3), bấm nhanh <code>▶ Xem thử / 🔨 Build APK / ⬇ Tải APK</code> hoặc nạp Dự án Mẫu trong <code>⋯ Khác</code>.</td><td>Khởi tạo yêu cầu, giám sát tiến độ, duyệt chuyển giai đoạn và gửi yêu cầu sửa đổi.</td></tr>
+              <tr><td><strong>Làm việc chính · Hồ sơ &amp; Sơ đồ</strong></td><td>Xem đủ 9 Artifact theo phiên bản: PRD + Screen Blueprint, ADR, API Contract, Task DAG, <strong>Source Code (bấm <code>Commit · Diff</code> xem Git Diff tô màu)</strong>, QA Report + ảnh Playwright, Live Preview và <strong>Client Handover ZIP</strong>.</td><td>Nơi lập trình viên review thiết kế Mermaid, soi từng dòng code AI sửa và kiểm tra bằng chứng QA.</td></tr>
+              <tr><td><strong>Làm việc chính · Bảng việc</strong></td><td>Theo dõi từng Ticket (List / Kanban), xem log realtime, chạy lại (Retry) và thống kê KV-Cache &amp; Token Telemetry.</td><td>Giám sát tiến độ các Wave song song, mở modal log kiểm tra lỗi.</td></tr>
+              <tr><td><strong>Hệ thống · Sự kiện (Log)</strong></td><td>Nhật ký Domain Events bất biến theo thời gian thực kèm payload JSON đầy đủ.</td><td>Truy vết kỹ thuật mọi quyết định của Ratchet OS, Cross-AI Review và các phòng ban.</td></tr>
+              <tr><td><strong>Hệ thống · Tổng quan Công ty</strong></td><td>Bảng điều hành toàn tổ chức: tổng dự án, tỷ lệ hoàn thành, KV-Cache tiết kiệm và số lần 17 Gate 0-token chặn lỗi.</td><td>Theo dõi hiệu suất tổng thể và trình bày báo cáo tổng kết.</td></tr>
+              <tr><td><strong>Hệ thống · Đội ngũ AI</strong></td><td>Đồng bộ Worker, gán 6 vai trò, kéo thả thứ tự Fallback và quản lý <strong>Kho Plugin Công ty</strong>.</td><td>Đổi model, ghép cặp 2 họ AI khác nhau cho Cross-AI Review, cài plugin tái sử dụng.</td></tr>
+              <tr><td><strong>Hệ thống · Bộ nhớ Công ty</strong></td><td><strong>Ratchet OS Lessons Ledger:</strong> kho bài học tự học từ thực chiến và PR Review; hỗ trợ thêm/sửa/bật/tắt theo stack.</td><td>Dạy hệ thống nhớ vĩnh viễn quy chuẩn của team; lỗi lặp ≥ 2 lần tự gắn cờ nâng cấp thành Gate.</td></tr>
             </tbody>
           </table>
         </section>
@@ -235,11 +247,11 @@ bash scripts/ui_audit.sh</code></pre>
           <figure class="doc-figure">
             <div class="doc-figure-bar">
               <span class="win-dots"><span></span><span></span><span></span></span>
-              <span>Tab Hồ sơ &amp; Sơ đồ · Artifact, Preview, APK &amp; Handover</span>
+              <span>Tab Hồ sơ &amp; Sơ đồ · Source Code, 1-Click Git Diff &amp; File Chips</span>
               <span>Bấm ảnh để phóng to 🔍</span>
             </div>
-            <img src="/static/docs_assets/02-artifacts.png" alt="Tab Hồ sơ và Sơ đồ hiển thị tài liệu kỹ thuật, kết quả triển khai và nút tải sản phẩm">
-            <figcaption><strong>Hình 2.1 — Tab Hồ sơ &amp; Sơ đồ:</strong> Hiển thị toàn bộ tài liệu kỹ thuật theo từng giai đoạn, trạng thái duyệt (<code>approved</code>), đường dẫn Live Preview và các nút tải mã nguồn ZIP, gói bàn giao Handover ZIP và Android APK.</figcaption>
+            <img src="/static/docs_assets/02-artifacts.png?v=2" alt="Tab Hồ sơ và Sơ đồ hiển thị Source Code với nút Commit Diff và danh sách tệp bấm xem trực tiếp">
+            <figcaption><strong>Hình 2.1: Review mã nguồn minh bạch cho Lập trình viên:</strong> Tại mục <em>Source Code · Worktree Diff</em>, bấm trực tiếp vào nút <code>Commit · Diff</code> (VD: <code>41519e0 · Diff</code>) để mở hộp thoại Git Diff tô màu <code>+ / -</code> (hỗ trợ cả merge commit) hoặc bấm vào từng chip tệp để đọc code ngay trong trình duyệt.</figcaption>
           </figure>
         </section>
 
@@ -249,7 +261,7 @@ bash scripts/ui_audit.sh</code></pre>
           <ul>
             <li><strong>Xem nhật ký chi tiết (Log Modal):</strong> Bấm vào thẻ ticket đang chạy hoặc đã xong để xem chi tiết từng bước (<code>1/5 → 5/5</code>), kết quả Cross-AI PR Review, lệnh verify và log Docker.</li>
             <li><strong>Thử lại (Manual Retry):</strong> Khi một ticket bị <code>failed</code> hoặc <code>blocked</code>, nút <strong>Chạy lại</strong> sẽ cấp thêm <code>budget_grant</code> mới (chống bấm đúp bằng idempotency key) và giữ trọn <code>lifetime_usage</code> trong Telemetry.</li>
-            <li><strong>Yêu cầu nâng cấp / sửa lỗi (Change Request):</strong> Sau khi Deploy xong, chỉ cần nhắn tiếp vào khung chat PM — PM tự tạo ticket <code>CODE-FIX</code> trên worktree mới, qua Cross-AI PR Review &amp; <code>QA-RETEST</code> rồi tự cập nhật Live Preview và build bản APK mới (<code>.v&lt;N+1&gt;</code>)!</li>
+            <li><strong>Yêu cầu nâng cấp / sửa lỗi (Change Request):</strong> Sau khi Deploy xong, chỉ cần nhắn tiếp vào khung chat PM. PM tự tạo ticket <code>CODE-FIX</code> trên worktree mới, qua Cross-AI PR Review &amp; <code>QA-RETEST</code> rồi tự cập nhật Live Preview và build bản APK mới (<code>.v&lt;N+1&gt;</code>).</li>
           </ul>
 
           <figure class="doc-figure">
@@ -258,8 +270,8 @@ bash scripts/ui_audit.sh</code></pre>
               <span>Tab Bảng việc · Kanban Ticket &amp; Telemetry</span>
               <span>Bấm ảnh để phóng to 🔍</span>
             </div>
-            <img src="/static/docs_assets/03-kanban.png" alt="Tab Bảng việc Kanban hiển thị trạng thái các ticket, thời gian chạy và thống kê token">
-            <figcaption><strong>Hình 2.2 — Tab Bảng việc (Kanban):</strong> Theo dõi toàn bộ ticket theo cột trạng thái (<em>Chờ xử lý / Đang chạy / Bị chặn / Hoàn tất</em>), thống kê token mới, tỷ lệ KV-Cache tiết kiệm và mở log trực tiếp.</figcaption>
+            <img src="/static/docs_assets/03-kanban.png?v=2" alt="Tab Bảng việc Kanban hiển thị trạng thái các ticket, thời gian chạy và thống kê token">
+            <figcaption><strong>Hình 2.2: Tab Bảng việc (List / Kanban):</strong> Theo dõi toàn bộ ticket theo trạng thái, tỷ lệ hoàn thành ngay lần đầu (First-Pass), tổng token tiêu thụ và mở log chi tiết từng ticket.</figcaption>
           </figure>
         </section>
       </article>
@@ -292,12 +304,14 @@ bash scripts/ui_audit.sh</code></pre>
           </ol>
         </section>
 
-        <section class="doc-section" id="playbooks-and-handover" data-keywords="domain playbooks saas ecommerce mobile rag landing handover zip executive">
-          <h2>5 Domain Playbooks, Handover ZIP &amp; Tổng quan Công ty <a class="anchor-hash" href="#agency-ops/playbooks-and-handover">#</a></h2>
+        <section class="doc-section" id="playbooks-and-handover" data-keywords="domain playbooks saas ecommerce mobile rag landing handover zip executive studio vault plugin">
+          <h2>Domain Playbooks, Studio Asset Vault, Kho Plugin &amp; Handover ZIP <a class="anchor-hash" href="#agency-ops/playbooks-and-handover">#</a></h2>
           <ul>
-            <li><strong>5 Domain Playbooks theo ngành (<code>core/skills/domains/</code>):</strong> Tự động nhận diện và áp dụng bộ tiêu chuẩn thiết kế chuyên sâu cho <code>SaaS / CRM</code>, <code>E-Commerce</code>, <code>Realtime Media / Mobile</code>, <code>AI / RAG Automation</code> và <code>Landing / Agency</code>.</li>
-            <li><strong>1-Click Client Handover ZIP (<code>GET /api/projects/{id}/handover/download</code>):</strong> Đóng gói chỉn chu 1 file ZIP bàn giao khách hàng gồm mã nguồn sạch (đã lọc cache/git/secret), <code>README_HANDOVER.md</code> tổng hợp hướng dẫn chạy, bản xuất PRD/ADR/API Contract, báo cáo QA và link APK/Preview.</li>
-            <li><strong>Tổng quan Công ty (Tab Executive Dashboard · <code>GET /api/executive/overview</code>):</strong> Bảng điều hành toàn tổ chức hiển thị tổng dự án, tỷ lệ hoàn thành, tổng Token mới vs <strong>KV-Cache tiết kiệm</strong> (thường đạt <code>75–85%</code>), số <strong>0-Token Gates</strong> đã chặn lỗi sớm và hiệu suất từng phòng ban.</li>
+            <li><strong>5 Domain Playbooks theo ngành (<code>core/skills/domains/</code>):</strong> Tự động áp dụng tiêu chuẩn thiết kế cho <code>SaaS / CRM</code>, <code>E-Commerce</code>, <code>Realtime Media / Mobile</code>, <code>AI / RAG Automation</code> và <code>Landing / Agency</code>.</li>
+            <li><strong>Studio Asset Vault (<code>studio_vault/</code> &amp; <code>/api/vault/search</code>):</strong> Kho âm thanh/đồ họa/font dùng chung cho nhiều dự án. Thả tài nguyên vào <code>studio_vault/00_INBOX_THA_VAO_DAY/</code> rồi gọi <code>POST /api/vault/reindex</code> để hệ thống tự lập chỉ mục (tùy biến đường dẫn bằng <code>STUDIO_VAULT_HOST_DIR</code> trong <code>.env</code>).</li>
+            <li><strong>Kho Plugin Công ty (Tab Đội ngũ AI):</strong> Cài sẵn các gói tái sử dụng từ Git HTTPS (VD: kit quảng cáo/IAP Flutter) và bật nhanh trong hộp thoại <em>Tạo dự án mới → Tùy chọn nâng cao</em>.</li>
+            <li><strong>1-Click Client Handover ZIP (<code>⋯ Khác → Xuất gói bàn giao</code>):</strong> Đóng gói mã nguồn sạch (đã lọc cache/git/secret), <code>README_HANDOVER.md</code>, PRD/ADR/API Contract và báo cáo QA.</li>
+            <li><strong>Tổng quan Công ty (<code>GET /api/executive/overview</code>):</strong> Thống kê dự án, tỷ lệ KV-Cache tiết kiệm và số lần 17 Gate 0-token chặn lỗi.</li>
           </ul>
         </section>
       </article>
@@ -343,7 +357,7 @@ bash scripts/ui_audit.sh</code></pre>
               <span>http://127.0.0.1:8060/ · AI Worker &amp; Connection Manager</span>
               <span>Bấm ảnh để phóng to 🔍</span>
             </div>
-            <img src="/static/docs_assets/05-worker-manager.png" alt="Giao diện AI Worker Manager hiển thị danh sách CLI Workers, model đang chọn và hạn mức quota">
+            <img src="/static/docs_assets/05-worker-manager.png?v=2" alt="Giao diện AI Worker Manager hiển thị danh sách CLI Workers, model đang chọn, hạn mức quota và nút đổi Dark/Light">
             <figcaption><strong>Hình 4.1 — AI Worker Manager (:8060):</strong> Quản lý nhiều CLI Worker song song, xem trạng thái container, đổi model ngay trên giao diện và theo dõi hạn mức quota theo từng cửa sổ thời gian.</figcaption>
           </figure>
         </section>
@@ -377,7 +391,7 @@ bash scripts/ui_audit.sh</code></pre>
               <span>Tab Đội ngũ AI (:8040) · Gán vai trò &amp; Squad Seats</span>
               <span>Bấm ảnh để phóng to 🔍</span>
             </div>
-            <img src="/static/docs_assets/04-team-seats.png" alt="Tab Đội ngũ AI hiển thị danh sách kết nối, phân công 6 vai trò và mục Squad Seats nâng cao">
+            <img src="/static/docs_assets/04-team-seats.png?v=2" alt="Tab Đội ngũ AI hiển thị danh sách kết nối, phân công 6 vai trò và Kho Plugin Công ty">
             <figcaption><strong>Hình 4.2 — Tab Đội ngũ AI (:8040):</strong> Nút <em>Tải lại kết nối</em> đồng bộ tức thì với `:8060`; nút <em>Kiểm tra toàn bộ</em> chặn gán model lỗi; mục <em>Squad Seats</em> tách riêng <code>Coding:lead</code>.</figcaption>
           </figure>
         </section>
@@ -400,15 +414,14 @@ bash scripts/ui_audit.sh</code></pre>
           </ul>
         </section>
 
-        <section class="doc-section" id="pre-merge-gate" data-keywords="premergegate protected paths xoa test micro gate net diff dotfile">
-          <h2>Cổng PreMergeGate &amp; Chống gian lận verify <a class="anchor-hash" href="#harness-v3/pre-merge-gate">#</a></h2>
-          <p>Cả hai chế độ Coding (<strong>Agentic CLI</strong> và <strong>File/Patch</strong>) đều bắt buộc đi qua cùng một cổng kiểm duyệt <code>PreMergeGate</code> trước khi merge:</p>
+        <section class="doc-section" id="pre-merge-gate" data-keywords="premergegate protected paths xoa test micro gate 17 gate ratchet os ast 1-way flow stub guard">
+          <h2>Ratchet OS: 17 Gate 0-Token &amp; Cổng PreMergeGate <a class="anchor-hash" href="#harness-v3/pre-merge-gate">#</a></h2>
+          <p>Mọi nhánh Coding đều bắt buộc đi qua <strong>17 cổng cơ học 0-token</strong> (<code>core/harness_gates.py</code>, chạy trong &lt;0.2 giây, tốn 0 token LLM) và <code>PreMergeGate</code> trước khi được merge vào <code>main</code>:</p>
           <ul>
-            <li><strong>Trọng tài Verify bất khả xâm phạm:</strong> Lệnh kiểm thử bắt buộc (<code>mandatory_verify_cmds</code>) do Orchestrator nắm giữ kèm kiểm tra <code>get_tree_hash</code> chống tự sửa mã trong lúc chạy verify.</li>
-            <li><strong>Net-Diff chuẩn &amp; Khóa đường dẫn bảo vệ (<code>DEFAULT_PROTECTED_PATHS</code>):</strong> Tính diff ròng so với <code>base_sha</code> (nếu checkpoint resume đã xóa file lỡ tạo nhầm sẽ pass sạch), bảo vệ cả dotfile (<code>.github/*</code>, <code>tests_contract/*</code>, <code>tests_qa_adversarial/*</code>, <code>pytest.ini</code>).</li>
-            <li><strong>Chống xóa test để ép PASS:</strong> Đếm số test baseline (Python, Dart <code>test/testWidgets/blocTest</code>, JS/TS) <em>trước khi Coding chạy</em> và chặn cứng merge nếu số test bị giảm.</li>
-            <li><strong>0-Token Micro-Gates:</strong> Bắt ngay lỗi cú pháp Python, <code>NotImplementedError / UnimplementedError</code> và file HTML stub (<code>&lt; 180 bytes</code>) trong &lt;0.1s trước khi bật Docker.</li>
-            <li><strong>Không bao giờ ghi đè im lặng (bỏ <code>-X theirs</code>):</strong> Khi xung đột Git, hệ thống <code>git merge --abort</code> an toàn kèm <strong>Fencing Token (<code>lease_token</code>)</strong>.</li>
+            <li><strong>Nhóm Kiến trúc &amp; Chất lượng mã (GATE-01 đến GATE-10):</strong> Kiểm tra cú pháp Python bằng <code>ast.parse</code>, <strong>1-Way Flow Guard</strong> (cấm <code>shared/</code> import ngược lên <code>features/</code>), <strong>Stub Guard</strong> (chặn <code>NotImplementedError / UnimplementedError</code> và HTML rỗng), chống xóa test để ép PASS và khóa đường dẫn bảo vệ (<code>.github/*</code>, <code>tests_contract/*</code>).</li>
+            <li><strong>Nhóm Luật thực chiến Mobile &amp; Production (GATE-11 đến GATE-17):</strong> Chặn OOM khi giải nén cloud archive trong RAM (<code>decodeBytes</code>), chặn AdMob Banner quá cỡ, chặn Rewarded Ad timeout &lt;120s, chặn khởi động app không chờ model sẵn sàng, bắt buộc chuẩn hóa input <code>sherpa_onnx</code>, cảnh báo <code>AudioTrack</code> thay vì <code>SoundPool</code> và chặn lỗi giật nền parallax.</li>
+            <li><strong>Cơ chế Ratchet tự leo thang:</strong> Khi một lỗi trong <strong>Bộ nhớ Công ty</strong> (<code>core/lessons_ledger.py</code>) lặp lại ≥ 2 lần, hệ thống tự đánh dấu ưu tiên biến bài học đó thành Gate cơ học 0-token mới.</li>
+            <li><strong>Không ghi đè im lặng (bỏ <code>-X theirs</code>):</strong> Khi xung đột Git, hệ thống <code>git merge --abort</code> an toàn kèm Fencing Token (<code>lease_token</code>).</li>
           </ul>
         </section>
 
@@ -537,16 +550,17 @@ bash scripts/ui_audit.sh</code></pre>
               <span>http://127.0.0.1:8060/#github-ci · Cấu hình GitHub Actions Build Farm</span>
               <span>Bấm ảnh để phóng to 🔍</span>
             </div>
-            <img src="/static/docs_assets/06-github-ci.png" alt="Giao diện cấu hình GitHub Actions Build Farm để tự động biên dịch file Android Release APK">
+            <img src="/static/docs_assets/06-github-ci.png?v=2" alt="Giao diện cấu hình GitHub Actions Build Farm để tự động biên dịch file Android Release APK">
             <figcaption><strong>Hình 6.1 — Cấu hình GitHub CI Build Farm (:8060):</strong> Token mã hóa an toàn trong Fernet Vault; mỗi bản APK có <code>applicationId</code> tăng dần <code>.v&lt;N&gt;</code> và header <code>Cache-Control: no-store</code>.</figcaption>
           </figure>
         </section>
 
-        <section class="doc-section" id="mobile-qa-tools" data-keywords="audio qa benchmark sherpa onnx android emulator redroid adb kvm">
-          <h2>Audio-in-the-Loop QA &amp; Android Device QA (Tuỳ chọn) <a class="anchor-hash" href="#mobile-ci/mobile-qa-tools">#</a></h2>
+        <section class="doc-section" id="mobile-qa-tools" data-keywords="audio qa benchmark sherpa onnx android emulator redroid adb kvm google play release aab keystore">
+          <h2>Google Play Release (<code>.aab</code>) &amp; Mobile QA <a class="anchor-hash" href="#mobile-ci/mobile-qa-tools">#</a></h2>
           <ul>
-            <li><strong>Audio-in-the-Loop QA Benchmark (<code>scripts/audio_qa_benchmark.py</code>):</strong> Bóc trực tiếp 4 tệp ONNX từ bên trong file <code>.apk</code> vừa build, chạy bộ 10 câu giọng đọc tiếng Việt thật (16kHz PCM chuẩn, ngọng N↔L, câu dài chứa cụm mục tiêu, câu tự sửa) với mô phỏng streaming cuốn chiếu <code>250ms</code> để đo độ chính xác và độ trễ <code>ms</code> mà không cần đọc thử bằng miệng!</li>
-            <li><strong>Docker Android Emulator KVM (Profile tuỳ chọn <code>android-qa</code>):</strong> Khi cần cài thử <code>.apk</code> lên máy ảo Android thật (API 33 + <code>libndk_translation</code> chạy được cả <code>arm64-v8a</code>) bằng KVM:
+            <li><strong>Quy trình phát hành Google Play (<code>tools/play_release.py</code> &amp; <code>docs/GOOGLE_PLAY_GUIDE.md</code>):</strong> Hỗ trợ đủ 5 nấc tự động: <code>preflight</code> (kiểm tra sạch <code>applicationId</code>, icon, AdMob ID thật, nhãn app) → <code>keystore</code> (tạo khóa ký Release) → <code>store-pack</code> (xuất icon 512, banner 1024×500, ảnh chụp, Privacy Policy) → <code>build-aab</code> (build trên GitHub Actions có cache NDK/CMake/Pub) → <code>upload</code> qua Play Developer API v3.</li>
+            <li><strong>Audio-in-the-Loop QA Benchmark (<code>scripts/audio_qa_benchmark.py</code>):</strong> Bóc 4 tệp ONNX từ <code>.apk</code> và chạy benchmark 16kHz tiếng Việt tự động để đo độ chính xác và độ trễ <code>ms</code>.</li>
+            <li><strong>Docker Android Emulator KVM (Profile tuỳ chọn <code>android-qa</code>):</strong>
               <div class="code-wrap">
                 <div class="code-head"><span>bash · Khởi động máy ảo Android (chỉ khi cần test Android Device QA)</span><button type="button" class="copy-btn">Copy</button></div>
                 <pre><code>docker compose --profile android-qa up -d --build android-emulator</code></pre>
@@ -592,34 +606,39 @@ bash scripts/ui_audit.sh</code></pre>
                 <td>Kiểm tra ảnh <code>sandbox-flutter</code> đã được build chưa, xem log traceback tại tab <strong>Bảng việc</strong>.</td>
               </tr>
               <tr>
+                <td><code>start-windows.bat / setup.sh báo lỗi Docker hoặc trùng cổng 8040</code></td>
+                <td>Docker Desktop chưa bật hoặc đã có ứng dụng khác chiếm cổng 8040.</td>
+                <td>Mở Docker Desktop trước, sau đó đổi cổng bằng biến môi trường <code>WEB_PORT=8050</code> trong file <code>.env</code> (tham khảo <code>.env.example</code>) hoặc chạy <code>bash scripts/doctor.sh</code> để chẩn đoán.</td>
+              </tr>
+              <tr>
                 <td><code>Chữ trên Flutter Web Preview bị ô vuông</code></td>
                 <td>Trình duyệt chặn tải font từ Google Fonts khi chạy offline.</td>
-                <td>Deploy đã tự nhúng font Roboto cục bộ vào <code>FontManifest.json</code> — chỉ cần bấm <strong>Ctrl+F5</strong> tải lại trang preview.</td>
+                <td>Deploy đã tự nhúng font Roboto cục bộ vào <code>FontManifest.json</code>. Chỉ cần bấm <strong>Ctrl+F5</strong> tải lại trang preview.</td>
               </tr>
               <tr>
                 <td><code>Cài bản APK mới lên điện thoại báo ghi đè / xung đột</code></td>
                 <td>Các bản APK cũ dùng chung <code>applicationId</code>.</td>
-                <td>Từ Outsource v4, GitHub CI tự gắn hậu tố <code>.v&lt;N&gt;</code> và nhãn <code>(vN)</code> cho mỗi lần build để cài song song nhiều bản trên cùng 1 điện thoại.</td>
+                <td>GitHub CI tự gắn hậu tố <code>.v&lt;N&gt;</code> và nhãn <code>(vN)</code> cho mỗi lần build để cài song song nhiều bản trên cùng 1 điện thoại.</td>
               </tr>
             </tbody>
           </table>
         </section>
 
-        <section class="doc-section" id="useful-commands" data-keywords="lenh kiem tra pytest docker logs benchmark pilot audio qa">
-          <h2>Các lệnh kiểm tra, vận hành &amp; Benchmark <a class="anchor-hash" href="#troubleshooting/useful-commands">#</a></h2>
-          <p>Dành cho kỹ sư vận hành, làm việc nhóm hoặc trình diễn hội đồng chấm đồ án:</p>
+        <section class="doc-section" id="useful-commands" data-keywords="lenh kiem tra pytest docker logs doctor ui_audit capture_docs_screenshots">
+          <h2>Các lệnh kiểm tra, vận hành &amp; Audit 0-Token <a class="anchor-hash" href="#troubleshooting/useful-commands">#</a></h2>
+          <p>Chạy trực tiếp tại thư mục gốc <code>ai-orchestrator</code>:</p>
           <div class="code-wrap">
-            <div class="code-head"><span>bash · Chạy toàn bộ 94 bài Unit Test hệ thống</span><button type="button" class="copy-btn">Copy</button></div>
-            <pre><code>cd /data/Projects/TTCS/ai-orchestrator
-.venv/bin/python -m pytest -q</code></pre>
+            <div class="code-head"><span>bash · Khám bệnh môi trường &amp; Quét giao diện 42 màn hình (0 token)</span><button type="button" class="copy-btn">Copy</button></div>
+            <pre><code>bash scripts/doctor.sh
+bash scripts/ui_audit.sh</code></pre>
           </div>
           <div class="code-wrap">
-            <div class="code-head"><span>bash · Chạy Audio-in-the-Loop QA trực tiếp trên file Android APK</span><button type="button" class="copy-btn">Copy</button></div>
-            <pre><code>python3 scripts/audio_qa_benchmark.py --apk /path/to/app-release.apk</code></pre>
+            <div class="code-head"><span>bash · Chạy toàn bộ 70+ bài Unit &amp; Regression Test trong Docker</span><button type="button" class="copy-btn">Copy</button></div>
+            <pre><code>docker run --rm -v "$(pwd):/repo" -w /repo ai-orchestrator-web sh -c 'pip install -q --no-cache-dir --target /tmp/pyt pytest &amp;&amp; PYTHONPATH=/repo:/tmp/pyt python3 -m pytest -o cache_dir=/tmp/pcache tests/ -q'</code></pre>
           </div>
           <div class="code-wrap">
-            <div class="code-head"><span>bash · Rebuild nhanh Web UI / Backend sau khi kéo code mới</span><button type="button" class="copy-btn">Copy</button></div>
-            <pre><code>docker compose up -d --build web
+            <div class="code-head"><span>bash · Rebuild nhanh Web UI / Worker Manager sau khi sửa mã nguồn</span><button type="button" class="copy-btn">Copy</button></div>
+            <pre><code>docker compose up -d --build web manager
 docker compose ps
 docker compose logs --tail=80 web</code></pre>
           </div>
@@ -657,6 +676,6 @@ docker compose logs --tail=80 web</code></pre>
     </div>
   </div>
 
-  <script src="/static/docs.js?v=2"></script>
+  <script src="/static/docs.js?v=3"></script>
 </body>
 </html>
