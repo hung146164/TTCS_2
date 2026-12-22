@@ -8,14 +8,20 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Any
+import time
+from typing import Any, Callable
 
 from ..db import CoreStore
 from ..docker_sandbox import DockerSandboxRunner
 from ..github_ci import GitHubCIConfigStore
 from ..llm_runner import RoleLLMRunner, RoleNotAssignedError
 from ..workspace_git import ProjectWorkspaceManager
-from .helpers import _is_quota_error
+from .helpers import (
+    _is_quota_error,
+    _is_transient_network_error,
+    check_internet_connectivity,
+    compute_network_backoff_seconds,
+)
 from .stage_architect import ArchitectStageMixin
 from .stage_coding import CodingStageMixin
 from .stage_deploy import DeployStageMixin
@@ -42,14 +48,22 @@ class OrchestrationEngine(
         workspace_mgr: ProjectWorkspaceManager | None = None,
         sandbox: DockerSandboxRunner | None = None,
         github_ci_store: GitHubCIConfigStore | None = None,
-        max_concurrency: int = 4,
+        plugin_registry: Any | None = None,
+        max_concurrency: int = 6,
+        connectivity_checker: Callable[[], bool] | None = None,
+        network_wait_max_seconds: int = 7200,
     ):
         self.store = store
         self.runner = runner
         self.workspace_mgr = workspace_mgr or ProjectWorkspaceManager()
         self.sandbox = sandbox or DockerSandboxRunner()
         self.github_ci_store = github_ci_store
+        self.plugin_registry = plugin_registry
         self._max_concurrency = max(1, int(max_concurrency))
+        self._connectivity_checker = connectivity_checker or check_internet_connectivity
+        self._network_wait_max_seconds = max(60, int(network_wait_max_seconds))
+        self._last_net_probe_at: float = 0.0
+        self._last_net_online: bool = True
         self._wakeup = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
         self._active_tasks: set[asyncio.Task[Any]] = set()
@@ -150,13 +164,40 @@ class OrchestrationEngine(
                 logger.exception("Unhandled error in background job task: %s", exc)
         self._wakeup.set()
 
+    def _probe_connectivity_cached(self) -> bool:
+        now = time.monotonic()
+        if (now - self._last_net_probe_at) < 5.0:
+            return self._last_net_online
+        try:
+            online = bool(self._connectivity_checker())
+        except Exception:
+            online = False
+        self._last_net_probe_at = now
+        self._last_net_online = online
+        return online
+
     async def _loop(self) -> None:
         while not self._stop:
             try:
+                allow_network_wait = True
+                if hasattr(self.store, "has_due_network_wait_jobs") and await asyncio.to_thread(
+                    self.store.has_due_network_wait_jobs
+                ):
+                    online = await asyncio.to_thread(self._probe_connectivity_cached)
+                    if not online:
+                        allow_network_wait = False
+                        await asyncio.to_thread(
+                            self.store.postpone_due_network_wait_jobs,
+                            delay_seconds=60,
+                            max_wait_seconds=self._network_wait_max_seconds,
+                        )
                 while not self._stop and len(self._active_tasks) < self._max_concurrency:
+                    claim_kwargs: dict[str, Any] = {"active_job_ids": set(self._active_job_ids)}
+                    if not allow_network_wait:
+                        claim_kwargs["allow_network_wait"] = False
                     job = await asyncio.to_thread(
                         self.store.claim_next_job,
-                        active_job_ids=set(self._active_job_ids),
+                        **claim_kwargs,
                     )
                     if not job:
                         break
@@ -278,6 +319,31 @@ class OrchestrationEngine(
                 or "PreMergeGate CHẶN" in err
                 or "Docker Sandbox verify thất bại" in err
             )
+            is_network = (not is_non_retryable) and _is_transient_network_error(err, exc)
+            if is_network and hasattr(self.store, "defer_job_for_network"):
+                prev_retries = int((job.get("metrics_json") or {}).get("network_retries") or 0)
+                delay_s = compute_network_backoff_seconds(prev_retries)
+                deferred = self.store.defer_job_for_network(
+                    job["id"],
+                    error=err,
+                    delay_seconds=delay_s,
+                    max_wait_seconds=self._network_wait_max_seconds,
+                    lease_token=lease_token,
+                )
+                if deferred is not None:
+                    self._last_net_probe_at = 0.0  # force fresh probe when backoff elapses
+                    if prev_retries == 0:
+                        self.store.add_message(
+                            project_id,
+                            sender="pm",
+                            role="System",
+                            content=(
+                                f"Mạng tạm gián đoạn khi chạy `{job['task_id']}` ({role}). "
+                                f"Hệ thống đã lưu checkpoint & KHÔNG trừ lượt retry; sẽ tự dò mạng và chạy tiếp ngay khi có internet trở lại (chờ tối đa {int(self._network_wait_max_seconds // 60)} phút)."
+                            ),
+                            actions=[f"job.network_wait({job['task_id']})"],
+                        )
+                    return
             updated = self.store.fail_job(job["id"], error=err, block=is_non_retryable, lease_token=lease_token)
             if updated and updated["status"] in ("failed", "blocked"):
                 hint = (

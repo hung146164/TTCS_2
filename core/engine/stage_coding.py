@@ -16,14 +16,31 @@ from pathlib import Path
 from typing import Any
 
 from ..budget_escalation import TaskBudgetTracker, classify_failure, decide_next_coding_action
+from ..coding_squad import (
+    discover_coding_dev_seats,
+    is_dart_fix_worth_running,
+    is_native_only_diff,
+    is_solo_final_integration_task,
+    route_bugs_to_owners,
+    select_parallel_ready_tasks,
+    update_module_ownership,
+)
 from ..company_memory import (
     extract_lesson_from_bugfix,
     extract_lesson_from_pr_finding,
     format_lessons_for_prompt,
     select_relevant_lessons,
 )
+from ..spec_kit import (
+    build_standalone_bugfix_brief,
+    render_constitution,
+    sanitize_bug_slug,
+    write_bugfix_verdict,
+)
 from ..contracts import (
     CodingTaskResponseEnvelope,
+    PRDefenseResponseEnvelope,
+    PRLeadRulingEnvelope,
     PRReviewEnvelope,
     parse_coding_response,
 )
@@ -36,10 +53,23 @@ from ..harness_gates import (
     slice_sandbox_error,
 )
 from ..llm_runner import AgenticNotSupportedError, RoleLLMRunner
+from ..plugin_registry import ensure_flutter_analysis_excludes_packages
 from ..runtime_stacks import get_runtime_stack
+from ..workspace_git import _run_git as _run_git_cmd
 from ..skills import load_domain_playbook, load_stack_skill
-from .helpers import _build_metrics, _merge_usage
-from .prompts import CODING_AGENTIC_PROMPT, CODING_SYSTEM_PROMPT, PR_DIFF_REVIEW_PROMPT
+from .helpers import (
+    TransientNetworkError,
+    _build_metrics,
+    _is_transient_network_error,
+    _merge_usage,
+)
+from .prompts import (
+    CODING_AGENTIC_PROMPT,
+    CODING_SYSTEM_PROMPT,
+    PR_DIFF_REVIEW_PROMPT,
+    PR_LEAD_TIEBREAKER_PROMPT,
+    PR_OWNER_DEFENSE_PROMPT,
+)
 
 
 class CodingStageMixin:
@@ -144,36 +174,177 @@ class CodingStageMixin:
                     done.add(str(item["task_id"]))
         return done
 
-    def enqueue_next_coding_task(self, project_id: str, *, exclude_job_id: str | None = None) -> dict[str, Any] | None:
-        """Schedule the next ready Coding task in Wave/dependency order (1 active coding job per project)."""
-        if self.store.has_active_job(project_id, "Coding", exclude_job_id=exclude_job_id):
-            return None
+    def _list_active_coding_jobs(self, project_id: str, *, exclude_job_id: str | None = None) -> list[dict[str, Any]]:
+        if hasattr(self.store, "list_active_jobs"):
+            return self.store.list_active_jobs(project_id, "Coding", exclude_job_id=exclude_job_id)
+        active = self.store.has_active_job(project_id, "Coding", exclude_job_id=exclude_job_id)
+        return [active] if active else []
+
+    def enqueue_ready_coding_tasks(self, project_id: str, *, exclude_job_id: str | None = None) -> list[dict[str, Any]]:
+        """
+        Schedule ALL dependency-ready Coding tasks that can safely execute IN PARALLEL across distinct
+        configured dev seats (`Coding:dev_1`, `Coding:dev_2`, `Coding:dev_3`) with 0-token `allowed_files`
+        Overlap Guard so concurrent Git Worktrees never conflict.
+        """
         task_art = self.store.get_latest_artifact(project_id, "task_contract")
         if not task_art:
-            return None
+            return []
         tasks = list((task_art.get("data_json") or {}).get("tasks") or [])
         if not tasks:
-            return None
+            return []
 
         done = self._completed_coding_task_ids(project_id)
-        ordered = sorted(tasks, key=lambda t: (int(t.get("wave") or 1), str(t.get("id") or "")))
-        for t in ordered:
-            tid = str(t.get("id") or "")
-            if not tid or tid in done:
+        active_jobs = self._list_active_coding_jobs(project_id, exclude_job_id=exclude_job_id)
+        available_seats, seat_conns = discover_coding_dev_seats(self.runner)
+        seat_usage_counts: dict[str, int] = {s: 0 for s in available_seats}
+        for existing_job in self.store.list_jobs(project_id):
+            if existing_job.get("role") != "Coding":
                 continue
-            deps = set(t.get("depends_on") or [])
-            if deps <= done:
-                job = self.store.enqueue_job(
-                    project_id,
-                    task_id=f"CODE-{tid}",
-                    role="Coding",
-                    title=f"Thi công {tid}: {t.get('title', '')}",
-                    wave=int(t.get("wave") or 1),
-                    payload={"kind": "code_task", "task_id": tid, "task": t},
-                )
-                self.notify()
-                return job
-        return None
+            ep = existing_job.get("payload_json") or {}
+            if ep.get("kind") != "code_task":
+                continue
+            eseat = str(ep.get("seat") or "dev_1").strip()
+            if eseat in seat_usage_counts:
+                seat_usage_counts[eseat] += 1
+        ready_pairs = select_parallel_ready_tasks(
+            tasks,
+            completed_task_ids=done,
+            active_coding_jobs=active_jobs,
+            available_seats=available_seats,
+            seat_connections=seat_conns,
+            seat_usage_counts=seat_usage_counts,
+        )
+        if not ready_pairs:
+            return []
+
+        enqueued: list[dict[str, Any]] = []
+        for t, seat in ready_pairs:
+            tid = str(t.get("id") or "")
+            job = self.store.enqueue_job(
+                project_id,
+                task_id=f"CODE-{tid}",
+                role="Coding",
+                title=f"Thi công {tid} [{seat}]: {t.get('title', '')}",
+                wave=int(t.get("wave") or 1),
+                payload={"kind": "code_task", "task_id": tid, "task": t, "seat": seat},
+            )
+            enqueued.append(job)
+
+        if len(enqueued) > 1:
+            summary_pairs = ", ".join(
+                f"{j['task_id']}→{(j.get('payload_json') or {}).get('seat', 'dev_1')}" for j in enqueued
+            )
+            self.store.add_event(
+                project_id,
+                "Coding",
+                "coding.parallel_wave_dispatched",
+                f"⚡ Phóng song song {len(enqueued)} Dev trên các Git Worktree độc lập: {summary_pairs}",
+                {
+                    "jobs": [
+                        {"job_id": j["id"], "task_id": j["task_id"], "seat": (j.get("payload_json") or {}).get("seat", "dev_1")}
+                        for j in enqueued
+                    ],
+                    "available_seats": available_seats,
+                },
+            )
+        self.notify()
+        return enqueued
+
+    def enqueue_next_coding_task(self, project_id: str, *, exclude_job_id: str | None = None) -> dict[str, Any] | None:
+        """Backward-compatible helper: schedules all ready parallel tasks and returns the first enqueued job."""
+        jobs = self.enqueue_ready_coding_tasks(project_id, exclude_job_id=exclude_job_id)
+        return jobs[0] if jobs else None
+
+    def enqueue_owner_routed_bugfixes(
+        self,
+        project_id: str,
+        *,
+        bugs: list[dict[str, Any]],
+        qa_logs: str = "",
+        user_instruction: str = "",
+        task_prefix: str = "BUGFIX",
+        title_prefix: str = "Sửa lỗi",
+    ) -> list[dict[str, Any]]:
+        """
+        Route QA bugs or user hotfixes directly to the dev seat (`owner_seat`) that authored the affected
+        module(s) and resume its `cli_session_id`! Splits disjoint multi-module bugs into parallel jobs.
+        """
+        src_art = self.store.get_latest_artifact(project_id, "source_code")
+        src_data = (src_art.get("data_json") or {}) if src_art else {}
+        ownership = src_data.get("module_ownership") or {}
+        known_files = list(src_data.get("file_tree") or [])
+        available_seats, _ = discover_coding_dev_seats(self.runner)
+
+        dispatches = route_bugs_to_owners(
+            bugs,
+            ownership,
+            qa_logs=qa_logs,
+            user_instruction=user_instruction,
+            known_files=known_files,
+            available_seats=available_seats,
+        )
+
+        seq_base = len(self.store.list_jobs(project_id)) + 1
+        enqueued: list[dict[str, Any]] = []
+        multi = len(dispatches) > 1
+        for idx, d in enumerate(dispatches):
+            seat = str(d.get("seat") or "dev_1")
+            owner_tid = str(d.get("owner_task_id") or "")
+            d_bugs = list(d.get("bugs") or bugs)
+            tid = f"{task_prefix}-{seq_base + idx:02d}" + (f"-{seat}" if multi else "")
+            owner_tag = f" [{seat}" + (f" · chủ {owner_tid}]" if owner_tid else "]")
+            if user_instruction:
+                title = f"{title_prefix}{owner_tag}: {user_instruction[:65]}"
+            else:
+                title = f"{title_prefix}{owner_tag} ({len(d_bugs)} lỗi)"
+            payload_obj: dict[str, Any] = {
+                "kind": "fix_bugs",
+                "seat": seat,
+                "owner_task_id": owner_tid,
+                "owner_cli_session_id": str(d.get("owner_cli_session_id") or ""),
+                "owner_worker_id": str(d.get("owner_worker_id") or ""),
+                "routing_reason": str(d.get("routing_reason") or ""),
+                "bugs": d_bugs,
+                "qa_logs": qa_logs,
+            }
+            if user_instruction:
+                payload_obj["user_instruction"] = user_instruction
+            job = self.store.enqueue_job(
+                project_id,
+                task_id=tid,
+                role="Coding",
+                title=title,
+                payload=payload_obj,
+            )
+            enqueued.append(job)
+
+        if enqueued:
+            routes_txt = ", ".join(
+                f"{j['task_id']}→{(j.get('payload_json') or {}).get('seat', 'dev_1')}"
+                + (f" ({(j.get('payload_json') or {}).get('routing_reason')})" if (j.get("payload_json") or {}).get("routing_reason") else "")
+                for j in enqueued
+            )
+            self.store.add_event(
+                project_id,
+                "Coding",
+                "coding.owner_routed_bugfix",
+                f"🎯 Định tuyến sửa lỗi theo chính chủ module ({len(enqueued)} luồng): {routes_txt}",
+                {
+                    "parallel": len(enqueued) > 1,
+                    "dispatches": [
+                        {
+                            "job_id": j["id"],
+                            "task_id": j["task_id"],
+                            "seat": (j.get("payload_json") or {}).get("seat", "dev_1"),
+                            "owner_task_id": (j.get("payload_json") or {}).get("owner_task_id", ""),
+                            "routing_reason": (j.get("payload_json") or {}).get("routing_reason", ""),
+                        }
+                        for j in enqueued
+                    ],
+                },
+            )
+            self.notify()
+        return enqueued
 
     def _extract_traceback_files(self, logs: str, project_files: list[str]) -> list[str]:
         """Find existing project files referenced in pytest/Python/Node failure tracebacks for controlled patch escalation."""
@@ -308,6 +479,12 @@ class CodingStageMixin:
                 marker.write_text(manifest_hash, encoding="utf-8")
             except OSError:
                 pass
+        else:
+            install_out = str(res.get("output") or "")
+            if _is_transient_network_error(install_out):
+                raise TransientNetworkError(
+                    f"Mất kết nối mạng trong pha cài gói ({stack_image}): {install_out[-600:]}"
+                )
         return res
 
     async def _run_coding_job(self, job: dict[str, Any]) -> None:
@@ -352,7 +529,44 @@ class CodingStageMixin:
                             "chore: scaffold Flutter Android + Web project template",
                         )
 
+        # Auto-vendor any enabled company plugins (pinned commit SHA) into the project repo BEFORE worktree creation
+        enabled_plugins = list(policy.get("enabled_plugins") or [])
+        if enabled_plugins and getattr(self, "plugin_registry", None) is not None:
+            async with self._git_lock(project_id):
+                repo_dir = await asyncio.to_thread(self.workspace_mgr.ensure_repo, project_id, proj["name"])
+                missing_plugins = [
+                    str(pid_slug)
+                    for pid_slug in enabled_plugins
+                    if (p_meta := self.plugin_registry.get_plugin(str(pid_slug)))
+                    and not (repo_dir / str(p_meta.get("vendor_subdir") or f"packages/{p_meta['id']}")).exists()
+                ]
+                if missing_plugins:
+                    vendored = await asyncio.to_thread(
+                        self.plugin_registry.vendor_plugins_into_project,
+                        repo_dir,
+                        missing_plugins,
+                    )
+                    if vendored:
+                        await asyncio.to_thread(
+                            self.workspace_mgr.commit_direct,
+                            project_id,
+                            [],
+                            f"chore(plugins): vendor {', '.join(v['id'] for v in vendored)}",
+                        )
+                if stack_spec.supports_flutter and (repo_dir / "packages").is_dir():
+                    patched_ao = await asyncio.to_thread(ensure_flutter_analysis_excludes_packages, repo_dir)
+                    if patched_ao:
+                        await asyncio.to_thread(
+                            self.workspace_mgr.commit_direct,
+                            project_id,
+                            [],
+                            "chore(plugins): exclude vendored packages/** from flutter analyze",
+                        )
+
         allowed_files = ["*"] if is_bugfix else list(task_info.get("allowed_files") or ["*"])
+        all_contract_tasks = list(((task_art.get("data_json") or {}).get("tasks") or [])) if task_art else []
+        is_solo_final_integration = (not is_bugfix) and is_solo_final_integration_task(task_info, all_contract_tasks)
+        enforce_task_scope = (not is_bugfix) and (not is_solo_final_integration)
         execution_id = str(job.get("execution_id") or "")
         budget = TaskBudgetTracker.from_dict((job.get("metrics_json") or {}).get("budget"), policy=policy)
         active_seat = str(payload.get("seat") or "dev_1")
@@ -388,13 +602,24 @@ class CodingStageMixin:
         checkpoint_prev_error = str((job.get("metrics_json") or {}).get("checkpoint_error") or job.get("last_error") or "").strip()
         active_cli_session_id = str((job.get("metrics_json") or {}).get("cli_session_id") or "").strip() if resumed_from_checkpoint else ""
         active_cli_worker_id = str((job.get("metrics_json") or {}).get("cli_worker_id") or "").strip() if resumed_from_checkpoint else ""
+        if not active_cli_session_id and is_bugfix:
+            owner_sid = str(payload.get("owner_cli_session_id") or "").strip()
+            owner_wid = str(payload.get("owner_worker_id") or "").strip()
+            if owner_sid:
+                active_cli_session_id = owner_sid
+                active_cli_worker_id = owner_wid
         if resumed_from_checkpoint:
+            was_net_drop = _is_transient_network_error(checkpoint_prev_error)
             self.store.add_event(
                 project_id,
                 "Coding",
                 "coding.checkpoint_resumed",
-                f"Khôi phục Checkpoint cho {task_id} — giữ nguyên mã nguồn đã viết ở lần trước, chỉ sửa phần lỗi còn lại!",
-                {"job_id": job["id"], "task_id": task_id, "execution_id": execution_id},
+                (
+                    f"Khôi phục Checkpoint sau gián đoạn mạng cho {task_id} — giữ nguyên toàn bộ mã nguồn đã viết và làm nốt phần còn lại!"
+                    if was_net_drop
+                    else f"Khôi phục Checkpoint cho {task_id} — giữ nguyên mã nguồn đã viết ở lần trước, chỉ sửa phần lỗi còn lại!"
+                ),
+                {"job_id": job["id"], "task_id": task_id, "execution_id": execution_id, "network_recovery": was_net_drop},
             )
 
         if stack_spec.supports_flutter:
@@ -534,14 +759,26 @@ class CodingStageMixin:
             self.store.list_company_lessons(active_only=True) if hasattr(self.store, "list_company_lessons") else [],
             stack=stack_spec.id,
             product_type=proj.get("product_type", ""),
-            query_text=f"{proj.get('name', '')} {proj.get('description', '')} {task_info.get('title', '')} {str(payload.get('user_instruction') or '')[:800]}",
-            limit=6,
+            query_text=" ".join([
+                str(proj.get("name", "")),
+                str(proj.get("description", "")),
+                str(task_info.get("title", "")),
+                str(task_info.get("objective", "")),
+                " ".join(str(p) for p in allowed_files[:20]),
+                str(payload.get("user_instruction") or "")[:800],
+            ]),
+            limit=8,
         )
-        lessons_block = format_lessons_for_prompt(matched_lessons)
+        lessons_block = format_lessons_for_prompt(matched_lessons, max_chars=3600)
         if lessons_block:
             context["company_lessons"] = lessons_block
             if hasattr(self.store, "record_lesson_applications"):
                 self.store.record_lesson_applications([str(x["id"]) for x in matched_lessons])
+
+        if enabled_plugins and getattr(self, "plugin_registry", None) is not None:
+            plugins_block = self.plugin_registry.format_plugins_prompt_block(enabled_plugins)
+            if plugins_block:
+                context["enabled_plugins_guide"] = plugins_block
 
         if stack_spec.supports_flutter:
             context["flutter_runtime_guidance"] = (
@@ -552,15 +789,50 @@ class CodingStageMixin:
             )
 
         def _build_agentic_mission(extra_note: str = "") -> str:
-            brief_obj = {k: v for k, v in context.items() if k != "repo_snapshot"}
+            # Hoist `studio_constitution`, standalone bugfix protocol, and `company_lessons` out of the JSON blob
+            # and place them prominently at the TOP so the coding agent MUST obey them BEFORE coding!
+            brief_obj = {k: v for k, v in context.items() if k not in ("repo_snapshot", "company_lessons")}
             brief_obj["file_tree"] = repo_snapshot.get("file_tree") or []
             brief_obj["verify_commands"] = default_verify
-            parts = [
-                CODING_AGENTIC_PROMPT.strip(),
+            parts = [CODING_AGENTIC_PROMPT.strip()]
+            constitution_block = render_constitution(
+                stack_spec.id,
+                product_type=proj.get("product_type", ""),
+                hint_text=f"{proj.get('name', '')} {proj.get('description', '')}",
+                workspace_dir=repo_dir,
+                preset=policy.get("spec_kit_preset"),
+                max_chars=2200,
+            )
+            if constitution_block:
+                parts.extend([
+                    "",
+                    "## 📜 HIẾN PHÁP STUDIO (SPEC-KIT CONSTITUTION — BẮT BUỘC TUÂN THỦ)",
+                    constitution_block,
+                ])
+            if is_bugfix and payload.get("standalone_bugfix"):
+                primary_bug = (context.get("bugs_to_fix") or [{}])[0]
+                sdd_bug_brief = build_standalone_bugfix_brief(
+                    str(payload.get("user_instruction") or primary_bug.get("title") or job.get("title") or task_id),
+                    slug=sanitize_bug_slug(str(payload.get("bug_slug") or task_id)),
+                    severity=str(primary_bug.get("severity") or "high"),
+                    repro_steps=str(primary_bug.get("repro_steps") or ""),
+                    expected=str(primary_bug.get("expected") or ""),
+                    actual=str(primary_bug.get("actual") or ""),
+                    affected_files=list(primary_bug.get("affected_files") or []),
+                    stack_id=stack_spec.id,
+                )
+                parts.extend(["", sdd_bug_brief])
+            if lessons_block:
+                parts.extend([
+                    "",
+                    "## ⚠️ TRI THỨC LỖI SAI CẦN TRÁNH (BẮT BUỘC ĐỌC & TUÂN THỦ TRƯỚC KHI VIẾT CODE)",
+                    lessons_block,
+                ])
+            parts.extend([
                 "",
                 "--- NHIỆM VỤ CỤ THỂ TRONG WORKTREE NÀY ---",
                 json.dumps(brief_obj, ensure_ascii=False, indent=2),
-            ]
+            ])
             if extra_note:
                 parts.extend(["", "--- YÊU CẦU BỔ SUNG / LỖI CẦN VÁ NGAY ---", extra_note])
             return "\n".join(parts)
@@ -572,16 +844,25 @@ class CodingStageMixin:
                 if is_resume
                 else f"VÁ LỖI CỤC BỘ TRONG WORKTREE HIỆN TẠI CHO TASK `{task_id}` (KHÔNG đọc lại hay viết lại các file không liên quan!)."
             )
-            return "\n".join([
+            fix_parts = [
                 header,
                 f"- Mục tiêu task: {task_info.get('title', task_id)}",
                 f"- Phạm vi được phép (allowed_files): {', '.join(allowed_files[:14])}",
                 f"- Lệnh verify bắt buộc: {' && '.join(cmds or default_verify)}",
                 "- Quy tắc cứng: chỉ mở & sửa đúng tệp gây lỗi, chạy lại lệnh verify để xác nhận PASS 100%, NGHIÊM CẤM xóa test hoặc chạm `tests_contract/`.",
+            ]
+            if lessons_block:
+                fix_parts.extend([
+                    "",
+                    "--- TRI THỨC LỖI SAI CẦN TRÁNH (NHẮC LẠI) ---",
+                    lessons_block[:1800],
+                ])
+            fix_parts.extend([
                 "",
                 "--- LỖI CẦN VÁ NGAY ---",
                 fix_note,
             ])
+            return "\n".join(fix_parts)
 
         try:
             async def _call_agentic(*, prompt_txt: str, seat_name: str, timeout_s: int) -> tuple[str, dict[str, Any]]:
@@ -663,7 +944,7 @@ class CodingStageMixin:
                     agentic_summary, meta = await _call_agentic(
                         prompt_txt=initial_agentic_prompt,
                         seat_name=active_seat,
-                        timeout_s=360,
+                        timeout_s=1800,
                     )
                     agentic_mode = True
                     agentic_turns += int(meta.get("num_turns") or 1)
@@ -750,9 +1031,23 @@ class CodingStageMixin:
                 changed_files=changed_now,
                 supports_flutter=stack_spec.supports_flutter,
                 supports_python=stack_spec.supports_python,
+                is_bugfix=is_bugfix,
             )
 
             verify_cmds = _compose_verify_commands(code_res.verify_commands_override)
+            native_only_change = bool(stack_spec.supports_flutter and is_native_only_diff(changed_now))
+            if is_bugfix and native_only_change:
+                # Fast-Path: Kotlin/Swift/Gradle-only hotfix does not compile via Flutter Web — drop slow `flutter build web`!
+                filtered_cmds = [c for c in verify_cmds if "flutter build web" not in c.lower()]
+                if filtered_cmds and len(filtered_cmds) < len(verify_cmds):
+                    verify_cmds = filtered_cmds
+                    self.store.add_event(
+                        project_id,
+                        "Coding",
+                        "coding.native_only_fast_verify",
+                        f"⚡ Diff chỉ sửa mã Native ({len(changed_now)} tệp) — bỏ qua `flutter build web` thừa trong bước verify {task_id}!",
+                        {"job_id": job["id"], "task_id": task_id, "changed_files": changed_now[:10]},
+                    )
             verify_timeout = 180 if stack_spec.supports_flutter else 90
 
             async def _execute_verify(cmds: list[str], *, allow_mutation: bool = False) -> dict[str, Any]:
@@ -804,17 +1099,50 @@ class CodingStageMixin:
                 )
                 sandbox_res = await _execute_verify(verify_cmds)
 
-            # 0-Token Mechanical Pre-Fixer (Flutter `dart fix --apply`) on first collect/analyze failure before waking LLM Autofix!
+            # 0-Token Mechanical Pre-Fixer (Flutter `dart fix --apply`) — ONLY when analyzer output shows fixable
+            # lint/deprecation issues (skip wasted ~55s container runs on missing-symbol compile errors!).
             if (
                 not sandbox_res["ok"]
                 and stack_spec.supports_flutter
                 and self.sandbox.enabled
                 and sandbox_res.get("mode") != "micro_gate:0_token"
+                and is_dart_fix_worth_running(str(sandbox_res.get("logs") or ""))
             ):
                 pre_cls = classify_failure(int(sandbox_res.get("exit_code") or 1), str(sandbox_res.get("logs") or ""), commands=verify_cmds)
                 if pre_cls.get("route") == "APP_FAIL" and pre_cls.get("stage") == "collect_build":
                     self._emit_progress(project_id, job, "3.5/5 Chạy 0-token `dart fix --apply` tự sửa lint/cú pháp cơ học trước khi gọi AI…")
-                    mech_res = await _execute_verify(["dart fix --apply", *verify_cmds], allow_mutation=True)
+                    # Snapshot which out-of-scope files were untouched BEFORE `dart fix --apply`,
+                    # then run `dart fix --apply` and immediately revert any out-of-scope edits it touched
+                    # so `PreMerge path gate` is NEVER triggered by mechanical formatting outside `allowed_files`.
+                    before_changed = set(await asyncio.to_thread(self.workspace_mgr.get_changed_files_since, wt_dir, base_sha))
+                    await _execute_verify(["dart fix --apply"], allow_mutation=True)
+                    if allowed_files and allowed_files != ["*"]:
+                        after_changed = await asyncio.to_thread(self.workspace_mgr.get_changed_files_since, wt_dir, base_sha)
+                        newly_touched = [f for f in after_changed if f not in before_changed]
+                        if newly_touched:
+                            scope_check = check_pre_merge_paths(
+                                newly_touched,
+                                allowed_files=allowed_files,
+                                protected_paths=DEFAULT_PROTECTED_PATHS,
+                                enforce_scope=enforce_task_scope,
+                            )
+                            to_revert = sorted(set((scope_check.get("scope_violations") or []) + (scope_check.get("protected_hits") or [])))
+                            if to_revert:
+                                await asyncio.to_thread(
+                                    _run_git_cmd,
+                                    wt_dir,
+                                    ["checkout", "--", *to_revert],
+                                    check=False,
+                                )
+                    has_web_build = any("flutter build web" in c.lower() for c in verify_cmds)
+                    if has_web_build:
+                        quick_check = await _execute_verify(
+                            [c for c in verify_cmds if "flutter build web" not in c.lower()],
+                            allow_mutation=False,
+                        )
+                        mech_res = await _execute_verify(verify_cmds) if quick_check.get("ok") else quick_check
+                    else:
+                        mech_res = await _execute_verify(verify_cmds, allow_mutation=False)
                     if mech_res.get("ok"):
                         sandbox_res = mech_res
                         self.store.add_event(
@@ -958,7 +1286,7 @@ class CodingStageMixin:
                         fix_summary, meta = await _call_agentic(
                             prompt_txt=_build_agentic_fix_mission(fix_note, cmds=verify_cmds, is_resume=False),
                             seat_name=active_seat,
-                            timeout_s=300,
+                            timeout_s=900,
                         )
                         agentic_turns += int(meta.get("num_turns") or 1)
                         acc_usage = _merge_usage(acc_usage, meta.get("usage"))
@@ -1085,6 +1413,7 @@ class CodingStageMixin:
                         changed_files=changed_after_fix,
                         supports_flutter=stack_spec.supports_flutter,
                         supports_python=stack_spec.supports_python,
+                        is_bugfix=is_bugfix,
                     )
                     if not fix_mg["ok"]:
                         micro_gate_fails += 1
@@ -1113,12 +1442,14 @@ class CodingStageMixin:
                 )
 
             # Unified PreMergeGate (enforced identically for BOTH Agentic CLI and File/Patch paths)
+            # Solo final-wave integration tasks (no parallel sibling worktrees) relax `enforce_scope`
+            # so cross-module wiring mismatches can be fixed while `DEFAULT_PROTECTED_PATHS` stays locked.
             final_changed = await asyncio.to_thread(self.workspace_mgr.get_changed_files_since, wt_dir, base_sha)
             path_gate = check_pre_merge_paths(
                 final_changed,
                 allowed_files=allowed_files,
                 protected_paths=DEFAULT_PROTECTED_PATHS,
-                enforce_scope=not is_bugfix,
+                enforce_scope=enforce_task_scope,
                 extra_allowed_files=sorted(all_extra_patch_files),
             )
             if not path_gate["ok"]:
@@ -1142,6 +1473,7 @@ class CodingStageMixin:
                 changed_files=final_changed,
                 supports_flutter=stack_spec.supports_flutter,
                 supports_python=stack_spec.supports_python,
+                is_bugfix=is_bugfix,
             )
             if not final_mg["ok"]:
                 self.store.add_event(
@@ -1244,6 +1576,102 @@ class CodingStageMixin:
                                     "findings": [f.model_dump(mode="json") for f in pr_res.findings],
                                 },
                             )
+                            # Structured Owner PR Defense (max 1 round + Coding:lead tie-breaker):
+                            # Just like a real engineering team, the author who wrote this module can either
+                            # accept & fix OR defend intentional design with evidence — settled in 1 shot by Lead!
+                            should_apply_pr_fix = True
+                            lead_override_directive = ""
+                            if str(policy.get("pr_owner_defense", "on")).lower() != "off":
+                                defense_ctx = {
+                                    "task_id": task_id,
+                                    "owner_seat": active_seat,
+                                    "reviewer_role": pr_rev_role,
+                                    "critical_findings": [f.model_dump(mode="json") for f in crit_findings[:5]],
+                                    "git_diff_excerpt": diff_txt[:6000],
+                                }
+                                defense_res: PRDefenseResponseEnvelope | None = None
+                                try:
+                                    sig_def = inspect.signature(self.runner.invoke_json)
+                                    def_kw: dict[str, Any] = {
+                                        "role": "Coding",
+                                        "system_prompt": PR_OWNER_DEFENSE_PROMPT,
+                                        "user_prompt": json.dumps(defense_ctx, ensure_ascii=False, indent=2),
+                                        "output_type": PRDefenseResponseEnvelope,
+                                        "timeout_seconds": 90,
+                                    }
+                                    if "seat" in sig_def.parameters:
+                                        def_kw["seat"] = active_seat
+                                    defense_res, def_meta = await self.runner.invoke_json(**def_kw)
+                                    if isinstance(defense_res, PRDefenseResponseEnvelope):
+                                        acc_usage = _merge_usage(acc_usage, def_meta.get("usage"))
+                                        llm_calls += int(def_meta.get("llm_calls") or 1)
+                                    else:
+                                        defense_res = None
+                                except Exception:
+                                    defense_res = None
+
+                                if defense_res is not None and defense_res.action == "defend_with_evidence":
+                                    self.store.add_event(
+                                        project_id,
+                                        "Coding",
+                                        "coding.pr_owner_defended",
+                                        f"🛡 Chính chủ ({active_seat}) phản biện PR Review cho {task_id}: {defense_res.summary[:160]}",
+                                        {
+                                            "job_id": job["id"],
+                                            "task_id": task_id,
+                                            "owner_seat": active_seat,
+                                            "defense": defense_res.model_dump(mode="json"),
+                                        },
+                                    )
+                                    # Max 1 round hard cap: Coding:lead settles immediately!
+                                    tie_ctx = {
+                                        "task_id": task_id,
+                                        "reviewer_findings": [f.model_dump(mode="json") for f in crit_findings[:5]],
+                                        "owner_seat": active_seat,
+                                        "owner_defense": defense_res.model_dump(mode="json"),
+                                        "git_diff_excerpt": diff_txt[:6000],
+                                    }
+                                    ruling_res: PRLeadRulingEnvelope | None = None
+                                    try:
+                                        sig_tie = inspect.signature(self.runner.invoke_json)
+                                        tie_kw: dict[str, Any] = {
+                                            "role": "Coding",
+                                            "system_prompt": PR_LEAD_TIEBREAKER_PROMPT,
+                                            "user_prompt": json.dumps(tie_ctx, ensure_ascii=False, indent=2),
+                                            "output_type": PRLeadRulingEnvelope,
+                                            "timeout_seconds": 90,
+                                        }
+                                        if "seat" in sig_tie.parameters:
+                                            tie_kw["seat"] = "lead"
+                                        ruling_res, tie_meta = await self.runner.invoke_json(**tie_kw)
+                                        if isinstance(ruling_res, PRLeadRulingEnvelope):
+                                            acc_usage = _merge_usage(acc_usage, tie_meta.get("usage"))
+                                            llm_calls += int(tie_meta.get("llm_calls") or 1)
+                                        else:
+                                            ruling_res = None
+                                    except Exception:
+                                        ruling_res = None
+
+                                    if ruling_res is not None:
+                                        pr_review_summary["owner_defended"] = True
+                                        pr_review_summary["lead_ruling"] = ruling_res.ruling
+                                        pr_review_summary["lead_reason"] = ruling_res.reason
+                                        self.store.add_event(
+                                            project_id,
+                                            "Coding",
+                                            "coding.pr_lead_ruling",
+                                            f"⚖ Coding:lead chốt hạ PR {task_id} → {ruling_res.ruling}: {ruling_res.reason[:160]}",
+                                            {
+                                                "job_id": job["id"],
+                                                "task_id": task_id,
+                                                "ruling": ruling_res.model_dump(mode="json"),
+                                            },
+                                        )
+                                        if ruling_res.ruling == "uphold_owner":
+                                            should_apply_pr_fix = False
+                                        elif ruling_res.fix_directive:
+                                            lead_override_directive = ruling_res.fix_directive
+
                             # Bounded 1-shot autofix inside the SAME persistent CLI session (high KV-Cache hit!)
                             pr_fix_bullets = "\n".join(
                                 f"- [{f.file_path or 'app'}] {f.title}: {f.detail}"
@@ -1252,16 +1680,17 @@ class CodingStageMixin:
                             )
                             pr_fix_note = (
                                 f"Cross-AI PR Reviewer phát hiện {len(crit_findings)} lỗi CRITICAL trong `git diff` trước khi merge:\n"
-                                f"{pr_fix_bullets}\n\n"
-                                "Hãy vá dứt điểm đúng các lỗi CRITICAL trên và chạy lại lệnh verify để PASS 100%!"
+                                f"{pr_fix_bullets}\n"
+                                + (f"\nChỉ thị chốt hạ từ Coding:lead: {lead_override_directive}\n" if lead_override_directive else "")
+                                + "\nHãy vá dứt điểm đúng các lỗi CRITICAL trên và chạy lại lệnh verify để PASS 100%!"
                             )
                             pr_applied = False
-                            if agentic_mode:
+                            if should_apply_pr_fix and agentic_mode:
                                 try:
                                     fix_s, fix_m = await _call_agentic(
                                         prompt_txt=_build_agentic_fix_mission(pr_fix_note, cmds=verify_cmds, is_resume=False),
                                         seat_name=active_seat,
-                                        timeout_s=240,
+                                        timeout_s=600,
                                     )
                                     agentic_turns += int(fix_m.get("num_turns") or 1)
                                     acc_usage = _merge_usage(acc_usage, fix_m.get("usage"))
@@ -1270,7 +1699,7 @@ class CodingStageMixin:
                                     pr_applied = True
                                 except Exception:
                                     pr_applied = False
-                            else:
+                            elif should_apply_pr_fix:
                                 try:
                                     fix_res, fix_m = await self._invoke_coding(
                                         user_prompt=json.dumps({**context, "pr_review_critical_fixes": pr_fix_note}, ensure_ascii=False, indent=2),
@@ -1314,7 +1743,7 @@ class CodingStageMixin:
                                     final_changed,
                                     allowed_files=allowed_files,
                                     protected_paths=DEFAULT_PROTECTED_PATHS,
-                                    enforce_scope=not is_bugfix,
+                                    enforce_scope=enforce_task_scope,
                                     extra_allowed_files=sorted(all_extra_patch_files),
                                 )
                                 if not re_gate["ok"]:
@@ -1354,12 +1783,96 @@ class CodingStageMixin:
                     raise RuntimeError(
                         f"Mất quyền sở hữu lease cho {task_id} trước khi merge — từ chối publish vào nhánh main."
                     )
+                sig_merge = inspect.signature(self.workspace_mgr.commit_and_merge_worktree)
+                merge_kw: dict[str, Any] = {"execution_id": execution_id}
+                if "base_sha" in sig_merge.parameters:
+                    merge_kw["base_sha"] = base_sha
                 merged = await asyncio.to_thread(
                     self.workspace_mgr.commit_and_merge_worktree,
                     project_id,
                     task_id,
                     f"{task_id}: {code_res.summary[:90]}",
-                    execution_id=execution_id,
+                    **merge_kw,
+                )
+
+                # Atomic read-modify-write of `source_code` artifact + `module_ownership` INSIDE `_git_lock`
+                # so 2-3 parallel Dev seats finishing simultaneously NEVER clobber each other's completed_tasks!
+                elapsed = round(time.monotonic() - started, 1)
+                latest_src = self.store.get_latest_artifact(project_id, "source_code") or prev_src
+                prev_data = (latest_src.get("data_json") or {}) if latest_src else {}
+                completed_list = list(prev_data.get("completed_tasks") or [])
+                if not is_bugfix:
+                    completed_list = [c for c in completed_list if c.get("task_id") != task_id]
+                    completed_list.append(
+                        {
+                            "task_id": task_id,
+                            "title": task_info.get("title", task_id),
+                            "wave": int(task_info.get("wave") or 1),
+                            "owner_seat": active_seat,
+                            "commit_sha": merged["commit_sha"],
+                            "changed_files": merged["changed_files"],
+                            "verify_ok": True,
+                            "verify_logs": sandbox_res["logs"][-2000:],
+                            "summary": code_res.summary,
+                            "duration_s": elapsed,
+                        }
+                    )
+                commits = list(prev_data.get("commits") or [])
+                commits.append(
+                    {
+                        "task_id": task_id,
+                        "owner_seat": active_seat,
+                        "sha": merged["commit_sha"],
+                        "message": code_res.summary[:140],
+                        "files": merged["changed_files"],
+                    }
+                )
+                ownership_task_key = str(payload.get("owner_task_id") or task_id) if is_bugfix else task_id
+                ownership_map = update_module_ownership(
+                    prev_data.get("module_ownership"),
+                    task_id=ownership_task_key,
+                    title=task_info.get("title", ownership_task_key),
+                    owner_seat=active_seat,
+                    worker_id=active_cli_worker_id or str(meta.get("worker_id") or ""),
+                    connection_name=str(meta.get("connection_name") or ""),
+                    cli_session_id=active_cli_session_id,
+                    changed_files=merged.get("changed_files") or [],
+                    rationale=code_res.summary,
+                )
+
+                total_tasks = len((task_art.get("data_json") or {}).get("tasks") or []) if task_art else len(completed_list)
+                all_done = (not is_bugfix) and total_tasks > 0 and len(completed_list) >= total_tasks
+                merged_native_only = bool(stack_spec.supports_flutter and is_native_only_diff(merged.get("changed_files") or []))
+                verify_reusable = bool(sandbox_res.get("ok")) and not bool(merged.get("main_advanced"))
+
+                creator = f"Coding:{active_seat} ({meta['connection_name']} · {meta['model']} · {elapsed}s)"
+                saved_src = self.store.save_artifact(
+                    project_id,
+                    kind="source_code",
+                    title="Source Code · Worktree Diff",
+                    stage_label="Giai đoạn 3",
+                    owner_role="Coding",
+                    status="approved" if all_done else "in_review",
+                    data={
+                        "completed_tasks": completed_list,
+                        "total_tasks": total_tasks,
+                        "commits": commits[-25:],
+                        "file_tree": merged["file_tree"],
+                        "module_ownership": ownership_map,
+                        "latest_task_id": task_id,
+                        "latest_owner_seat": active_seat,
+                        "latest_diff": merged["diff_text"],
+                        "latest_changed_files": merged.get("changed_files") or [],
+                        "latest_verify": sandbox_res,
+                        "latest_verify_head_sha": merged.get("head_sha") or merged.get("commit_sha") or "",
+                        "latest_verify_reusable": verify_reusable,
+                        "latest_synced_web_build": bool(merged.get("synced_web_build")),
+                        "latest_native_only": merged_native_only,
+                        "workspace_isolated": True,
+                    },
+                    diagrams=[],
+                    validation={"valid": True, "completed": len(completed_list), "total": total_tasks, "sandbox_ok": True},
+                    created_by=creator,
                 )
         except BaseException as exc:
             # User explicit Cancel -> clean rollback (clear checkpoint too).
@@ -1393,80 +1906,34 @@ class CodingStageMixin:
                 if isinstance(exc, asyncio.CancelledError):
                     cp_patch["cli_session_id"] = ""
                     cp_patch["cli_worker_id"] = ""
-                elif active_cli_session_id:
-                    cp_patch["cli_session_id"] = active_cli_session_id
-                    cp_patch["cli_worker_id"] = active_cli_worker_id
+                else:
+                    recovered_sid = active_cli_session_id
+                    if not recovered_sid:
+                        m_sid = re.search(r"\[sid=([A-Za-z0-9._:-]{6,128})\]", str(exc))
+                        if m_sid:
+                            recovered_sid = m_sid.group(1)
+                    if recovered_sid:
+                        cp_patch["cli_session_id"] = recovered_sid
+                        if active_cli_worker_id:
+                            cp_patch["cli_worker_id"] = active_cli_worker_id
                 self.store.update_job_metrics(job["id"], cp_patch)
             except Exception:
                 pass
             await asyncio.to_thread(self.workspace_mgr.cleanup_worktree, project_id, task_id, execution_id=execution_id)
             raise
 
-        elapsed = round(time.monotonic() - started, 1)
-        prev_data = (prev_src.get("data_json") or {}) if prev_src else {}
-        completed_list = list(prev_data.get("completed_tasks") or [])
-        if not is_bugfix:
-            completed_list = [c for c in completed_list if c.get("task_id") != task_id]
-            completed_list.append(
-                {
-                    "task_id": task_id,
-                    "title": task_info.get("title", task_id),
-                    "wave": int(task_info.get("wave") or 1),
-                    "commit_sha": merged["commit_sha"],
-                    "changed_files": merged["changed_files"],
-                    "verify_ok": True,
-                    "verify_logs": sandbox_res["logs"][-2000:],
-                    "summary": code_res.summary,
-                    "duration_s": elapsed,
-                }
-            )
-        commits = list(prev_data.get("commits") or [])
-        commits.append(
-            {
-                "task_id": task_id,
-                "sha": merged["commit_sha"],
-                "message": code_res.summary[:140],
-                "files": merged["changed_files"],
-            }
-        )
-
-        total_tasks = len((task_art.get("data_json") or {}).get("tasks") or []) if task_art else len(completed_list)
-        all_done = (not is_bugfix) and total_tasks > 0 and len(completed_list) >= total_tasks
-
-        creator = f"Coding ({meta['connection_name']} · {meta['model']} · {elapsed}s)"
-        saved_src = self.store.save_artifact(
-            project_id,
-            kind="source_code",
-            title="Source Code · Worktree Diff",
-            stage_label="Giai đoạn 3",
-            owner_role="Coding",
-            status="approved" if all_done else "in_review",
-            data={
-                "completed_tasks": completed_list,
-                "total_tasks": total_tasks,
-                "commits": commits[-25:],
-                "file_tree": merged["file_tree"],
-                "latest_task_id": task_id,
-                "latest_diff": merged["diff_text"],
-                "latest_verify": sandbox_res,
-                "workspace_isolated": True,
-            },
-            diagrams=[],
-            validation={"valid": True, "completed": len(completed_list), "total": total_tasks, "sandbox_ok": True},
-            created_by=creator,
-        )
-
         actions = [
-            f"{meta['connection_name']} · {meta['model']} · {elapsed}s",
+            f"{meta['connection_name']} ({active_seat}) · {meta['model']} · {elapsed}s",
             f"worktree.merged({task_id}@{merged['commit_sha']})",
             "sandbox.verify=PASS",
             f"artifact.created(source_code@v{saved_src['version']})",
         ]
 
         next_note = ""
+        other_coding_active = bool(self.store.has_active_job(project_id, "Coding", exclude_job_id=job["id"]))
         if is_bugfix:
             dep_art = self.store.get_latest_artifact(project_id, "deployment_manifest")
-            if proj["stage"] >= 5 and dep_art and self.sandbox.enabled:
+            if proj["stage"] >= 5 and dep_art and self.sandbox.enabled and not other_coding_active:
                 dep_data = dep_art.get("data_json") or {}
                 start_cmd = dep_data.get("start_command") or ""
                 prev_port = (dep_data.get("preview") or {}).get("port")
@@ -1483,7 +1950,67 @@ class CodingStageMixin:
                         next_note = f"\n\n🚀 Đã tự động khởi động lại bản chạy thử Docker tại `{refreshed.get('url')}` để bạn F5 kiểm tra ngay!"
                     except Exception:
                         pass
-            if not self.store.has_active_job(project_id, "QA"):
+            if payload.get("standalone_bugfix"):
+                bug_slug = sanitize_bug_slug(str(payload.get("bug_slug") or task_id))
+                changed_list = list(merged.get("changed_files") or [])
+                reg_tests = [
+                    fp for fp in changed_list
+                    if "test" in str(fp).lower() or str(fp).lower().endswith("_test.dart")
+                ]
+                bug_verdict = "verified" if (sandbox_res.get("ok") and changed_list) else "partial"
+                try:
+                    verdict_rec = write_bugfix_verdict(
+                        repo_dir,
+                        slug=bug_slug,
+                        symptom=str(payload.get("user_instruction") or job.get("title") or task_id),
+                        verdict=bug_verdict,
+                        commit_sha=str(merged.get("commit_sha") or merged.get("merge_commit") or ""),
+                        changed_files=changed_list,
+                        sandbox_passed=bool(sandbox_res.get("ok")),
+                        summary=str(envelope.summary if "envelope" in locals() and getattr(envelope, "summary", None) else ""),
+                        regression_tests=reg_tests,
+                    )
+                    self.store.add_event(
+                        project_id,
+                        "Coding",
+                        "spec_kit.bugfix_verdict",
+                        f"🩺 Spec-Kit Bugfix `{bug_slug}`: **{bug_verdict.upper()}** ({len(changed_list)} file · {len(reg_tests)} regression test)",
+                        verdict_rec,
+                    )
+                    actions.append(f"spec_kit.bugfix={bug_verdict}({bug_slug})")
+                    next_note += (
+                        f"\n\n🩺 **Spec-Kit Bugfix (`{bug_slug}`)**: Verdict **`{bug_verdict}`** "
+                        f"· báo cáo lưu tại `.specify/bugs/{bug_slug}/report.md`."
+                    )
+                except Exception:
+                    pass
+                if (
+                    payload.get("auto_build_apk_ci")
+                    and stack_spec.supports_flutter
+                    and bug_verdict == "verified"
+                    and getattr(self, "github_ci_store", None) is not None
+                ):
+                    pub_ci = self.github_ci_store.get_public_config()
+                    if pub_ci.get("configured") and not self.store.has_active_job(project_id, "Deploy"):
+                        ci_seq = len(self.store.list_jobs(project_id)) + 1
+                        ci_mode = str(pub_ci.get("build_mode") or "release")
+                        ci_job = self.store.enqueue_job(
+                            project_id,
+                            role="Deploy",
+                            task_id=f"CI-APK-{ci_seq:02d}",
+                            title=f"Build Android {ci_mode.title()} APK sau Bugfix `{bug_slug}` ({pub_ci['repo']})",
+                            payload={"kind": "ci_build_apk", "build_mode": ci_mode},
+                            wave=6,
+                            max_attempts=1,
+                        )
+                        actions.append(f"dispatch.ci_apk({ci_job['task_id']})")
+                        next_note += f"\n🚀 Đã tự động kích hoạt **GitHub Actions CI APK** (`{ci_job['task_id']}`)."
+
+            if other_coding_active:
+                next_note += "\n\n⏳ Các Dev song song khác vẫn đang hoàn tất phần sửa lỗi của module mình — QA Retest sẽ chạy ngay khi tất cả merge xong."
+            elif payload.get("skip_full_qa"):
+                actions.append("qa.retest_skipped(standalone_bugfix)")
+            elif not self.store.has_active_job(project_id, "QA"):
                 self.store.enqueue_job(
                     project_id,
                     task_id=f"QA-RETEST-{len(self.store.list_jobs(project_id)) + 1:02d}",
@@ -1516,11 +2043,21 @@ class CodingStageMixin:
                     except Exception:
                         pass
         else:
-            next_job = self.enqueue_next_coding_task(project_id, exclude_job_id=job["id"])
-            if next_job:
-                actions.append(f"dispatch.coding({next_job['task_id']})")
-                next_note = f"\n\nTiếp tục tự động thi công gói tiếp theo: **`{next_job['task_id']}`** ({len(completed_list)}/{total_tasks} Task)."
-            elif all_done:
+            next_jobs = self.enqueue_ready_coding_tasks(project_id, exclude_job_id=job["id"])
+            if next_jobs:
+                for nj in next_jobs:
+                    actions.append(f"dispatch.coding({nj['task_id']})")
+                if len(next_jobs) == 1:
+                    nj = next_jobs[0]
+                    nj_seat = (nj.get("payload_json") or {}).get("seat", "dev_1")
+                    next_note = f"\n\nTiếp tục tự động thi công gói tiếp theo: **`{nj['task_id']}`** (`{nj_seat}`) — ({len(completed_list)}/{total_tasks} Task)."
+                else:
+                    launched_txt = ", ".join(
+                        f"**`{nj['task_id']}`** (`{(nj.get('payload_json') or {}).get('seat', 'dev_1')}`)"
+                        for nj in next_jobs
+                    )
+                    next_note = f"\n\n⚡ Phóng **song song {len(next_jobs)} Dev** cùng lúc trên các Worktree riêng: {launched_txt} ({len(completed_list)}/{total_tasks} Task)."
+            elif all_done and not other_coding_active:
                 self.store.update_project(project_id, stage=max(4, proj["stage"]))
                 if not self.store.has_active_job(project_id, "QA"):
                     self.store.enqueue_job(
@@ -1532,6 +2069,8 @@ class CodingStageMixin:
                     )
                     actions.append("dispatch.qa")
                     next_note = f"\n\n🎉 **Đã hoàn tất 100% ({len(completed_list)}/{total_tasks}) Task thi công!** Hệ thống tự động chuyển sang **Giai đoạn 4 (QA)** để kiểm thử độc lập trong Docker Sandbox."
+            elif other_coding_active:
+                next_note = f"\n\n⏳ Đang chờ các Dev song song còn lại trong Wave hoàn tất & merge ({len(completed_list)}/{total_tasks} Task)."
 
         self.store.add_message(
             project_id,

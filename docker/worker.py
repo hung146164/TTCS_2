@@ -54,7 +54,7 @@ class Probe(BaseModel):
 class RunTask(BaseModel):
     prompt: str = Field(min_length=1, max_length=120000)
     model: str = Field(default='', max_length=200)
-    timeout_seconds: int = Field(default=150, ge=15, le=600)
+    timeout_seconds: int = Field(default=150, ge=15, le=1800)
     execution_id: str = Field(default='', max_length=64)
     image_rels: list[str] = Field(default_factory=list, max_length=4)
     session_id: str = Field(default='', max_length=128)
@@ -64,13 +64,61 @@ class RunAgenticTask(BaseModel):
     prompt: str = Field(min_length=1, max_length=120000)
     workdir_rel: str = Field(min_length=1, max_length=300)
     model: str = Field(default='', max_length=200)
-    timeout_seconds: int = Field(default=360, ge=30, le=900)
+    timeout_seconds: int = Field(default=1800, ge=30, le=2400)
     execution_id: str = Field(default='', max_length=64)
     session_id: str = Field(default='', max_length=128)
 
 
-WORKER_PROTOCOL_VERSION = '2.8'
+WORKER_PROTOCOL_VERSION = '2.9'
 SESSION_ID_RE = re.compile(r'^[A-Za-z0-9._-]{4,128}$')
+
+_WORKER_NET_ERR_TOKENS = (
+    'temporary failure in name resolution',
+    'failed host lookup',
+    'name or service not known',
+    'getaddrinfo',
+    'eai_again',
+    'enotfound',
+    'network is unreachable',
+    'no route to host',
+    'connection reset',
+    'connection refused',
+    'connection aborted',
+    'connection timed out',
+    'econnreset',
+    'etimedout',
+    'econnrefused',
+    'tls handshake',
+    'unexpected eof',
+    'stream disconnected',
+    'fetch failed',
+    '502 bad gateway',
+    '503 service unavailable',
+    '504 gateway timeout',
+    'socket hang up',
+    'could not resolve host',
+)
+
+
+def _is_worker_network_error(text: str) -> bool:
+    low = (text or '').lower()
+    if any(k in low for k in ('quota', 'rate limit', 'usage limit', 'http 429', 'too many requests')):
+        return False
+    return any(tok in low for tok in _WORKER_NET_ERR_TOKENS)
+
+
+def _is_worker_quota_error(text: str) -> bool:
+    low = (text or '').lower()
+    return any(k in low for k in ('quota', 'rate limit', 'usage limit', 'http 429', 'too many requests', 'insufficient_quota'))
+
+
+def _extract_partial_session_id(text: str) -> str:
+    if not text:
+        return ''
+    m = re.search(r'"(?:session_id|thread_id|conversation_id)"\s*:\s*"([A-Za-z0-9._-]{6,128})"', text)
+    if m and SESSION_ID_RE.fullmatch(m.group(1)):
+        return m.group(1)
+    return ''
 
 
 @app.post('/cancel/{execution_id}')
@@ -162,11 +210,22 @@ def parse_codex_jsonl(stdout_text: str) -> tuple[str, str, dict[str, int]]:
     )
     return thread_id, last_msg, usage
 
+@asynccontextmanager
+async def _acquire_gate_briefly(timeout_s: float = 20.0):
+    """Wait briefly for concurrent quick control calls (/account, /models, /probe) instead of failing immediately with 409."""
+    try:
+        await asyncio.wait_for(gate.acquire(), timeout_s)
+    except asyncio.TimeoutError:
+        raise HTTPException(409, 'Worker đang bận xử lý tác vụ khác; thử lại sau')
+    try:
+        yield
+    finally:
+        gate.release()
+
+
 @app.post('/probe')
 async def probe(body: Probe):
-    if gate.locked():
-        raise HTTPException(409, 'Worker đang kiểm tra; thử lại sau')
-    async with gate:
+    async with _acquire_gate_briefly(20.0):
         provider = os.environ['CLI_PROVIDER']
         if provider == 'codex':
             login = await asyncio.create_subprocess_exec('codex', 'login', 'status', stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
@@ -321,9 +380,7 @@ async def codex_account():
 
 @app.get('/account')
 async def account():
-    if gate.locked():
-        raise HTTPException(409, 'Worker đang kiểm tra; thử lại sau')
-    async with gate:
+    async with _acquire_gate_briefly(20.0):
         provider = os.environ['CLI_PROVIDER']
         if provider == 'codex':
             return await codex_account()
@@ -492,9 +549,7 @@ async def antigravity_models():
 
 @app.get('/models')
 async def models():
-    if gate.locked():
-        raise HTTPException(409, 'Worker đang xử lý; thử lại sau')
-    async with gate:
+    async with _acquire_gate_briefly(20.0):
         try:
             if os.environ['CLI_PROVIDER'] == 'codex':
                 return await codex_models()
@@ -619,8 +674,13 @@ async def run_prompt(body: RunTask):
 
         used_sid = req_sid
         rc, stdout, stderr, captured_last = await _run_once(used_sid)
-        # Resilient fallback: if resuming an expired/missing session failed, retry once fresh!
-        if used_sid and rc != 0:
+        combined_err = (stderr + b'\n' + stdout).decode(errors='replace')
+        if rc != 0 and _is_worker_network_error(combined_err):
+            keep_sid = used_sid or _extract_partial_session_id(combined_err)
+            sid_tag = f'[sid={keep_sid}] ' if keep_sid else ''
+            raise HTTPException(503, f'[NETWORK_ERROR] {sid_tag}CLI mất kết nối mạng: ' + safe_cli_text(combined_err))
+        # Resilient fallback: ONLY retry fresh if resuming an expired/missing session (never on network/quota errors!)
+        if used_sid and rc != 0 and not _is_worker_quota_error(combined_err):
             used_sid = ''
             rc, stdout, stderr, captured_last = await _run_once('')
 
@@ -778,7 +838,13 @@ async def run_agentic_task(body: RunAgenticTask):
 
         used_sid = req_sid
         rc, stdout, stderr, captured_last = await _run_agentic_once(used_sid)
-        if used_sid and rc != 0:
+        combined_err = (stderr + b'\n' + stdout).decode(errors='replace')
+        if rc != 0 and _is_worker_network_error(combined_err):
+            keep_sid = used_sid or _extract_partial_session_id(combined_err)
+            sid_tag = f'[sid={keep_sid}] ' if keep_sid else ''
+            raise HTTPException(503, f'[NETWORK_ERROR] {sid_tag}Agentic CLI mất kết nối mạng: ' + safe_cli_text(combined_err))
+        # Only drop session_id and retry fresh when the session itself is expired/invalid — NEVER on network/quota drops!
+        if used_sid and rc != 0 and not _is_worker_quota_error(combined_err):
             used_sid = ''
             rc, stdout, stderr, captured_last = await _run_agentic_once('')
 

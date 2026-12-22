@@ -3,17 +3,86 @@
  * Defines: renderRequirementView..renderDeploymentManifestView, refreshPreviewStatusUI, renderArtifacts
  * LoadedBy: web/index.html (4/6)
  */
+function renderScreenBlueprintsSection(screens) {
+  const list = Array.isArray(screens) ? screens : [];
+  if (!list.length) return '';
+  return `
+    <div class="section-block">
+      <h4>📱 Phác thảo Màn hình &amp; Bố cục UX (${list.length} màn hình — duyệt trước khi code)</h4>
+      <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:14px">
+        ${list.map((sc) => {
+          const zones = sc.layout_zones || [];
+          const acts = sc.primary_actions || [];
+          const nexts = sc.next_screens || [];
+          return `
+            <div class="card-surface" style="padding:0;overflow:hidden;border:1px solid var(--border);display:flex;flex-direction:column">
+              <div style="padding:9px 12px;background:#f8f8f6;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;align-items:center;gap:8px">
+                <strong style="font-size:12.5px">${esc(sc.id || 'SCR')} · ${esc(sc.name || '')}</strong>
+                ${(sc.requirement_ids || []).length ? `<code style="font-size:10.5px">${esc(sc.requirement_ids.join(', '))}</code>` : ''}
+              </div>
+              <div style="padding:11px 12px;display:flex;flex-direction:column;gap:8px;flex:1">
+                ${sc.purpose ? `<div class="muted" style="font-size:11.5px;line-height:1.45">${esc(sc.purpose)}</div>` : ''}
+                ${zones.length ? `
+                  <div style="display:flex;flex-direction:column;gap:5px">
+                    ${zones.map((z, idx) => `
+                      <div style="padding:6px 8px;border:1px dashed #cbd5e1;border-radius:6px;background:#fcfcfb;font-size:11.5px;color:var(--ink)">
+                        <span class="muted" style="font-family:var(--font-mono);font-size:10px;margin-right:4px">Z${idx + 1}</span>${esc(z)}
+                      </div>`).join('')}
+                  </div>` : ''}
+                ${acts.length ? `
+                  <div style="display:flex;flex-wrap:wrap;gap:5px;margin-top:2px">
+                    ${acts.map((a) => `<span class="tag" style="font-size:11px;background:#fff5f2;color:#9a3412;border:1px solid #fed7aa">▶ ${esc(a)}</span>`).join('')}
+                  </div>` : ''}
+                ${nexts.length ? `<div class="muted" style="font-size:11px;margin-top:auto;padding-top:6px;border-top:1px solid var(--border)">Điều hướng → <code>${esc(nexts.join(' · '))}</code></div>` : ''}
+              </div>
+            </div>`;
+        }).join('')}
+      </div>
+    </div>`;
+}
+
+function renderStageReviewBanner(kind) {
+  const evs = (snapshot && Array.isArray(snapshot.events)) ? snapshot.events : [];
+  if (!evs.length) return '';
+  let matched = [];
+  if (kind === 'requirement') {
+    matched = evs.filter((e) => ['pm.review_ba_revise', 'pm.review_ba_confirmed', 'ba.challenger_revise', 'ba.challenger_confirmed'].includes(e.event_type));
+  } else if (kind === 'adr') {
+    matched = evs.filter((e) => [
+      'architect.tech_review_issues',
+      'architect.tech_review_passed',
+      'pm.review_architect_revise',
+      'pm.review_architect_confirmed',
+    ].includes(e.event_type));
+  }
+  if (!matched.length) return '';
+  const recent = matched.slice(0, 4);
+  return `
+    <div class="card-surface" style="padding:12px 14px;margin-bottom:16px;border-left:3px solid #bf4520;background:#fffaf8">
+      <div style="font-weight:600;font-size:12.5px;margin-bottom:6px">🛡️ Nhật ký Kiểm duyệt chéo (${recent.length} bước gần nhất)</div>
+      <div style="display:flex;flex-direction:column;gap:5px;font-size:12px;color:var(--ink-secondary)">
+        ${recent.map((e) => {
+          const isPass = e.event_type.endsWith('passed') || e.event_type.endsWith('confirmed');
+          const badge = isPass ? '<span class="tag ok" style="font-size:10.5px">PASS</span>' : '<span class="tag warn" style="font-size:10.5px">REV</span>';
+          return `<div style="display:flex;align-items:flex-start;gap:7px">${badge}<span>${esc(e.summary || e.event_type)}</span></div>`;
+        }).join('')}
+      </div>
+    </div>`;
+}
+
 function renderRequirementView(data) {
   const users = data.target_users || [];
   const inScope = data.in_scope || [];
   const outScope = data.out_of_scope || [];
   const reqs = data.requirements || [];
   const interfaces = data.interfaces || [];
+  const screens = data.screen_blueprints || [];
   const constraints = data.constraints || [];
   const edgeCases = data.edge_cases || [];
   const questions = data.open_questions || [];
 
   return `
+    ${renderStageReviewBanner('requirement')}
     ${data.problem_statement ? `<p style="margin:0 0 14px;font-size:13.5px;color:var(--ink-secondary)">${esc(data.problem_statement)}</p>` : ''}
     ${users.length ? `<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:16px"><span class="muted" style="align-self:center">Đối tượng:</span>${users.map((u) => `<span class="tag">${esc(u)}</span>`).join('')}</div>` : ''}
     <div style="display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-bottom:18px">
@@ -43,6 +112,7 @@ function renderRequirementView(data) {
       </table>
     </div>
 
+    ${renderScreenBlueprintsSection(screens)}
     ${interfaces.length ? `
       <div class="section-block">
         <h4>Giao diện / Interfaces (${interfaces.length})</h4>
@@ -85,7 +155,9 @@ function renderAdrView(data) {
   const decisions = data.decisions || [];
   const folders = data.folder_structure || [];
   const sec = data.security_rules || [];
+  const screens = data.screen_blueprints || [];
   return `
+    ${renderStageReviewBanner('adr')}
     <div class="card-surface" style="padding:16px;margin-bottom:16px">
       <div style="display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap">
         <div><strong>Stack:</strong> ${esc(data.stack_summary || '—')}</div>
@@ -93,6 +165,7 @@ function renderAdrView(data) {
       </div>
       ${data.data_strategy ? `<p class="muted" style="margin:8px 0 0;color:var(--ink-secondary)"><b>Chiến lược dữ liệu:</b> ${esc(data.data_strategy)}</p>` : ''}
     </div>
+    ${renderScreenBlueprintsSection(screens)}
     <div class="section-block">
       <h4>Quyết định kiến trúc (${decisions.length} ADR)</h4>
       <div style="display:flex;flex-direction:column;gap:10px">
@@ -159,19 +232,26 @@ function renderApiContractView(data) {
 function renderTaskContractView(data) {
   const tasks = data.tasks || [];
   const warnings = data.warnings || [];
+  const waveCounts = {};
+  tasks.forEach((t) => { const w = t.wave || 1; waveCounts[w] = (waveCounts[w] || 0) + 1; });
+  const maxParallel = Math.max(1, ...Object.values(waveCounts));
   return `
     <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px">
       <span class="tag ok">Độ phủ FR: ${esc(data.fr_coverage_percent ?? 100)}%</span>
       <span class="tag">${tasks.length} Task · ${(data.waves || []).length} Wave</span>
+      ${maxParallel > 1 ? `<span class="tag ok">⚡ Song song tối đa ${maxParallel} Dev cùng lúc</span>` : '<span class="tag">Tuần tự (1 Dev)</span>'}
       ${(data.uncovered_frs || []).length ? `<span class="tag warn">Chưa phủ: ${esc(data.uncovered_frs.join(', '))}</span>` : ''}
     </div>
     ${warnings.length ? `<div class="card-surface" style="padding:12px;margin-bottom:14px;font-size:12px;color:var(--warn)">${warnings.map((w) => `<div>• ${esc(w)}</div>`).join('')}</div>` : ''}
     <table class="clean-table">
       <thead><tr><th>Task</th><th>Wave</th><th>Mục tiêu &amp; Phụ thuộc</th><th>Phạm vi file (allowed_files)</th><th>Lệnh Verify</th></tr></thead>
-      <tbody>${tasks.map((t) => `
+      <tbody>${tasks.map((t) => {
+        const w = t.wave || 1;
+        const isPar = (waveCounts[w] || 1) > 1;
+        return `
         <tr>
           <td><code>${esc(t.id)}</code><div class="muted">${esc(t.estimated_effort || 'M')}</div></td>
-          <td><span class="tag">Wave ${t.wave || 1}</span></td>
+          <td><span class="tag ${isPar ? 'ok' : ''}">Wave ${w}${isPar ? ' ⚡' : ''}</span></td>
           <td>
             <strong>${esc(t.title)}</strong>
             <div class="muted">${esc(t.objective)}</div>
@@ -179,7 +259,8 @@ function renderTaskContractView(data) {
           </td>
           <td><code style="font-size:11.5px">${esc((t.allowed_files || []).join(', '))}</code></td>
           <td><code style="font-size:11.5px">${esc((t.verify_commands || []).join(' && '))}</code></td>
-        </tr>`).join('')}
+        </tr>`;
+      }).join('')}
       </tbody>
     </table>
   `;
@@ -190,22 +271,38 @@ function renderSourceCodeView(data, projId) {
   const total = data.total_tasks || done.length;
   const files = data.file_tree || [];
   const latestVerify = data.latest_verify || {};
+  const ownershipMap = data.module_ownership || {};
+  const ownershipRows = Object.values(ownershipMap);
+  const evs = (snapshot && Array.isArray(snapshot.events)) ? snapshot.events : [];
+  const prEvents = evs.filter((e) => [
+    'coding.parallel_wave_dispatched',
+    'coding.owner_routed_bugfix',
+    'coding.pr_review_passed',
+    'coding.pr_review_changes_requested',
+    'coding.pr_owner_defended',
+    'coding.pr_lead_ruling',
+  ].includes(e.event_type)).slice(0, 12);
+
   return `
     <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:14px">
       <span class="tag ok">Tiến độ: ${done.length}/${total} Task</span>
       <span class="tag">Git Workspace cô lập trong Docker</span>
       <span class="tag ${latestVerify.ok !== false ? 'ok' : 'danger'}">Sandbox Verify: ${latestVerify.ok !== false ? 'PASS' : 'FAIL'}</span>
+      ${ownershipRows.length ? `<span class="tag">🎯 ${ownershipRows.length} Module đã gắn Chính chủ</span>` : ''}
       <a class="btn sm" href="/api/projects/${esc(projId)}/workspace/download" style="margin-left:auto">Tải mã nguồn (.zip)</a>
     </div>
     ${done.length ? `
       <div class="section-block">
         <h4>Các Task đã hoàn tất &amp; Merge vào main (${done.length})</h4>
         <table class="clean-table">
-          <thead><tr><th>Task</th><th>Wave</th><th>Commit</th><th>Tóm tắt &amp; Tệp tin</th><th>Thời gian</th></tr></thead>
+          <thead><tr><th>Task</th><th>Wave · Chính chủ</th><th>Commit</th><th>Tóm tắt &amp; Tệp tin</th><th>Thời gian</th></tr></thead>
           <tbody>${done.map((t) => `
             <tr>
               <td><code>${esc(t.task_id)}</code></td>
-              <td><span class="tag">Wave ${t.wave || 1}</span></td>
+              <td>
+                <span class="tag">Wave ${t.wave || 1}</span>
+                ${t.owner_seat ? `<div style="margin-top:3px"><span class="tag ok" style="font-size:10.5px">${esc(t.owner_seat)}</span></div>` : ''}
+              </td>
               <td><code>${esc(t.commit_sha || '—')}</code></td>
               <td>
                 <strong>${esc(t.title || t.task_id)}</strong>
@@ -216,6 +313,35 @@ function renderSourceCodeView(data, projId) {
             </tr>`).join('')}
           </tbody>
         </table>
+      </div>` : ''}
+    ${ownershipRows.length ? `
+      <div class="section-block">
+        <h4>🎯 Sổ Sở Hữu Module (Module Ownership — Định tuyến Fix &amp; Phản biện)</h4>
+        <table class="clean-table">
+          <thead><tr><th>Module / Task</th><th>Chính chủ</th><th>Tệp sở hữu</th><th>Session</th></tr></thead>
+          <tbody>${ownershipRows.map((o) => `
+            <tr>
+              <td><code>${esc(o.task_id)}</code><div class="muted">${esc(o.title || '')}</div></td>
+              <td>
+                <span class="tag ok">${esc(o.owner_seat || 'dev_1')}</span>
+                ${o.connection_name ? `<div class="muted" style="font-size:11px;margin-top:2px">${esc(o.connection_name)}</div>` : ''}
+              </td>
+              <td><code style="font-size:11px">${esc((o.owned_files || []).slice(0, 8).join(', '))}${(o.owned_files || []).length > 8 ? ` (+${o.owned_files.length - 8})` : ''}</code></td>
+              <td>${o.cli_session_id ? `<span class="tag ok" style="font-size:10.5px">Hot Cache</span>` : `<span class="muted">—</span>`}</td>
+            </tr>`).join('')}
+          </tbody>
+        </table>
+      </div>` : ''}
+    ${prEvents.length ? `
+      <div class="section-block">
+        <h4>⚖️ Nhật ký Điều phối Song song, PR Review &amp; Phản biện Chính chủ (${prEvents.length})</h4>
+        <div class="card-surface" style="padding:12px;display:flex;flex-direction:column;gap:6px;font-size:12px">
+          ${prEvents.map((e) => {
+            const cls = e.event_type.includes('passed') || e.event_type.includes('parallel') ? 'ok'
+              : (e.event_type.includes('defended') || e.event_type.includes('ruling') || e.event_type.includes('changes') ? 'warn' : '');
+            return `<div style="display:flex;align-items:flex-start;gap:8px"><span class="tag ${cls}" style="font-size:10.5px;flex-shrink:0">${esc(e.event_type.replace('coding.', ''))}</span><span style="color:var(--ink-secondary)">${esc(e.summary || '')}</span></div>`;
+          }).join('')}
+        </div>
       </div>` : ''}
     <div class="section-block">
       <h4>Cây thư mục mã nguồn (${files.length} tệp — bấm vào tệp để xem nội dung)</h4>

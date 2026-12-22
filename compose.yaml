@@ -28,9 +28,11 @@ services:
       CLI_WORKER_REQUIRED: "1"
       ANDROID_ADB_TARGET: ${ANDROID_ADB_TARGET:-android-emulator:5556}
       ADB_VENDOR_KEYS: /adb-keys/adbkey
+      STUDIO_VAULT_DIR: /app/data/studio_vault
     volumes:
       - app-data:/app/data
       - workspaces-data:/app/data/workspaces
+      - ${STUDIO_VAULT_HOST_DIR:-./studio_vault}:/app/data/studio_vault
       - adb-keys:/adb-keys:ro
     networks: [default, docker-control]
     depends_on:

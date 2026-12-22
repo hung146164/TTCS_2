@@ -46,6 +46,18 @@ class OpenQuestion(BaseModel):
     suggested_default: str = Field(default="", max_length=400)
 
 
+class ScreenBlueprintItem(BaseModel):
+    """Structured wireframe blueprint for a primary UI screen shown to users before Gate #1 / Gate #2."""
+
+    id: str = Field(default="SCR-01", min_length=2, max_length=32)
+    name: str = Field(min_length=2, max_length=160)
+    purpose: str = Field(default="", max_length=400)
+    layout_zones: list[str] = Field(default_factory=list, max_length=8)
+    primary_actions: list[str] = Field(default_factory=list, max_length=8)
+    next_screens: list[str] = Field(default_factory=list, max_length=6)
+    requirement_ids: list[str] = Field(default_factory=list)
+
+
 class RequirementArtifact(BaseModel):
     schema_version: Literal["1.0"] = "1.0"
     product_type: str = Field(default="general", max_length=80)
@@ -55,6 +67,7 @@ class RequirementArtifact(BaseModel):
     out_of_scope: list[str] = Field(default_factory=list)
     requirements: list[RequirementItem] = Field(min_length=1, max_length=50)
     interfaces: list[InterfaceItem] = Field(default_factory=list)
+    screen_blueprints: list[ScreenBlueprintItem] = Field(default_factory=list, max_length=12)
     constraints: list[str] = Field(default_factory=list)
     edge_cases: list[str] = Field(default_factory=list)
     open_questions: list[OpenQuestion] = Field(default_factory=list)
@@ -137,6 +150,7 @@ class ADRArtifact(BaseModel):
     decisions: list[ArchitectureDecisionItem] = Field(min_length=1, max_length=20)
     security_rules: list[str] = Field(default_factory=list, max_length=20)
     data_strategy: str = Field(default="", max_length=1500)
+    screen_blueprints: list[ScreenBlueprintItem] = Field(default_factory=list, max_length=12)
     diagrams: list[MermaidDiagram] = Field(default_factory=list)
 
 
@@ -667,6 +681,37 @@ class PRReviewEnvelope(BaseModel):
     )
     summary: str = Field(..., min_length=5, max_length=600)
     findings: list[PRReviewFinding] = Field(default_factory=list, max_length=8)
+
+
+class PRDefenseResponseEnvelope(BaseModel):
+    """Structured 1-round response from the module owner (`owner_seat`) to Cross-AI PR Review findings."""
+
+    action: Literal["accept_and_fix", "defend_with_evidence"] = Field(
+        ...,
+        description="'accept_and_fix' nếu công nhận lỗi thật để tự sửa ngay; 'defend_with_evidence' CHỈ khi code có chủ đích thiết kế & có bằng chứng chứng minh Reviewer hiểu nhầm.",
+    )
+    summary: str = Field(..., min_length=5, max_length=500)
+    defense_argument: str = Field(
+        default="",
+        max_length=1200,
+        description="Lập luận kỹ thuật & dẫn chứng ADR/test/hiệu năng nếu chọn 'defend_with_evidence'",
+    )
+    evidence_refs: list[str] = Field(default_factory=list, max_length=6)
+
+
+class PRLeadRulingEnvelope(BaseModel):
+    """Final 1-round tie-breaker ruling by `Coding:lead` when a module owner defends against PR Review."""
+
+    ruling: Literal["uphold_owner", "override_fix"] = Field(
+        ...,
+        description="'uphold_owner' nếu phản biện của chính chủ có bằng chứng thuyết phục (cho merge); 'override_fix' nếu lỗi thật cần bắt buộc vá.",
+    )
+    reason: str = Field(..., min_length=5, max_length=700)
+    fix_directive: str = Field(
+        default="",
+        max_length=1000,
+        description="Chỉ thị sửa chính xác nếu ruling='override_fix'",
+    )
 
 
 def compact_schema(model_cls: type[BaseModel]) -> str:

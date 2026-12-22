@@ -11,6 +11,7 @@ from pydantic import BaseModel
 
 from .cli_adapters import normalize_usage_dict
 from .contracts import compact_schema, parse_model_json
+from .role_pools import MAX_FALLBACKS_PER_ROLE, is_failover_eligible_error
 
 T = TypeVar("T", bound=BaseModel)
 
@@ -209,6 +210,7 @@ class RoleLLMRunner:
     def __init__(self, resolve_role_connection: Callable[[str], dict[str, Any] | None]):
         self.resolve_role_connection = resolve_role_connection
         self._conn_locks: dict[str, asyncio.Lock] = {}
+        self._active_exec_conns: dict[str, dict[str, Any]] = {}
 
     def _lock_for(self, conn_key: str) -> asyncio.Lock:
         lock = self._conn_locks.get(conn_key)
@@ -216,6 +218,79 @@ class RoleLLMRunner:
             lock = asyncio.Lock()
             self._conn_locks[conn_key] = lock
         return lock
+
+    @staticmethod
+    def _conn_identity(conn: dict[str, Any]) -> str:
+        return str(
+            conn.get("id")
+            or conn.get("worker_id")
+            or f"{conn.get('provider','')}|{conn.get('endpoint','')}|{conn.get('model','')}|{conn.get('name','')}"
+        ).strip()
+
+    def resolve_failover_chain(
+        self,
+        role: str,
+        seat: str | None = None,
+    ) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+        """
+        Return ordered deduplicated `[(conn, seat_meta), ...]` for `(role, seat)`:
+        1. Primary resolved seat (`role:seat` or base `role`).
+        2. If `seat` is a specialist (not `dev_1/2/3`) and distinct from base `role`, base `role`.
+        3. Ordered role fallback slots `role:fallback_1` .. `role:fallback_N`.
+        """
+        resolver = getattr(self, "resolve_role_connection", None)
+        chain: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        seen: set[str] = set()
+
+        primary_conn, primary_meta = self.resolve_seat(role, seat)
+        if primary_conn:
+            ident = self._conn_identity(primary_conn)
+            if ident:
+                seen.add(ident)
+            chain.append((primary_conn, primary_meta))
+
+        if not callable(resolver):
+            return chain
+
+        seat_clean = (seat or "").strip()
+        if seat_clean and seat_clean not in ("dev_1", "dev_2", "dev_3") and primary_meta.get("resolved_seat") != role:
+            base_conn = resolver(role)
+            if base_conn:
+                ident = self._conn_identity(base_conn)
+                if ident and ident not in seen:
+                    seen.add(ident)
+                    chain.append((
+                        base_conn,
+                        {
+                            "requested_seat": primary_meta.get("requested_seat") or f"{role}:{seat_clean}",
+                            "resolved_seat": role,
+                            "is_fallback": True,
+                            "distinct_from_base_role": False,
+                            "connection_id": str(base_conn.get("id") or base_conn.get("name") or ""),
+                        },
+                    ))
+
+        for idx in range(1, MAX_FALLBACKS_PER_ROLE + 1):
+            fb_key = f"{role}:fallback_{idx}"
+            fb_conn = resolver(fb_key)
+            if not fb_conn:
+                continue
+            ident = self._conn_identity(fb_conn)
+            if ident and ident in seen:
+                continue
+            if ident:
+                seen.add(ident)
+            chain.append((
+                fb_conn,
+                {
+                    "requested_seat": primary_meta.get("requested_seat") or (f"{role}:{seat_clean}" if seat_clean else role),
+                    "resolved_seat": fb_key,
+                    "is_fallback": True,
+                    "distinct_from_base_role": True,
+                    "connection_id": str(fb_conn.get("id") or fb_conn.get("name") or ""),
+                },
+            ))
+        return chain
 
     def resolve_seat(self, role: str, seat: str | None = None) -> tuple[dict[str, Any] | None, dict[str, Any]]:
         """
@@ -354,10 +429,13 @@ class RoleLLMRunner:
         }
 
     async def cancel_execution(self, *, role: str, seat: str | None = None, execution_id: str = "") -> bool:
-        """Ask the managed worker controlling `(role, seat)` to stop & confirm termination of `execution_id`."""
+        """Ask the managed worker controlling `(role, seat)` (or active failover worker) to stop `execution_id`."""
         if not execution_id:
             return True
-        conn, _ = self.resolve_seat(role, seat)
+        active_map = getattr(self, "_active_exec_conns", None)
+        conn = active_map.get(execution_id) if isinstance(active_map, dict) else None
+        if not conn:
+            conn, _ = self.resolve_seat(role, seat)
         if not conn or conn.get("provider") != "managed":
             return True
         endpoint = conn.get("endpoint") or ""
@@ -387,40 +465,69 @@ class RoleLLMRunner:
         image_rels: list[str] | None = None,
         session_id: str = "",
     ) -> tuple[T, dict[str, Any]]:
-        conn, seat_meta = self.resolve_seat(role, seat)
-        if not conn:
+        chain = self.resolve_failover_chain(role, seat)
+        if not chain:
+            requested = f"{role}:{seat}" if seat else role
             raise RoleNotAssignedError(
-                f"Vai trò {seat_meta['requested_seat']} chưa được gắn kết nối AI. Hãy vào tab Đội ngũ AI để gán kết nối (API hoặc Worker) cho {role}."
+                f"Vai trò {requested} chưa được gắn kết nối AI. Hãy vào tab Đội ngũ AI để gán kết nối (API hoặc Worker) cho {role}."
             )
 
-        provider = conn["provider"]
-        model = conn.get("model") or ""
-        endpoint = conn.get("endpoint") or ""
-        secret = conn.get("secret") or ""
-        conn_name = conn.get("name") or role
-        lock_key = str(conn.get("worker_id") or conn.get("id") or conn_name)
+        primary_name = str(chain[0][0].get("name") or role)
+        first_failover_reason = ""
+        active_map = getattr(self, "_active_exec_conns", None)
 
-        async with self._lock_for(lock_key):
-            parsed, meta = await self._invoke_json_locked(
-                role=role,
-                provider=provider,
-                model=model,
-                endpoint=endpoint,
-                secret=secret,
-                conn_name=conn_name,
-                conn=conn,
-                system_prompt=system_prompt,
-                user_prompt=user_prompt,
-                output_type=output_type,
-                timeout_seconds=timeout_seconds,
-                execution_id=execution_id,
-                image_paths=image_paths,
-                image_rels=image_rels,
-                session_id=session_id,
-            )
-            meta["seat"] = seat_meta
-            meta["worker_id"] = str(conn.get("worker_id") or endpoint or "")
-            return parsed, meta
+        for idx, (conn, seat_meta) in enumerate(chain):
+            provider = conn["provider"]
+            model = conn.get("model") or ""
+            endpoint = conn.get("endpoint") or ""
+            secret = conn.get("secret") or ""
+            conn_name = conn.get("name") or role
+            lock_key = str(conn.get("worker_id") or conn.get("id") or conn_name)
+            try:
+                async with self._lock_for(lock_key):
+                    if execution_id and isinstance(active_map, dict):
+                        active_map[execution_id] = conn
+                    try:
+                        parsed, meta = await self._invoke_json_locked(
+                            role=role,
+                            provider=provider,
+                            model=model,
+                            endpoint=endpoint,
+                            secret=secret,
+                            conn_name=conn_name,
+                            conn=conn,
+                            system_prompt=system_prompt,
+                            user_prompt=user_prompt,
+                            output_type=output_type,
+                            timeout_seconds=timeout_seconds,
+                            execution_id=execution_id,
+                            image_paths=image_paths,
+                            image_rels=image_rels,
+                            session_id=session_id if idx == 0 else "",
+                        )
+                    finally:
+                        if execution_id and isinstance(active_map, dict):
+                            active_map.pop(execution_id, None)
+                    meta["seat"] = seat_meta
+                    meta["worker_id"] = str(conn.get("worker_id") or endpoint or "")
+                    if idx > 0:
+                        meta["failover"] = {
+                            "used": True,
+                            "from_connection": primary_name,
+                            "to_connection": conn_name,
+                            "fallback_slot": str(seat_meta.get("resolved_seat") or ""),
+                            "reason": first_failover_reason[:240],
+                            "attempts": idx + 1,
+                        }
+                    return parsed, meta
+            except Exception as exc:
+                if idx < len(chain) - 1 and is_failover_eligible_error(exc):
+                    if not first_failover_reason:
+                        first_failover_reason = str(exc)
+                    continue
+                raise
+
+        raise RuntimeError(f"Gọi AI cho role {role} thất bại trên toàn bộ model chính và dự phòng.")
 
     async def _invoke_json_locked(
         self,
@@ -538,75 +645,105 @@ class RoleLLMRunner:
         seat: str | None = None,
         execution_id: str = "",
     ) -> tuple[str, dict[str, Any]]:
-        """Execute a raw text completion (used for delimiter-based multi-file coding outputs)."""
-        conn, seat_meta = self.resolve_seat(role, seat)
-        if not conn:
+        """Execute a raw text completion with automatic failover down the role's fallback chain."""
+        chain = self.resolve_failover_chain(role, seat)
+        if not chain:
+            requested = f"{role}:{seat}" if seat else role
             raise RoleNotAssignedError(
-                f"Vai trò {seat_meta['requested_seat']} chưa được gắn kết nối AI. Hãy vào tab Đội ngũ AI để gán kết nối (API hoặc Worker) cho {role}."
+                f"Vai trò {requested} chưa được gắn kết nối AI. Hãy vào tab Đội ngũ AI để gán kết nối (API hoặc Worker) cho {role}."
             )
 
-        provider = conn["provider"]
-        model = conn.get("model") or ""
-        endpoint = conn.get("endpoint") or ""
-        secret = conn.get("secret") or ""
-        conn_name = conn.get("name") or role
-        lock_key = str(conn.get("worker_id") or conn.get("id") or conn_name)
+        primary_name = str(chain[0][0].get("name") or role)
+        first_failover_reason = ""
+        active_map = getattr(self, "_active_exec_conns", None)
 
-        async with self._lock_for(lock_key):
-            acc_usage = _normalize_usage(None)
-            used_model = model
-            for attempt in range(2):
-                retry_hint = (
-                    "\n\nLƯU Ý QUAN TRỌNG: Lần gọi trước trả về nội dung rỗng. "
-                    "KHÔNG gọi tool, hãy in TRỰC TIẾP các khối <<<SUMMARY>>> và <<<PATCH:...>>> hoặc <<<FILE:...>>> ngay bây giờ."
-                    if attempt > 0
-                    else ""
-                )
-                full_prompt = f"{system_prompt.strip()}\n\n--- INPUT ---\n{user_prompt.strip()}{retry_hint}"
-                if provider == "managed":
-                    manager_url = os.environ.get("WORKER_MANAGER_URL", "http://127.0.0.1:8060").rstrip("/")
-                    async with httpx.AsyncClient(timeout=timeout_seconds + 25) as http:
-                        res = await http.post(
-                            f"{manager_url}/api/workers/{endpoint}/run",
-                            json={"prompt": full_prompt, "timeout_seconds": timeout_seconds, "execution_id": execution_id},
-                        )
-                        if res.status_code != 200:
-                            try:
-                                detail = res.json().get("detail", res.text[:500])
-                            except ValueError:
-                                detail = res.text[:500]
-                            raise RuntimeError(f"Worker {conn_name}: {detail}")
-                        body = res.json()
-                    raw_text = str(body.get("text") or "")
-                    used_model = str(body.get("model") or model or "CLI default")
-                    acc_usage = _merge_usage(acc_usage, _normalize_usage(body.get("usage")))
-                elif provider in ("openai", "gemini", "anthropic", "groq", "compatible"):
-                    raw_text, call_usage = await _call_api_provider(
-                        provider=provider,
-                        endpoint=endpoint,
-                        model=model,
-                        secret=secret,
-                        system_prompt=system_prompt,
-                        user_prompt=user_prompt + retry_hint,
-                        timeout_seconds=timeout_seconds,
-                        json_mode=False,
-                    )
-                    used_model = model
-                    acc_usage = _merge_usage(acc_usage, call_usage)
-                else:
-                    raise RuntimeError(
-                        f"Kết nối {conn_name} dùng loại {provider} không hỗ trợ chạy trong Docker."
-                    )
-                if raw_text.strip():
-                    return raw_text, {
-                        "connection_name": conn_name,
-                        "provider": provider,
-                        "model": used_model,
-                        "usage": acc_usage,
-                        "llm_calls": attempt + 1,
-                        "seat": seat_meta,
-                    }
-            raise ValueError("Model trả về nội dung rỗng")
+        for idx, (conn, seat_meta) in enumerate(chain):
+            provider = conn["provider"]
+            model = conn.get("model") or ""
+            endpoint = conn.get("endpoint") or ""
+            secret = conn.get("secret") or ""
+            conn_name = conn.get("name") or role
+            lock_key = str(conn.get("worker_id") or conn.get("id") or conn_name)
+            try:
+                async with self._lock_for(lock_key):
+                    if execution_id and isinstance(active_map, dict):
+                        active_map[execution_id] = conn
+                    try:
+                        acc_usage = _normalize_usage(None)
+                        used_model = model
+                        for attempt in range(2):
+                            retry_hint = (
+                                "\n\nLƯU Ý QUAN TRỌNG: Lần gọi trước trả về nội dung rỗng. "
+                                "KHÔNG gọi tool, hãy in TRỰC TIẾP các khối <<<SUMMARY>>> và <<<PATCH:...>>> hoặc <<<FILE:...>>> ngay bây giờ."
+                                if attempt > 0
+                                else ""
+                            )
+                            full_prompt = f"{system_prompt.strip()}\n\n--- INPUT ---\n{user_prompt.strip()}{retry_hint}"
+                            if provider == "managed":
+                                manager_url = os.environ.get("WORKER_MANAGER_URL", "http://127.0.0.1:8060").rstrip("/")
+                                async with httpx.AsyncClient(timeout=timeout_seconds + 25) as http:
+                                    res = await http.post(
+                                        f"{manager_url}/api/workers/{endpoint}/run",
+                                        json={"prompt": full_prompt, "timeout_seconds": timeout_seconds, "execution_id": execution_id},
+                                    )
+                                    if res.status_code != 200:
+                                        try:
+                                            detail = res.json().get("detail", res.text[:500])
+                                        except ValueError:
+                                            detail = res.text[:500]
+                                        raise RuntimeError(f"Worker {conn_name}: {detail}")
+                                    body = res.json()
+                                raw_text = str(body.get("text") or "")
+                                used_model = str(body.get("model") or model or "CLI default")
+                                acc_usage = _merge_usage(acc_usage, _normalize_usage(body.get("usage")))
+                            elif provider in ("openai", "gemini", "anthropic", "groq", "compatible"):
+                                raw_text, call_usage = await _call_api_provider(
+                                    provider=provider,
+                                    endpoint=endpoint,
+                                    model=model,
+                                    secret=secret,
+                                    system_prompt=system_prompt,
+                                    user_prompt=user_prompt + retry_hint,
+                                    timeout_seconds=timeout_seconds,
+                                    json_mode=False,
+                                )
+                                used_model = model
+                                acc_usage = _merge_usage(acc_usage, call_usage)
+                            else:
+                                raise RuntimeError(
+                                    f"Kết nối {conn_name} dùng loại {provider} không hỗ trợ chạy trong Docker."
+                                )
+                            if raw_text.strip():
+                                meta: dict[str, Any] = {
+                                    "connection_name": conn_name,
+                                    "provider": provider,
+                                    "model": used_model,
+                                    "usage": acc_usage,
+                                    "llm_calls": attempt + 1,
+                                    "seat": seat_meta,
+                                }
+                                if idx > 0:
+                                    meta["failover"] = {
+                                        "used": True,
+                                        "from_connection": primary_name,
+                                        "to_connection": conn_name,
+                                        "fallback_slot": str(seat_meta.get("resolved_seat") or ""),
+                                        "reason": first_failover_reason[:240],
+                                        "attempts": idx + 1,
+                                    }
+                                return raw_text, meta
+                        raise ValueError("Model trả về nội dung rỗng")
+                    finally:
+                        if execution_id and isinstance(active_map, dict):
+                            active_map.pop(execution_id, None)
+            except Exception as exc:
+                if idx < len(chain) - 1 and is_failover_eligible_error(exc):
+                    if not first_failover_reason:
+                        first_failover_reason = str(exc)
+                    continue
+                raise
+
+        raise RuntimeError(f"Gọi AI text cho role {role} thất bại trên toàn bộ model chính và dự phòng.")
 
     async def invoke_agentic_workspace(
         self,
@@ -614,64 +751,104 @@ class RoleLLMRunner:
         role: str,
         prompt: str,
         workdir_rel: str,
-        timeout_seconds: int = 360,
+        timeout_seconds: int = 1800,
         seat: str | None = None,
         execution_id: str = "",
         session_id: str = "",
     ) -> tuple[str, dict[str, Any]]:
-        """Run a real multi-turn Agentic CLI coding session directly inside an isolated Docker worktree."""
-        conn, seat_meta = self.resolve_seat(role, seat)
-        if not conn:
+        """Run a multi-turn Agentic CLI coding session inside an isolated worktree, with failover across managed fallbacks."""
+        chain = self.resolve_failover_chain(role, seat)
+        if not chain:
+            requested = f"{role}:{seat}" if seat else role
             raise RoleNotAssignedError(
-                f"Vai trò {seat_meta['requested_seat']} chưa được gắn kết nối AI. Hãy vào tab Đội ngũ AI để gán kết nối (API hoặc Worker) cho {role}."
+                f"Vai trò {requested} chưa được gắn kết nối AI. Hãy vào tab Đội ngũ AI để gán kết nối (API hoặc Worker) cho {role}."
             )
-        provider = conn["provider"]
-        if provider != "managed":
+
+        managed_chain = [(c, m) for (c, m) in chain if c.get("provider") == "managed"]
+        has_api_fallback = any(c.get("provider") != "managed" for (c, _m) in chain)
+        if not managed_chain:
+            provider = chain[0][0].get("provider") or "unknown"
             raise AgenticNotSupportedError(f"Provider {provider} không hỗ trợ Agentic Workspace trực tiếp")
 
-        model = conn.get("model") or ""
-        endpoint = conn.get("endpoint") or ""
-        conn_name = conn.get("name") or role
-        worker_id = str(conn.get("worker_id") or endpoint or "")
-        lock_key = str(conn.get("worker_id") or conn.get("id") or conn_name)
+        primary_name = str(managed_chain[0][0].get("name") or role)
+        first_failover_reason = ""
+        active_map = getattr(self, "_active_exec_conns", None)
 
-        async with self._lock_for(lock_key):
-            manager_url = os.environ.get("WORKER_MANAGER_URL", "http://127.0.0.1:8060").rstrip("/")
-            agentic_payload: dict[str, Any] = {
-                "prompt": prompt,
-                "workdir_rel": workdir_rel,
-                "timeout_seconds": timeout_seconds,
-                "execution_id": execution_id,
-            }
-            if session_id:
-                agentic_payload["session_id"] = session_id
-            async with httpx.AsyncClient(timeout=timeout_seconds + 30) as http:
-                res = await http.post(
-                    f"{manager_url}/api/workers/{endpoint}/run-agentic",
-                    json=agentic_payload,
-                )
-                if res.status_code in (404, 501):
-                    raise AgenticNotSupportedError(f"Worker {conn_name} chưa hỗ trợ Agentic Workspace ({res.status_code})")
-                if res.status_code != 200:
+        for idx, (conn, seat_meta) in enumerate(managed_chain):
+            provider = conn["provider"]
+            model = conn.get("model") or ""
+            endpoint = conn.get("endpoint") or ""
+            conn_name = conn.get("name") or role
+            worker_id = str(conn.get("worker_id") or endpoint or "")
+            lock_key = str(conn.get("worker_id") or conn.get("id") or conn_name)
+            try:
+                async with self._lock_for(lock_key):
+                    if execution_id and isinstance(active_map, dict):
+                        active_map[execution_id] = conn
                     try:
-                        detail = res.json().get("detail", res.text[:500])
-                    except ValueError:
-                        detail = res.text[:500]
-                    raise RuntimeError(f"Worker {conn_name}: {detail}")
-                body = res.json()
-            summary = str(body.get("text") or "").strip() or "Agentic Coding đã cập nhật mã nguồn trong worktree."
-            used_model = str(body.get("model") or model or "CLI default")
-            usage = _normalize_usage(body.get("usage"))
-            return summary, {
-                "connection_name": conn_name,
-                "provider": provider,
-                "model": used_model,
-                "usage": usage,
-                "llm_calls": 1,
-                "num_turns": int(body.get("num_turns") or 1),
-                "mode": "agentic_workspace",
-                "seat": seat_meta,
-                "session_id": str(body.get("session_id") or session_id or ""),
-                "resumed": bool(body.get("resumed")),
-                "worker_id": worker_id,
-            }
+                        manager_url = os.environ.get("WORKER_MANAGER_URL", "http://127.0.0.1:8060").rstrip("/")
+                        agentic_payload: dict[str, Any] = {
+                            "prompt": prompt,
+                            "workdir_rel": workdir_rel,
+                            "timeout_seconds": timeout_seconds,
+                            "execution_id": execution_id,
+                        }
+                        if session_id and idx == 0:
+                            agentic_payload["session_id"] = session_id
+                        async with httpx.AsyncClient(timeout=timeout_seconds + 30) as http:
+                            res = await http.post(
+                                f"{manager_url}/api/workers/{endpoint}/run-agentic",
+                                json=agentic_payload,
+                            )
+                            if res.status_code in (404, 501):
+                                raise AgenticNotSupportedError(f"Worker {conn_name} chưa hỗ trợ Agentic Workspace ({res.status_code})")
+                            if res.status_code != 200:
+                                try:
+                                    detail = res.json().get("detail", res.text[:500])
+                                except ValueError:
+                                    detail = res.text[:500]
+                                raise RuntimeError(f"Worker {conn_name}: {detail}")
+                            body = res.json()
+                    finally:
+                        if execution_id and isinstance(active_map, dict):
+                            active_map.pop(execution_id, None)
+                    summary = str(body.get("text") or "").strip() or "Agentic Coding đã cập nhật mã nguồn trong worktree."
+                    used_model = str(body.get("model") or model or "CLI default")
+                    usage = _normalize_usage(body.get("usage"))
+                    meta: dict[str, Any] = {
+                        "connection_name": conn_name,
+                        "provider": provider,
+                        "model": used_model,
+                        "usage": usage,
+                        "llm_calls": 1,
+                        "num_turns": int(body.get("num_turns") or 1),
+                        "mode": "agentic_workspace",
+                        "seat": seat_meta,
+                        "session_id": str(body.get("session_id") or (session_id if idx == 0 else "") or ""),
+                        "resumed": bool(body.get("resumed")),
+                        "worker_id": worker_id,
+                    }
+                    if idx > 0:
+                        meta["failover"] = {
+                            "used": True,
+                            "from_connection": primary_name,
+                            "to_connection": conn_name,
+                            "fallback_slot": str(seat_meta.get("resolved_seat") or ""),
+                            "reason": first_failover_reason[:240],
+                            "attempts": idx + 1,
+                        }
+                    return summary, meta
+            except Exception as exc:
+                if is_failover_eligible_error(exc):
+                    if not first_failover_reason:
+                        first_failover_reason = str(exc)
+                    if idx < len(managed_chain) - 1:
+                        continue
+                    if has_api_fallback:
+                        # All managed workers failed; signal stage_coding to seamlessly fall back to text/API fallback chain
+                        raise AgenticNotSupportedError(
+                            f"Tất cả managed worker cho {role} lỗi ({first_failover_reason[:160]}); chuyển sang API fallback."
+                        ) from exc
+                raise
+
+        raise RuntimeError(f"Agentic Workspace cho role {role} thất bại.")

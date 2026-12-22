@@ -12,6 +12,7 @@ import json
 import time
 from typing import Any
 
+from ..coding_squad import can_reuse_coding_verify_for_qa
 from ..contracts import (
     AdversarialQAPlanEnvelope,
     FRCheckItem,
@@ -21,6 +22,7 @@ from ..contracts import (
 from ..docker_sandbox import FLUTTER_WEB_OFFLINE_FONT_CMD
 from ..qa_triage import build_fail_fast_bugs, build_human_uat_checklist, compute_input_hash
 from ..runtime_stacks import get_runtime_stack
+from ..spec_kit import evaluate_qa_convergence, render_constitution
 from .helpers import _build_metrics, _merge_usage
 from .prompts import QA_ADVERSARIAL_SYSTEM_PROMPT, QA_SYSTEM_PROMPT
 
@@ -61,12 +63,33 @@ class QAStageMixin:
             sorted(file_tree[:80]),
         )
         prev_test_data = (prev_test_art.get("data_json") or {}) if prev_test_art else {}
+        # Only hit 0-token hash cache when HEAD SHA & artifacts match AND Flutter `build/web` is not stale!
+        repo_dir_check = self.workspace_mgr.root / safe_pid
+        repo_web_index = repo_dir_check / "build" / "web" / "index.html"
+        repo_web_js = repo_dir_check / "build" / "web" / "main.dart.js"
+        web_build_fresh = repo_web_index.is_file()
+        if is_flutter and web_build_fresh and repo_web_js.is_file():
+            try:
+                web_mtime = repo_web_js.stat().st_mtime
+                lib_dir = repo_dir_check / "lib"
+                newest_src_mtime = 0.0
+                if lib_dir.is_dir():
+                    for p_src in lib_dir.rglob("*.dart"):
+                        newest_src_mtime = max(newest_src_mtime, p_src.stat().st_mtime)
+                pub_f = repo_dir_check / "pubspec.yaml"
+                if pub_f.is_file():
+                    newest_src_mtime = max(newest_src_mtime, pub_f.stat().st_mtime)
+                if newest_src_mtime > web_mtime + 1.0:
+                    web_build_fresh = False
+            except OSError:
+                pass
         if (
             prev_test_art
             and not payload_qa.get("force")
             and bool(prev_test_data.get("passed"))
             and prev_test_data.get("input_hash") == qa_input_hash
             and git_head_sha
+            and (not is_flutter or not allow_browser or web_build_fresh)
         ):
             elapsed_hit = round(time.monotonic() - started, 1)
             self.store.add_event(
@@ -124,15 +147,76 @@ class QAStageMixin:
         acc_usage = _merge_usage(None, None)
         qa_llm_calls = 0
 
-        self._emit_progress(project_id, job, f"1/4 Chạy kiểm thử nền (Coding tests) trong Docker Sandbox ({stack_spec.id}): {' && '.join(qa_cmds)}")
-        sandbox_res = await asyncio.to_thread(
-            self.sandbox.run_verify,
-            project_id=project_id,
-            workdir_rel=safe_pid,
-            commands=qa_cmds,
-            timeout_seconds=210 if is_flutter else 120,
-            image=stack_spec.sandbox_image,
+        # Fast-Path 0-Token Reuse: if Coding JUST passed Docker Sandbox verify on this exact `git_head_sha`
+        # without `main` advancing, skip duplicate code analyze/test! For Flutter UI, also verify `build/web`
+        # is not stale relative to `lib/` so Playwright NEVER audits an outdated screen bundle.
+        src_art_qa = self.store.get_latest_artifact(project_id, "source_code")
+        src_data_qa = (src_art_qa.get("data_json") or {}) if src_art_qa else {}
+        reuse_ok, reuse_reason = can_reuse_coding_verify_for_qa(
+            src_data_qa,
+            git_head_sha,
+            is_flutter=is_flutter,
+            repo_has_web_build=web_build_fresh,
         )
+        if reuse_ok and not payload_qa.get("force"):
+            cached_v = dict(src_data_qa.get("latest_verify") or {})
+            sandbox_res = {
+                "ok": True,
+                "exit_code": int(cached_v.get("exit_code") or 0),
+                "logs": str(cached_v.get("logs") or "Reused verified Coding Docker Sandbox result on matching HEAD SHA."),
+                "duration_s": 0.0,
+                "mode": f"coding_verify_cache:{reuse_reason}",
+            }
+            self._emit_progress(
+                project_id,
+                job,
+                f"1/4 ⚡ Tái dùng kết quả Coding Sandbox PASS trên cùng commit `{git_head_sha[:7]}` (tiết kiệm ~120s build lặp)!",
+            )
+            self.store.add_event(
+                project_id,
+                "QA",
+                "qa.coding_verify_reused",
+                f"⚡ Tái dùng kết quả Coding Sandbox PASS ({git_head_sha[:7]}) — bỏ qua chạy lặp `{stack_spec.id}` verify trong QA.",
+                {"job_id": job["id"], "git_head_sha": git_head_sha, "reason": reuse_reason},
+            )
+        elif is_flutter and not web_build_fresh and reuse_reason == "missing_web_build_artifact" and allow_browser:
+            # Coding already passed `flutter analyze` + `flutter test` on this exact HEAD SHA; only compile fresh `build/web` for Screen QA!
+            web_only_cmds = [
+                "flutter pub get --offline",
+                "flutter build web --no-wasm-dry-run --no-web-resources-cdn --no-pub",
+                FLUTTER_WEB_OFFLINE_FONT_CMD,
+            ]
+            self._emit_progress(
+                project_id,
+                job,
+                f"1/4 ⚡ Code test đã PASS ở Coding ({git_head_sha[:7]}) — chỉ biên dịch mới `build/web` để QA Màn hình kiểm thử đúng giao diện vừa code…",
+            )
+            sandbox_res = await asyncio.to_thread(
+                self.sandbox.run_verify,
+                project_id=project_id,
+                workdir_rel=safe_pid,
+                commands=web_only_cmds,
+                timeout_seconds=180,
+                image=stack_spec.sandbox_image,
+            )
+            if sandbox_res.get("ok"):
+                self.store.add_event(
+                    project_id,
+                    "QA",
+                    "qa.coding_verify_reused",
+                    f"⚡ Tái dùng kết quả Code test PASS ({git_head_sha[:7]}) & đã biên dịch mới `build/web` cho QA Màn hình.",
+                    {"job_id": job["id"], "git_head_sha": git_head_sha, "reason": "rebuilt_fresh_web_bundle"},
+                )
+        else:
+            self._emit_progress(project_id, job, f"1/4 Chạy kiểm thử nền (Coding tests) trong Docker Sandbox ({stack_spec.id}): {' && '.join(qa_cmds)}")
+            sandbox_res = await asyncio.to_thread(
+                self.sandbox.run_verify,
+                project_id=project_id,
+                workdir_rel=safe_pid,
+                commands=qa_cmds,
+                timeout_seconds=210 if is_flutter else 120,
+                image=stack_spec.sandbox_image,
+            )
 
         req_data = (req_art["data_json"] or {}) if req_art else {}
         adr_data = (adr_art["data_json"] or {}) if adr_art else {}
@@ -161,27 +245,34 @@ class QAStageMixin:
         }
 
         is_retest = bool((job.get("payload_json") or {}).get("retest"))
+        qa_mode = str(policy.get("qa_mode") or "screen_only").strip().lower()
+        enable_adversarial_code_qa = qa_mode == "adversarial_code"
 
-        # Step 2/4: Phase 4 Adversarial QA Cấp 2 (only run if T0 Sandbox PASS & Python stack & not retest!)
+        # Step 2/4: Code QA now lives inside Coding; by default (`screen_only`) QA focuses 100% on
+        # On-Screen Functional & Non-Functional testing (Playwright + Visual/UX inspection).
         adversarial_run: dict[str, Any] = {
             "ok": True,
             "skipped": True,
             "reason": "Bỏ qua QA Cấp 2 vì T0 Sandbox đang FAIL (Fail-Fast 0-token)"
             if not sandbox_res["ok"]
             else (
-                "Chế độ Retest nhanh (0-token): dùng bộ test dự án + BrowserEnv xác định"
-                if is_retest
+                "QA Code đã gộp về phòng Coding — QA chỉ tập trung kiểm thử trên màn hình (chức năng & phi chức năng)"
+                if not enable_adversarial_code_qa
                 else (
-                    "Dự án Flutter/non-Python kiểm thử bằng test native + Playwright (không chạy pytest)"
-                    if (is_flutter or not stack_spec.supports_python)
-                    else "Không sinh thêm test phản biện"
+                    "Chế độ Retest nhanh: dùng kết quả Coding + BrowserEnv trên màn hình"
+                    if is_retest
+                    else (
+                        "Dự án Flutter/non-Python kiểm thử bằng test native + Playwright (không chạy pytest)"
+                        if (is_flutter or not stack_spec.supports_python)
+                        else "Không sinh thêm test phản biện"
+                    )
                 )
             ),
             "logs": "",
             "duration_s": 0.0,
         }
         adv_plan: AdversarialQAPlanEnvelope | None = None
-        if sandbox_res["ok"] and has_py and stack_spec.supports_python and not is_flutter and not is_retest:
+        if enable_adversarial_code_qa and sandbox_res["ok"] and has_py and stack_spec.supports_python and not is_flutter and not is_retest:
             self._emit_progress(project_id, job, "2/4 QA Cấp 2 (Creator vs. Verifier): sinh bộ test phản biện độc lập trên worktree riêng…")
             try:
                 adv_res, adv_meta = await self.runner.invoke_json(
@@ -242,18 +333,31 @@ class QAStageMixin:
                     await asyncio.to_thread(self.workspace_mgr.cleanup_worktree, project_id, qa_wt_id)
 
         # Step 3/4: Phase 4 BrowserEnv Playwright Headless Audit (T1 — only run if T0 Sandbox PASS!)
+        native_only_retest = bool(is_retest and is_flutter and src_data_qa.get("latest_native_only"))
         browser_qa_run: dict[str, Any] = {
             "ok": True,
             "skipped": True,
             "reason": "Bỏ qua BrowserEnv vì T0 Sandbox đang FAIL (Fail-Fast 0-token)"
             if not sandbox_res["ok"]
-            else "Tắt bởi policy hoặc chưa có web entrypoint",
+            else (
+                "⚡ Bỏ qua Playwright Web QA vì bản vá chỉ sửa mã Native Android/iOS (không thay đổi Dart/Web)"
+                if native_only_retest
+                else "Tắt bởi policy hoặc chưa có web entrypoint"
+            ),
             "issues": [],
             "pages": [],
             "screenshots": [],
         }
+        if native_only_retest and sandbox_res["ok"]:
+            self.store.add_event(
+                project_id,
+                "QA",
+                "qa.native_only_web_skipped",
+                "⚡ Diff chỉ sửa mã Native (Android/iOS) — bỏ qua Playwright Web QA thừa trong Retest.",
+                {"job_id": job["id"], "changed_files": (src_data_qa.get("latest_changed_files") or [])[:10]},
+            )
         eff_start_cmd = (adv_plan.start_command.strip() if adv_plan and adv_plan.start_command.strip() else auto_start_cmd)
-        if sandbox_res["ok"] and allow_browser and eff_start_cmd and self.sandbox.enabled and hasattr(self.sandbox, "run_browser_qa"):
+        if sandbox_res["ok"] and allow_browser and not native_only_retest and eff_start_cmd and self.sandbox.enabled and hasattr(self.sandbox, "run_browser_qa"):
             audit_routes: list[str] = list(template_routes)
             if adv_plan:
                 for r in adv_plan.routes_to_audit:
@@ -349,6 +453,14 @@ class QAStageMixin:
                 "console_errors": browser_qa_run.get("console_errors") or [],
                 "failed_requests": browser_qa_run.get("failed_requests") or [],
             },
+            "studio_constitution": render_constitution(
+                stack_spec.id,
+                product_type=proj.get("product_type", ""),
+                hint_text=f"{proj.get('name', '')} {proj.get('description', '')}",
+                workspace_dir=proj.get("workspace_path") or None,
+                preset=policy.get("spec_kit_preset"),
+                max_chars=2000,
+            ),
         }
 
         prev_visual_score = prev_test_data.get("visual_ux_score")
@@ -415,9 +527,9 @@ class QAStageMixin:
                 f"Fail-Fast 0-Token ({failed_tier}): đóng gói {len(ff_bugs)} bug xác định mà không tốn 1 token LLM QA nào!",
                 {"job_id": job["id"], "tier": failed_tier, "bug_count": len(ff_bugs)},
             )
-        elif is_retest and det_all_pass and not prev_failed_visual:
+        elif is_retest and det_all_pass and not prev_failed_visual and not qa_abs_images:
             fr_items = [
-                FRCheckItem(fr_id=str(r.get("id") or "FR"), status="pass", evidence="0-token Retest Fast-Pass: Docker Sandbox & BrowserEnv đều PASS 0 lỗi.")
+                FRCheckItem(fr_id=str(r.get("id") or "FR"), status="pass", evidence="0-token Retest Fast-Pass: không có ảnh màn hình mới cần soi, các chốt chặn xác định đều PASS 0 lỗi.")
                 for r in ((req_art["data_json"] or {}).get("requirements") or [])[:20]
             ] if req_art else []
             qa_res = QAResponseEnvelope(
@@ -551,7 +663,31 @@ class QAStageMixin:
         browser_ok = bool(browser_qa_run.get("skipped") or browser_qa_run.get("ok"))
         has_blocking_bug = any(b.severity in ("critical", "high") for b in combined_bugs)
         qa_pass_flag = True if visual_capped else bool(qa_res.passed)
-        effective_passed = bool(qa_pass_flag and sandbox_res["ok"] and adv_ok and browser_ok and visual_ok and not has_blocking_bug)
+        convergence = evaluate_qa_convergence(
+            req_data,
+            qa_res.model_dump(mode="json"),
+            sandbox_ok=bool(sandbox_res["ok"]),
+            adversarial_ok=bool(adv_ok),
+            browser_ok=bool(browser_ok),
+            visual_ok=bool(visual_ok),
+            bug_list=[b.model_dump(mode="json") for b in combined_bugs],
+        )
+        effective_passed = bool(
+            qa_pass_flag
+            and sandbox_res["ok"]
+            and adv_ok
+            and browser_ok
+            and visual_ok
+            and not has_blocking_bug
+            and convergence["converged"]
+        )
+        self.store.add_event(
+            project_id,
+            "QA",
+            "spec_kit.converge",
+            f"Spec-Kit Convergence Gate: {convergence['verdict']} ({convergence['fr_passed']}/{convergence['fr_total']} FR đạt)",
+            {"job_id": job["id"], **convergence},
+        )
 
         if not self.store.verify_job_lease(job["id"], job.get("lease_token")):
             return
@@ -560,7 +696,7 @@ class QAStageMixin:
         saved_test = self.store.save_artifact(
             project_id,
             kind="test_result",
-            title="Test Result · QA Cấp 2 & BrowserEnv",
+            title="Test Result · QA Màn hình (Chức năng & Phi chức năng)",
             stage_label="Giai đoạn 4",
             owner_role="QA",
             status="in_review",
@@ -578,6 +714,7 @@ class QAStageMixin:
                 "browser_qa": browser_qa_run,
                 "commands": qa_cmds,
                 "fr_checks": [c.model_dump(mode="json") for c in qa_res.fr_checks],
+                "convergence": convergence,
                 "recommendations": qa_res.recommendations,
                 "bug_count": len(combined_bugs),
             },
@@ -589,6 +726,9 @@ class QAStageMixin:
                 "browser_ok": browser_ok,
                 "visual_ok": visual_ok,
                 "visual_ux_score": visual_score,
+                "convergence_verdict": convergence["verdict"],
+                "fr_passed": convergence["fr_passed"],
+                "fr_total": convergence["fr_total"],
                 "bug_count": len(combined_bugs),
                 "screenshots": len(browser_qa_run.get("screenshots") or []),
             },
@@ -600,6 +740,7 @@ class QAStageMixin:
             f"qa.sandbox={'PASS' if sandbox_res['ok'] else 'FAIL'}",
             f"qa.adversarial={'SKIP' if adversarial_run.get('skipped') else ('PASS' if adv_ok else 'FAIL')}",
             f"qa.browser={'SKIP' if browser_qa_run.get('skipped') else ('PASS' if browser_ok else 'FAIL')}",
+            f"spec_kit.converge={convergence['verdict']}({convergence['fr_passed']}/{convergence['fr_total']})",
             *( [f"qa.visual_ux={visual_score}/10"] if visual_score is not None else [] ),
             f"artifact.created(test_result@v{saved_test['version']})",
         ]
@@ -661,21 +802,23 @@ class QAStageMixin:
                 self.notify()
             gate3_note = f"Chế độ **`{mode}`**: QA PASS (Coding + Phản biện + BrowserEnv) → **Tự động duyệt Cổng #3** và chuyển ngay sang phòng **Deploy** bật bản chạy thử Docker!"
         elif not effective_passed and mode == "autonomous" and prior_bugfixes < max_qa_cycles and not self.store.has_active_job(project_id, "Coding"):
-            seq_num = len(self.store.list_jobs(project_id)) + 1
-            bf_job = self.store.enqueue_job(
+            qa_logs_blob = (sandbox_res["logs"][-2000:] + "\n" + str(adversarial_run.get("logs") or "")[-2000:]).strip()
+            bf_jobs = self.enqueue_owner_routed_bugfixes(
                 project_id,
-                task_id=f"BUGFIX-{seq_num:02d}",
-                role="Coding",
-                title=f"Tự động sửa {len(combined_bugs) or 1} lỗi từ QA Cấp 2 (vòng {prior_bugfixes + 1}/{max_qa_cycles})",
-                payload={
-                    "kind": "fix_bugs",
-                    "bugs": [b.model_dump(mode="json") for b in combined_bugs],
-                    "qa_logs": (sandbox_res["logs"][-2000:] + "\n" + str(adversarial_run.get("logs") or "")[-2000:]).strip(),
-                },
+                bugs=[b.model_dump(mode="json") for b in combined_bugs],
+                qa_logs=qa_logs_blob,
+                task_prefix="BUGFIX",
+                title_prefix=f"Tự động sửa lỗi từ QA Cấp 2 (vòng {prior_bugfixes + 1}/{max_qa_cycles})",
             )
-            actions.append(f"auto_bugfix({bf_job['task_id']})")
-            self.notify()
-            gate3_note = f"Chế độ **`autonomous`**: Phát hiện {len(combined_bugs)} lỗi QA → **Tự động giao Coding sửa Bug (`{bf_job['task_id']}`, vòng {prior_bugfixes + 1}/{max_qa_cycles})** rồi kiểm thử lại."
+            for bfj in bf_jobs:
+                actions.append(f"auto_bugfix({bfj['task_id']})")
+            bf_summary = ", ".join(
+                f"`{bfj['task_id']}` (`{(bfj.get('payload_json') or {}).get('seat', 'dev_1')}`)" for bfj in bf_jobs
+            )
+            gate3_note = (
+                f"Chế độ **`autonomous`**: Phát hiện {len(combined_bugs)} lỗi QA → **Tự động định tuyến về đúng chính chủ module sửa Bug "
+                f"({bf_summary}, vòng {prior_bugfixes + 1}/{max_qa_cycles})** rồi kiểm thử lại."
+            )
         else:
             actions.append("gate.opened(GATE-3)")
             gate3_note = (
@@ -696,7 +839,8 @@ class QAStageMixin:
             sender="pm",
             role="PM",
             content=(
-                f"Phòng **QA** ({meta['connection_name']} · `{meta['model']}` · {elapsed}s) đã hoàn tất kiểm thử 3 lớp — Kết quả: {verdict_txt}\n\n"
+                f"Phòng **QA** ({meta['connection_name']} · `{meta['model']}` · {elapsed}s) đã hoàn tất kiểm thử 3 lớp — Kết quả: {verdict_txt}\n"
+                f"{convergence['summary']}\n\n"
                 f"{qa_res.summary}\n\n"
                 f"{gate3_note}"
             ),

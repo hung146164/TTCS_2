@@ -72,3 +72,12 @@ Quy chuẩn thực chiến rút ra từ vận hành thật (BẮT BUỘC tuân t
    - Không để `TODO`, `UnimplementedError`, hoặc widget test chạm `context` sau `dispose()`.
    - KHÔNG tự tạo hay chỉnh sửa `.github/workflows/*.yml` (bị PreMergeGate bảo vệ — Orchestrator GitHub CI đã tự sinh workflow và tự chạy `bash tool/fetch_models.sh` trước khi `flutter build apk`).
    - Lệnh verify trong sandbox `--network none` CHỈ dùng `flutter analyze --no-pub --no-fatal-infos`, `flutter test --no-pub`, `flutter build web --no-pub --no-wasm-dry-run` (KHÔNG ghi `flutter build apk` hay `test -d ~/.pub-cache` vào `verify_commands`).
+
+8. **Chống Crash Android Release APK (BẮT BUỘC cho mọi ứng dụng Flutter)**:
+   - **CẤM để trống `buildTypes.release` trong `android/app/build.gradle.kts`!** Flutter/AGP 8+ mặc định bật R8 full-mode nếu không khai báo, làm xóa/obfuscate `FlutterActivity`, AdMob, Billing và MethodChannel gây **crash ngay khi mở app trên điện thoại thật**. BẮT BUỘC khai báo rõ:
+     - `isMinifyEnabled = false`
+     - `isShrinkResources = false`
+     - `proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")` kèm file `android/app/proguard-rules.pro` giữ nguyên `io.flutter.**`, `com.google.android.gms.ads.**`, `com.google.android.ump.**`, `com.android.billingclient.**`, `androidx.datastore.**`, và package `MainActivity`/`AppWidgetProvider` của ứng dụng.
+     - `ndk { abiFilters += listOf("arm64-v8a") }` để tránh thư mục `lib/armeabi-v7a`/`lib/x86_64` thừa `.so` từ plugin nhưng thiếu `libflutter.so`.
+   - **KHÔNG thêm `purchases_flutter` hay `flutter_monetization_kit_revenuecat` vào `pubspec.yaml`** nếu ứng dụng không thực sự dùng RevenueCat (tránh kéo SDK Amazon IAP / RevenueCat thừa vào APK và `AndroidManifest.xml`).
+   - **UI Flutter an toàn:** Mọi `DropdownButtonFormField` BẮT BUỘC có `isExpanded: true`; mọi `ListTile`/`SwitchListTile` đặt trong khung có nền màu phải bọc bằng `Material(...)` thay vì `Container(BoxDecoration(color: ...))`; kiểm tra asset tùy chọn trên Web qua `AssetManifest.loadFromAssetBundle(rootBundle)` trước khi `rootBundle.load()`.

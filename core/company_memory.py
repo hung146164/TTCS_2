@@ -77,6 +77,42 @@ DEFAULT_SEED_LESSONS: list[dict[str, Any]] = [
         "root_cause": "Coding viết lại file CI workflow hoặc commit thẳng file .onnx/.bin lớn vào git.",
         "rule": "KHÔNG chạm `.github/*` (Orchestrator CI tự sinh workflow và tự chạy `bash tool/fetch_models.sh`); thêm trọng số >10MB vào `.gitignore` và tải sạch qua `tool/fetch_models.sh`.",
     },
+    {
+        "title": "Android Release APK bắt buộc tắt R8 hoặc có proguard-rules.pro + abiFilters arm64-v8a & cấm kéo purchases_flutter thừa",
+        "stack": "flutter-mobile",
+        "category": "ci_build",
+        "severity": "critical",
+        "symptom": "APK release build xanh nhưng mở lên điện thoại thật bị crash ngay lập tức (FlutterActivity/AdMob/Billing/MethodChannel bị R8 xóa hoặc lệch ABI).",
+        "root_cause": "android/app/build.gradle.kts để trống buildTypes.release (AGP 8+ tự bật R8 full-mode), thiếu proguard-rules.pro, thiếu ndk abiFilters arm64-v8a, hoặc nhét thừa purchases_flutter vào pubspec.yaml.",
+        "rule": "BẮT BUỘC khai báo trong `buildTypes.release` của `android/app/build.gradle.kts`: `isMinifyEnabled = false`, `isShrinkResources = false`, `proguardFiles(getDefaultProguardFile(\"proguard-android-optimize.txt\"), \"proguard-rules.pro\")`, `ndk { abiFilters += listOf(\"arm64-v8a\") }`, tạo `android/app/proguard-rules.pro` giữ `io.flutter.**`, AdMob, Billing, DataStore và `namespace.**`; KHÔNG thêm `purchases_flutter`/`flutter_monetization_kit_revenuecat` nếu app không dùng RevenueCat.",
+    },
+    {
+        "title": "Flutter DropdownButtonFormField bắt buộc isExpanded: true",
+        "stack": "flutter-mobile",
+        "category": "ui_ux",
+        "severity": "high",
+        "symptom": "Widget test và màn hình mobile 390px bị RenderFlex overflow ngang khi Dropdown chứa tên/nhãn dài.",
+        "root_cause": "DropdownButtonFormField mặc định isExpanded=false nên Row bên trong vượt chiều rộng khung cha.",
+        "rule": "Mọi DropdownButtonFormField và DropdownButton trong Flutter UI BẮT BUỘC đặt `isExpanded: true` kèm `Text(..., overflow: TextOverflow.ellipsis)` cho từng item.",
+    },
+    {
+        "title": "Flutter ListTile/SwitchListTile trong khung nền phải bọc Material",
+        "stack": "flutter-mobile",
+        "category": "ui_ux",
+        "severity": "high",
+        "symptom": "Flutter 3.24+ nổ assertion 'ListTile background color or ink splashes may be invisible' làm fail widget test và mất hiệu ứng chạm.",
+        "root_cause": "Bọc ListTile / SwitchListTile / CheckboxListTile bên trong Container/DecoratedBox có BoxDecoration(color: ...).",
+        "rule": "KHÔNG bọc ListTile/SwitchListTile/CheckboxListTile trong Container(BoxDecoration(color: ...)); bắt buộc dùng `Material(color: ..., shape: RoundedRectangleBorder(...), child: ...)`.",
+    },
+    {
+        "title": "Flutter Web kiểm tra asset tùy chọn qua AssetManifest trước khi rootBundle.load",
+        "stack": "flutter-mobile",
+        "category": "ci_build",
+        "severity": "high",
+        "symptom": "Unit test Dart VM pass nhưng mở Flutter Web Chromium bị nhiều lỗi HTTP 404 Console khi dò asset audio/image chưa đóng gói.",
+        "root_cause": "Gọi thẳng `rootBundle.load(path)` để dò file tồn tại khiến trình duyệt Web phát HTTP fetch 404.",
+        "rule": "Khi kiểm tra asset tùy chọn (audio/image fallback), BẮT BUỘC đọc danh sách asset từ `AssetManifest.loadFromAssetBundle(rootBundle)` trước khi gọi `rootBundle.load(path)`.",
+    },
 ]
 
 _WORD_RE = re.compile(r"[a-zA-Z0-9_\u00C0-\u024F\u1E00-\u1EFF]{2,}", re.UNICODE)
@@ -88,17 +124,27 @@ def _tokenize(text: str) -> set[str]:
     return {m.group(0).lower() for m in _WORD_RE.finditer(text or "")}
 
 
+_HARDWARE_NICHE_TOKENS = frozenset(
+    {"record_audio", "mic", "micro", "microphone", "asr", "sherpa", "onnx", "stt", "vad", "speech", "speechrecognizer", "voice", "giọng", "thu"}
+)
+
+
 def select_relevant_lessons(
     lessons: list[dict[str, Any]],
     *,
     stack: str = "",
     product_type: str = "",
     query_text: str = "",
-    limit: int = 6,
+    limit: int = 8,
 ) -> list[dict[str, Any]]:
-    """0-token deterministic Top-K lesson selector scored by stack match, keyword overlap, and severity."""
+    """0-token deterministic Top-K lesson selector scored by stack match, keyword overlap, and severity.
+
+    Ensures critical stack-wide build/UI rules are never crowded out by niche hardware/ASR lessons
+    when the current project/task does not involve microphone/speech hardware.
+    """
     norm_stack = (stack or "").strip().lower()
     q_tokens = _tokenize(f"{stack} {product_type} {query_text}")
+    query_uses_niche_hw = bool(q_tokens & _HARDWARE_NICHE_TOKENS)
     scored: list[tuple[float, dict[str, Any]]] = []
 
     for item in lessons or []:
@@ -107,14 +153,15 @@ def select_relevant_lessons(
         item_stack = str(item.get("stack") or "general").strip().lower()
         # Exclude lessons dedicated to an unrelated stack
         if item_stack not in ("", "general", "all") and norm_stack and item_stack != norm_stack:
-            # Allow partial match (e.g., fullstack-py-node matches python-fastapi or node-react-vite)
             if not (
                 (norm_stack == "fullstack-py-node" and item_stack in ("python-fastapi", "node-react-vite"))
                 or (item_stack in norm_stack)
             ):
                 continue
 
-        score = _SEVERITY_WEIGHT.get(str(item.get("severity") or "medium").lower(), 1.0)
+        sev = str(item.get("severity") or "medium").lower()
+        cat = str(item.get("category") or "general").lower()
+        score = _SEVERITY_WEIGHT.get(sev, 1.0)
         if item_stack == norm_stack and norm_stack:
             score += 5.0
         elif item_stack in ("general", "all", ""):
@@ -128,6 +175,14 @@ def select_relevant_lessons(
         )
         overlap = len(q_tokens & lesson_tokens)
         score += min(overlap, 10) * 1.4
+
+        # Down-rank niche mic/ASR hardware lessons on projects that do not use mic/voice
+        # so universal ci_build & ui_ux critical rules always win the top slots!
+        if not query_uses_niche_hw and (cat in ("hardware_permission", "realtime_latency") or bool(lesson_tokens & _HARDWARE_NICHE_TOKENS)):
+            score -= 6.5
+        elif item_stack == norm_stack and cat in ("ci_build", "ui_ux") and sev in ("critical", "high"):
+            score += 2.5
+
         # Slight boost for proven recurring lessons
         score += min(int(item.get("times_applied") or 0), 20) * 0.05
         scored.append((score, item))
@@ -136,7 +191,7 @@ def select_relevant_lessons(
     return [item for _, item in scored[: max(1, min(limit, 12))]]
 
 
-def format_lessons_for_prompt(lessons: list[dict[str, Any]], *, max_chars: int = 2200) -> str:
+def format_lessons_for_prompt(lessons: list[dict[str, Any]], *, max_chars: int = 3600) -> str:
     """Format selected Company Memory lessons into a compact, actionable block for Architect/Coding/Review prompts."""
     if not lessons:
         return ""

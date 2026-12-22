@@ -559,6 +559,7 @@ class ProjectWorkspaceManager:
         commit_message: str,
         *,
         execution_id: str = "",
+        base_sha: str = "",
     ) -> dict[str, Any]:
         repo = self.project_dir(project_id)
         wt_key = self._worktree_key(task_id, execution_id)
@@ -579,6 +580,9 @@ class ProjectWorkspaceManager:
         ]
         diff_text = _run_git(repo, ["diff", f"main..{branch}"], check=False).stdout[:24000]
 
+        main_before = _run_git(repo, ["rev-parse", "main"], check=False).stdout.strip()
+        main_advanced = bool(base_sha and main_before and main_before != base_sha)
+
         if has_commits:
             _run_git(repo, ["checkout", "main"])
             merge = _run_git(
@@ -593,11 +597,30 @@ class ProjectWorkspaceManager:
                     f"Merge conflict khi tích hợp nhánh `{branch}` vào `main` (đã hủy merge an toàn, không dùng `-X theirs`): {conflict_detail}"
                 )
 
-        commit_sha = _run_git(repo, ["rev-parse", "--short", "HEAD"]).stdout.strip()
+        # Preserve verified Flutter Web build artifact (`build/web`) into repo root when main didn't diverge,
+        # so QA Playwright & Local Preview can reuse it immediately without rebuilding for 120s!
+        synced_web_build = False
+        wt_web_build = wt_dir / "build" / "web"
+        if not main_advanced and (wt_web_build / "index.html").is_file():
+            dst_web_build = repo / "build" / "web"
+            try:
+                if dst_web_build.exists():
+                    shutil.rmtree(dst_web_build, ignore_errors=True)
+                dst_web_build.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copytree(wt_web_build, dst_web_build)
+                synced_web_build = True
+            except OSError:
+                synced_web_build = False
+
+        head_sha = _run_git(repo, ["rev-parse", "HEAD"]).stdout.strip()
+        commit_sha = head_sha[:7]
         self.cleanup_worktree(project_id, task_id, execution_id=execution_id)
         self.clear_task_checkpoint(project_id, task_id)
         return {
             "commit_sha": commit_sha,
+            "head_sha": head_sha,
+            "main_advanced": main_advanced,
+            "synced_web_build": synced_web_build,
             "changed_files": changed_files,
             "diff_text": diff_text,
             "file_tree": self.list_files(project_id),

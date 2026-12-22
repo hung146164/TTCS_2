@@ -30,6 +30,41 @@ client = docker.from_env()
 app = FastAPI(title='AI Worker Manager')
 lock = threading.RLock()
 sessions = {}
+_worker_async_locks: dict[str, asyncio.Lock] = {}
+
+
+def _worker_lock(wid: str) -> asyncio.Lock:
+    lk = _worker_async_locks.get(wid)
+    if lk is None:
+        lk = asyncio.Lock()
+        _worker_async_locks[wid] = lk
+    return lk
+
+
+async def _request_worker_serialized(
+    wid: str,
+    method: str,
+    url: str,
+    *,
+    timeout: float = 30.0,
+    json_body: dict | None = None,
+    max_409_retries: int = 4,
+) -> httpx.Response:
+    """Serialize control-plane calls (/account, /models, /probe) per worker and retry brief 409 locks cleanly."""
+    async with _worker_lock(wid):
+        last_resp: httpx.Response | None = None
+        async with httpx.AsyncClient(timeout=timeout) as http:
+            for attempt in range(max_409_retries + 1):
+                if method.upper() == 'GET':
+                    resp = await http.get(url)
+                else:
+                    resp = await http.post(url, json=json_body)
+                if resp.status_code != 409 or attempt == max_409_retries:
+                    return resp
+                last_resp = resp
+                await asyncio.sleep(1.5 * (attempt + 1))
+        assert last_resp is not None
+        return last_resp
 def db():
     c = sqlite3.connect(DATA / 'manager.db')
     c.row_factory = sqlite3.Row
@@ -170,7 +205,7 @@ def create(body: Create):
 
 class WorkerRunRequest(BaseModel):
     prompt: str = Field(min_length=1, max_length=120000)
-    timeout_seconds: int = Field(default=150, ge=15, le=600)
+    timeout_seconds: int = Field(default=150, ge=15, le=1800)
     execution_id: str = Field(default='', max_length=64)
     image_rels: list[str] = Field(default_factory=list, max_length=4)
     session_id: str = Field(default='', max_length=128)
@@ -179,7 +214,7 @@ class WorkerRunRequest(BaseModel):
 class WorkerAgenticRunRequest(BaseModel):
     prompt: str = Field(min_length=1, max_length=120000)
     workdir_rel: str = Field(min_length=1, max_length=300)
-    timeout_seconds: int = Field(default=360, ge=30, le=900)
+    timeout_seconds: int = Field(default=1800, ge=30, le=2400)
     execution_id: str = Field(default='', max_length=64)
     session_id: str = Field(default='', max_length=128)
 
@@ -307,10 +342,13 @@ async def action(wid: str, action: str):
         if sessions.get(wid,{}).get('active'):
             raise HTTPException(409,'Hoàn tất phiên đăng nhập trước khi đọc hạn mức để không mở hai phiên xác thực cùng lúc.')
         try:
-            async with httpx.AsyncClient(timeout=30) as http:
-                response = await http.get('http://'+obj.name+':8090/account')
-                response.raise_for_status()
-                result = normalize_account(response.json())
+            response = await _request_worker_serialized(wid, 'GET', 'http://'+obj.name+':8090/account', timeout=35)
+            if response.status_code == 409:
+                raise HTTPException(409, 'Worker đang bận chạy tác vụ AI; chờ xong rồi đọc lại hạn mức.')
+            response.raise_for_status()
+            result = normalize_account(response.json())
+        except HTTPException:
+            raise
         except (httpx.HTTPError, ValueError):
             raise HTTPException(503, 'Chưa đọc được tài khoản/hạn mức. Worker cần cập nhật image hoặc đang khởi động; thử lại sau.')
         # Cache only the worker's public account/quota view; never terminal output or credentials.
@@ -320,15 +358,32 @@ async def action(wid: str, action: str):
     if action == 'probe':
         if sessions.get(wid,{}).get('active'):
             raise HTTPException(409,'Đóng phiên đăng nhập trước khi kiểm tra')
+        with db() as c:
+            preference = c.execute('SELECT selected_model FROM worker_models WHERE worker_id=?',(wid,)).fetchone()
+        sel_model = preference['selected_model'] if preference else ''
         try:
-            async with httpx.AsyncClient(timeout=75) as http:
-                with db() as c:
-                    preference = c.execute('SELECT selected_model FROM worker_models WHERE worker_id=?',(wid,)).fetchone()
-                response = await http.post('http://'+obj.name+':8090/probe',json={'model': preference['selected_model'] if preference else ''})
-                response.raise_for_status()
+            response = await _request_worker_serialized(
+                wid,
+                'POST',
+                'http://'+obj.name+':8090/probe',
+                timeout=75,
+                json_body={'model': sel_model},
+            )
+            if response.status_code == 409:
+                # Never overwrite a healthy worker's status to 'error' just because it is busy running a task!
+                raise HTTPException(409, 'Worker đang bận xử lý tác vụ khác; vui lòng thử Kiểm tra lại sau vài giây.')
+            if response.status_code >= 400:
+                try:
+                    err_detail = response.json().get('detail') or response.text[:300]
+                except ValueError:
+                    err_detail = response.text[:300]
+                result = {'status': 'error', 'detail': f'Worker báo lỗi HTTP {response.status_code}: {err_detail}'}
+            else:
                 result = response.json()
-        except httpx.HTTPError:
-            result = {'status':'error','detail':'Worker chưa sẵn sàng hoặc mất kết nối; chờ vài giây rồi thử lại'}
+        except HTTPException:
+            raise
+        except httpx.HTTPError as exc:
+            result = {'status':'error','detail':f'Worker chưa sẵn sàng hoặc mất kết nối ({type(exc).__name__}); chờ vài giây rồi thử lại'}
         with db() as c:
             c.execute('UPDATE workers SET status=?,detail=?,checked=? WHERE id=?',(result['status'],result['detail'],time.time(),wid))
         return result
@@ -446,13 +501,16 @@ async def list_models(wid: str):
     if sessions.get(wid,{}).get('active'):
         raise HTTPException(409,'Hoàn tất phiên đăng nhập trước khi tải danh sách model')
     try:
-        async with httpx.AsyncClient(timeout=30) as http:
-            response = await http.get('http://'+obj.name+':8090/models')
-            response.raise_for_status()
-            result = response.json()
+        response = await _request_worker_serialized(wid, 'GET', 'http://'+obj.name+':8090/models', timeout=35)
+        if response.status_code == 409:
+            raise HTTPException(409, 'Worker đang bận xử lý tác vụ khác; thử tải lại danh sách model sau vài giây.')
+        response.raise_for_status()
+        result = response.json()
         models = result['models']
         if not isinstance(models,list) or not models or any(not isinstance(m,dict) or not isinstance(m.get('id'),str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}',m['id']) for m in models):
             raise ValueError('invalid model catalog')
+    except HTTPException:
+        raise
     except (httpx.HTTPError, ValueError, KeyError):
         raise HTTPException(503,'Chưa tải được model từ CLI. Kiểm tra đăng nhập và cập nhật image worker rồi thử lại.')
     with db() as c:

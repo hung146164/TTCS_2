@@ -51,6 +51,13 @@ def register_project_routes(
     @router.post("/projects", status_code=201)
     def create_project(body: ProjectCreate):
         ws = body.workspace_path.strip() or f"./workspaces/{body.name.strip().lower().replace(' ', '-')[:40]}"
+        inferred_policy = dict(body.policy_json or {})
+        if not inferred_policy.get("runtime_stack"):
+            pt_low = (body.product_type or "").lower()
+            if "flutter" in pt_low or "mobile" in pt_low:
+                inferred_policy["runtime_stack"] = "flutter-mobile"
+            elif "react" in pt_low or "vite" in pt_low or "node" in pt_low:
+                inferred_policy["runtime_stack"] = "node-react-vite"
         proj = store.create_project(
             name=body.name,
             product_type=body.product_type,
@@ -58,7 +65,7 @@ def register_project_routes(
             verify_command=body.verify_command,
             description=body.description,
             oversight_mode=body.oversight_mode,
-            policy_json=body.policy_json,
+            policy_json=inferred_policy,
         )
         stack_spec = get_runtime_stack((proj.get("policy_json") or {}).get("runtime_stack"))
         if stack_spec.supports_flutter and not (proj.get("tech_constraints") or "").strip():

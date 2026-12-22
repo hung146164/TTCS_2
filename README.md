@@ -4,11 +4,17 @@ Nền tảng mã nguồn mở chạy cục bộ (**self-hosted, offline-first**)
 
 ---
 
-## 1. Tính năng nổi bật (Outsource v4 · Harness v3)
+## 1. Tính năng nổi bật (Outsource v4 · Ratchet OS · Live Flight Tracker)
 
 - **Điều phối đa AI theo vai trò & Squad Seats**: Gắn bất kỳ tài khoản CLI (`Codex`, `Antigravity` qua Worker Manager `:8060`) hoặc API Key (`Gemini`, `OpenAI`, `Anthropic`, `Groq`, `OpenAI-compatible / Ollama`) vào 6 vai trò và các ghế cứu hộ (`Coding:dev_1`, `Coding:lead`, `QA:triage`).
-- **Cross-AI Principal Tech Review & PR Diff Review**: Khi cấu hình ≥2 họ AI (VD: `Codex` + `Antigravity`), hệ thống tự động chọn AI **khác họ** để phản biện Kiến trúc (ADR/Task Contract) và soi `git diff` thực tế trước khi merge — tự động bắt lỗi CRITICAL, nối lại phiên CLI (tận dụng KV-Cache) vá sạch rồi mới cho qua `PreMergeGate`.
-- **Bộ nhớ Công ty tự học (Company Memory · Tab mới)**: Lưu bền vững bài học thực chiến và lỗi `[PR Catch]` trong PostgreSQL (`company_lessons`), tự động tiêm vào mọi dự án cùng stack; hỗ trợ CRUD trực tiếp trên Web UI và `/api/company-lessons`.
+- **Live Flight Tracker (Xóa hộp đen) & Trải nghiệm Ngày đầu tiên (Day-0 UX)**:
+  - Thanh tiến độ cố định hiển thị trực tiếp **5 chặng chạy thật** của ticket (`Nhận lệnh → Sửa mã nguồn → 17 Gate 0-token → Sandbox Test → Merge main`), danh sách file đang chỉnh sửa trong `.worktrees/` và đồng hồ chạy trực tiếp.
+  - Tự động hiện **Checklist 3 bước khởi động** cho người mới, form **Tạo dự án mới** rút gọn chỉ còn 3 bước (kèm 4 thẻ mẫu 1-click), và nút **✨ Xem Dự án Mẫu (0 cần API Key)** để giảng viên / sinh viên xem trọn quy trình 5 giai đoạn ngay trong 10 giây.
+- **Ratchet OS (Hệ điều hành tự tiến hóa — 17 Gate 0-token + Lessons Ledger)**:
+  - **17 Mechanical Micro-Gates 0-token** (`core/harness_gates.py`) tự động chặn lỗi kinh điển trước khi merge (kiến trúc 1 chiều `shared/ → features/`, cấm stub, chống OOM giải nén cloud, chống crash ONNX input ngắn, kiểm tra AdMob Banner/Rewarded timeout, chống giật parallax).
+  - **Bộ nhớ Công ty tự học (`company_lessons`)**: Tự lưu bài học thực chiến, tự tiêm vào Spec-Kit Constitution của mọi dự án cùng stack và tự gắn cờ leo thang thành Gate khi lỗi lặp lại ≥2 lần.
+- **Studio Asset Vault (`core/asset_broker.py`)**: Kho tài nguyên âm thanh / đồ họa dùng chung (`./studio_vault`, tùy chỉnh qua `STUDIO_VAULT_HOST_DIR` trong `.env`), tự phân loại, quét alpha/màu chủ đạo và tìm kiếm nhanh qua `/api/vault/search`.
+- **Cross-AI Principal Tech Review & PR Diff Review**: Khi cấu hình ≥2 họ AI (VD: `Codex` + `Antigravity`), hệ thống tự động chọn AI **khác họ** để phản biện Kiến trúc (ADR/Task Contract) và soi `git diff` thực tế trước khi merge.
 - **Vận hành Agency trọn gói**:
   - **Brownfield Existing Repo Import & 0-Token Profiler**: Nhập repo Git có sẵn (có SSRF URL Guard), tự lập hồ sơ cấu trúc mã nguồn 0-token thành `Evidence`.
   - **5 Multi-Industry Domain Playbooks**: `SaaS / CRM`, `E-Commerce`, `Realtime Media / Mobile`, `AI / RAG Automation`, `Landing / Agency`.
@@ -38,20 +44,32 @@ Nền tảng mã nguồn mở chạy cục bộ (**self-hosted, offline-first**)
 
 ---
 
-## 3. Khởi chạy nhanh
+## 3. Khởi chạy nhanh 1-Click (Windows · Linux · macOS)
 
+### Trên Windows (Khuyên dùng cho sinh viên)
+1. Cài và mở **Docker Desktop**.
+2. Giải nén hoặc `git clone` thư mục dự án, sau đó **nháy đúp file `start-windows.bat`** (tự kiểm tra Docker, khởi chạy hệ thống và tự mở trình duyệt tới `http://127.0.0.1:8040`).
+3. Khi muốn tắt sạch toàn bộ container: nháy đúp **`stop-windows.bat`**.
+
+### Trên Linux / macOS
 ```bash
-# 1. Khởi động toàn bộ dịch vụ nền tảng
-docker compose up -d --build
+# Cài đặt & khởi chạy 1 lệnh (tự kiểm tra Docker, RAM, cổng và mở trình duyệt)
+bash scripts/setup.sh
 
-# 2. (Khuyến nghị) Build sẵn các ảnh Sandbox Web/Node/Playwright QA & Mobile Flutter
+# (Tùy chọn) Kiểm tra sức khỏe môi trường & dịch vụ
+bash scripts/doctor.sh
+
+# (Tùy chọn) Build sẵn ảnh Sandbox Web/Node/Playwright QA & Mobile Flutter
 docker compose --profile images --profile mobile build
 ```
 
-Sau khi chạy xong:
-1. Mở **Worker Manager** tại `http://127.0.0.1:8060` để tạo CLI Worker (`Codex`, `Antigravity`), đăng nhập tài khoản và (nếu làm Mobile) nhập GitHub PAT cho Build Farm.
-2. Mở **AI Orchestrator** tại `http://127.0.0.1:8040` → tab **Đội ngũ AI** để phân công 6 vai trò (ưu tiên ghép 2 họ AI khác nhau để kích hoạt **Cross-AI Review**).
-3. Xem hướng dẫn đầy đủ kèm ảnh minh họa tại **`http://127.0.0.1:8040/docs`** (hỗ trợ tìm kiếm nhanh `Ctrl+K` và Dark Mode).
+Sau khi trình duyệt mở ra tại **`http://127.0.0.1:8040`**:
+- **Muốn xem ngay không cần API Key**: Bấm **`✨ Nạp Dự án Mẫu (0 cần API)`** trên thanh hướng dẫn (hoặc trong menu **`⋯ Khác`**) để xem trọn 1 dự án hoàn chỉnh 5 giai đoạn + sơ đồ Mermaid + bảng việc + kết quả QA.
+- **Muốn chạy thật với AI**:
+  1. Mở **Worker Manager** (`http://127.0.0.1:8060`) để tạo & đăng nhập CLI Worker (`Codex`, `Antigravity`) hoặc nhập API Key.
+  2. Vào tab **Đội ngũ AI** trên Web (`:8040`) để phân công 6 vai trò.
+  3. Bấm nút **`+`** tạo dự án mới (chỉ cần nhập tên, chọn 1 trong 4 mẫu công nghệ và mô tả 2–3 câu ý tưởng).
+- Xem hướng dẫn chi tiết có tìm kiếm nhanh `Ctrl+K` tại **`http://127.0.0.1:8040/docs`**.
 
 ---
 

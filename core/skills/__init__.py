@@ -47,15 +47,29 @@ DOMAIN_PLAYBOOK_RULES: list[tuple[str, str, tuple[str, ...]]] = [
 ]
 
 
+def load_product_quality_playbook() -> str:
+    """Return the Studio Product, Game Design & Behavioral Psychology playbook."""
+    target = SKILLS_DIR / "product_game_quality.md"
+    if not target.is_file():
+        return ""
+    return target.read_text(encoding="utf-8").strip()
+
+
 def load_stack_skill(stack_id: str | None) -> str:
     """Return the concise Markdown playbook for the active runtime stack (empty string if none)."""
-    fname = STACK_SKILL_MAP.get((stack_id or "").strip().lower(), "")
+    norm = (stack_id or "").strip().lower()
+    fname = STACK_SKILL_MAP.get(norm, "")
     if not fname:
         return ""
     target = SKILLS_DIR / fname
     if not target.is_file():
         return ""
-    return target.read_text(encoding="utf-8").strip()
+    content = target.read_text(encoding="utf-8").strip()
+    if norm == "flutter-mobile":
+        quality = load_product_quality_playbook()
+        if quality:
+            content = f"{content}\n\n---\n\n{quality}"
+    return content
 
 
 def load_domain_playbook(

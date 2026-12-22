@@ -6,6 +6,8 @@ CalledBy: core.engine.dispatcher.OrchestrationEngine.process_job
 """
 from __future__ import annotations
 
+import asyncio
+import inspect
 import json
 import logging
 import time
@@ -21,6 +23,11 @@ from ..contracts import (
 from ..diagram_standards import COMPANY_DIAGRAM_STANDARD_ARCHITECT
 from ..runtime_stacks import get_runtime_stack
 from ..skills import load_domain_playbook, load_stack_skill
+from ..spec_kit import (
+    analyze_cross_artifact_consistency,
+    render_constitution,
+    sync_workspace_constitution,
+)
 from .helpers import _build_metrics, _merge_usage
 from .prompts import ARCHITECT_SYSTEM_PROMPT, PRINCIPAL_TECH_REVIEW_PROMPT, DiagramRepairBundle
 
@@ -59,6 +66,33 @@ class ArchitectStageMixin:
         lessons_block = format_lessons_for_prompt(matched_lessons)
         if matched_lessons and hasattr(self.store, "record_lesson_applications"):
             self.store.record_lesson_applications([str(x["id"]) for x in matched_lessons])
+
+        # 0-token real workspace / starter template file inventory so Architect writes exact `allowed_files`
+        # (never guesses `com/example/...` instead of the real template path) and splits Wave 2 cleanly for 3 Devs!
+        starter_files: list[str] = []
+        try:
+            existing_files = await asyncio.to_thread(self.workspace_mgr.list_files, project_id)
+            starter_files = list(existing_files[:60])
+        except Exception:
+            starter_files = []
+        if not starter_files:
+            if stack_spec.supports_flutter:
+                starter_files = [
+                    "pubspec.yaml",
+                    "lib/main.dart",
+                    "android/app/build.gradle.kts",
+                    "android/app/src/main/AndroidManifest.xml",
+                    "android/app/src/main/kotlin/com/aiorchestrator/app_template/MainActivity.kt",
+                    "web/index.html",
+                    "web/manifest.json",
+                    "tool/fetch_models.sh",
+                    "test/widget_test.dart",
+                ]
+            elif stack_spec.supports_node:
+                starter_files = ["package.json", "index.html", "src/main.tsx", "src/App.tsx", "tests/"]
+            else:
+                starter_files = ["requirements.txt", "app/main.py", "tests/"]
+
         context = {
             "project": {
                 "name": proj["name"],
@@ -67,6 +101,7 @@ class ArchitectStageMixin:
                 "description": proj["description"],
                 "tech_constraints": proj["tech_constraints"] or "Architect tự đề xuất stack tối ưu, gọn nhẹ",
             },
+            "existing_workspace_files": starter_files,
             "approved_requirement": req_art["data_json"],
             "evidence": [{"code": e["code"], "title": e["title"], "content": e["content"][:2000]} for e in evidences],
             "resolved_objections": [
@@ -87,13 +122,32 @@ class ArchitectStageMixin:
             context["domain_playbook"] = f"[{dom_id}]\n{dom_playbook}"
         if lessons_block:
             context["company_lessons"] = lessons_block
+        studio_constitution = render_constitution(
+            stack_spec.id,
+            product_type=proj.get("product_type", ""),
+            hint_text=f"{proj.get('name', '')} {proj.get('description', '')}",
+            workspace_dir=proj.get("workspace_path") or None,
+            preset=policy.get("spec_kit_preset"),
+        )
+        context["studio_constitution"] = studio_constitution
+        enabled_plugins = list(policy.get("enabled_plugins") or [])
+        if enabled_plugins and getattr(self, "plugin_registry", None) is not None:
+            plugins_block = self.plugin_registry.format_plugins_prompt_block(enabled_plugins)
+            if plugins_block:
+                context["enabled_plugins_guide"] = plugins_block
+                for pid_slug in enabled_plugins:
+                    p_meta = self.plugin_registry.get_plugin(str(pid_slug))
+                    if p_meta and p_meta.get("vendor_subdir"):
+                        vsub = str(p_meta["vendor_subdir"]).strip("/")
+                        if vsub not in starter_files:
+                            starter_files.append(f"{vsub}/")
 
         envelope, meta = await self.runner.invoke_json(
             role="Architect",
             system_prompt=ARCHITECT_SYSTEM_PROMPT,
             user_prompt=json.dumps(context, ensure_ascii=False, indent=2),
             output_type=ArchitectResponseEnvelope,
-            timeout_seconds=220,
+            timeout_seconds=420,
         )
         elapsed = round(time.monotonic() - started, 1)
 
@@ -207,11 +261,53 @@ class ArchitectStageMixin:
 
         self.store.update_project(project_id, stage=max(2, proj["stage"]))
 
+        spec_analysis = analyze_cross_artifact_consistency(
+            req_art["data_json"],
+            envelope.adr.model_dump(mode="json"),
+            envelope.interface_contract.model_dump(mode="json"),
+            task_rows,
+            stack_id=stack_spec.id,
+            product_type=proj.get("product_type", ""),
+        )
+        saved_analysis = self.store.save_artifact(
+            project_id,
+            kind="spec_analysis",
+            title="Spec-Kit Analysis · Đối chiếu chéo Spec ↔ ADR ↔ Tasks",
+            stage_label="Giai đoạn 2",
+            owner_role="Architect",
+            status="approved" if spec_analysis["status"] != "fail" else "in_review",
+            data=spec_analysis,
+            diagrams=[],
+            validation={
+                "valid": spec_analysis["status"] != "fail",
+                "status": spec_analysis["status"],
+                "score": spec_analysis["score"],
+                "critical_count": len(spec_analysis["critical_findings"]),
+                "warning_count": len(spec_analysis["warnings"]),
+            },
+            created_by=f"Spec-Kit Analyze (0-token · {spec_analysis['preset']})",
+        )
+        self.store.add_event(
+            project_id,
+            "System",
+            "spec_kit.analyze",
+            f"Spec-Kit Cross-Artifact Analyze: {spec_analysis['status'].upper()} ({spec_analysis['score']}/100 · {len(spec_analysis['critical_findings'])} lỗi chặn · {len(spec_analysis['warnings'])} cảnh báo)",
+            {
+                "job_id": job["id"],
+                "artifact_id": saved_analysis["id"],
+                "status": spec_analysis["status"],
+                "score": spec_analysis["score"],
+                "critical_findings": spec_analysis["critical_findings"][:5],
+                "warnings": spec_analysis["warnings"][:5],
+            },
+        )
+
         actions = [
             f"{meta['connection_name']} · {meta['model']} · {elapsed}s",
             f"artifact.created(adr@v{saved_adr['version']})",
             f"artifact.created(api_contract@v{saved_api['version']})",
             f"artifact.created(task_contract@v{saved_tasks['version']})",
+            f"spec_kit.analyze={spec_analysis['status']}({spec_analysis['score']}/100)",
         ]
 
         # Handle optional Architect Objection (max 1 round -> escalate to user)
@@ -241,24 +337,79 @@ class ArchitectStageMixin:
         debate_round = int(arch_payload.get("debate_round") or 0)
         mode = proj.get("oversight_mode", "steer")
 
-        # Cross-AI Principal Technical Review (Latency/Hardware/Security reality check by a distinct AI model/provider!)
+        # Parallel Independent Reviews on ADR:
+        # 1) Principal Tech Reviewer (`Architect:auditor` seat if explicitly assigned, else Cross-AI reviewer)
+        # 2) PM Scope & Contract Reviewer (`PM`)
+        # Focused Re-check on `debate_round >= 1`: ONLY re-run reviewer(s) that requested revision in v1!
+        prior_arch_revisers = list(arch_payload.get("reviewers_requested_revise") or []) if debate_round > 0 else []
+        prior_arch_blockers = list(arch_payload.get("prior_blockers_to_verify") or []) if debate_round > 0 else []
+
+        want_tech_review = (
+            not has_new_blocking_obj
+            and policy.get("cross_ai_tech_review", "allow") != "off"
+            and ((not prior_arch_revisers) or ("tech_review" in prior_arch_revisers))
+        )
+        want_pm_review = (
+            not has_new_blocking_obj
+            and hasattr(self, "_pm_review_stage")
+            and ((not prior_arch_revisers) or ("pm_review" in prior_arch_revisers))
+        )
+
         tech_review: TechReviewEnvelope | None = None
         tech_rev_meta: dict[str, Any] = {}
         tech_rev_routing: dict[str, Any] = {}
-        if not has_new_blocking_obj and policy.get("cross_ai_tech_review", "allow") != "off":
-            rev_role = "PM"
-            if hasattr(self.runner, "resolve_cross_ai_reviewer_role"):
-                rev_role, tech_rev_routing = self.runner.resolve_cross_ai_reviewer_role(
-                    "Architect", ("PM", "QA", "Coding")
-                )
-            else:
-                tech_rev_routing = {"author_role": "Architect", "reviewer_role": rev_role, "cross_provider": False}
+        pm_review = None
+        pm_rev_meta: dict[str, Any] = {}
+
+        rev_role = "PM"
+        rev_seat: str | None = None
+        if want_tech_review:
+            # Prefer explicitly assigned `Architect:auditor` seat first!
+            used_auditor_seat = False
+            if hasattr(self.runner, "resolve_seat"):
+                aud_conn, aud_meta = self.runner.resolve_seat("Architect", "auditor")
+                if aud_conn and not (aud_meta or {}).get("is_fallback"):
+                    rev_role = "Architect"
+                    rev_seat = "auditor"
+                    tech_rev_routing = {
+                        "author_role": "Architect",
+                        "reviewer_role": "Architect:auditor",
+                        "cross_provider": bool((aud_meta or {}).get("distinct_from_base_role")),
+                    }
+                    used_auditor_seat = True
+            if not used_auditor_seat:
+                if hasattr(self.runner, "resolve_cross_ai_reviewer_role"):
+                    rev_role, tech_rev_routing = self.runner.resolve_cross_ai_reviewer_role(
+                        "Architect", ("PM", "QA", "Coding")
+                    )
+                else:
+                    tech_rev_routing = {"author_role": "Architect", "reviewer_role": rev_role, "cross_provider": False}
+
+        if want_tech_review and want_pm_review:
+            rev_tag = f"{rev_role}:{rev_seat}" if rev_seat else rev_role
             self._emit_progress(
                 project_id,
                 job,
-                f"Principal Tech Reviewer ({rev_role}) đang phản biện chéo kiến trúc v{saved_adr['version']} (độ trễ, phần cứng, bảo mật)…",
+                f"⚡ Đang chạy SONG SONG Principal Tech Review ({rev_tag}) & PM Contract Review trên thiết kế v{saved_adr['version']}…",
             )
-            tech_ctx = {
+        elif want_tech_review:
+            rev_tag = f"{rev_role}:{rev_seat}" if rev_seat else rev_role
+            self._emit_progress(
+                project_id,
+                job,
+                f"Principal Tech Reviewer ({rev_tag}) đang kiểm tra lại kiến trúc v{saved_adr['version']}…",
+            )
+        elif want_pm_review:
+            self._emit_progress(
+                project_id,
+                job,
+                f"PM đang đọc & kiểm duyệt Hợp đồng Thiết kế v{saved_adr['version']} cùng Architect (vòng {debate_round + 1}/2)…",
+            )
+
+        async def _execute_tech_review() -> tuple[TechReviewEnvelope | None, dict[str, Any]]:
+            if not want_tech_review:
+                return None, {}
+            tech_ctx: dict[str, Any] = {
                 "project": {
                     "name": proj["name"],
                     "product_type": proj["product_type"],
@@ -266,6 +417,13 @@ class ArchitectStageMixin:
                     "runtime_stack": stack_spec.id,
                 },
                 "company_lessons": lessons_block,
+                "studio_constitution": studio_constitution,
+                "spec_kit_analysis": {
+                    "status": spec_analysis["status"],
+                    "score": spec_analysis["score"],
+                    "critical_findings": spec_analysis["critical_findings"],
+                    "warnings": spec_analysis["warnings"][:8],
+                },
                 "adr": {
                     "stack_summary": envelope.adr.stack_summary,
                     "architecture_style": envelope.adr.architecture_style,
@@ -288,61 +446,30 @@ class ArchitectStageMixin:
                 ],
                 "debate_round": debate_round,
             }
+            if prior_arch_blockers:
+                tech_ctx["prior_blockers_to_verify"] = prior_arch_blockers
+            sig_tr = inspect.signature(self.runner.invoke_json)
+            tr_kw: dict[str, Any] = {
+                "role": rev_role,
+                "system_prompt": PRINCIPAL_TECH_REVIEW_PROMPT,
+                "user_prompt": json.dumps(tech_ctx, ensure_ascii=False, indent=2),
+                "output_type": TechReviewEnvelope,
+                "timeout_seconds": 120,
+            }
+            if rev_seat and "seat" in sig_tr.parameters:
+                tr_kw["seat"] = rev_seat
             try:
-                tech_review, tech_rev_meta = await self.runner.invoke_json(
-                    role=rev_role,
-                    system_prompt=PRINCIPAL_TECH_REVIEW_PROMPT,
-                    user_prompt=json.dumps(tech_ctx, ensure_ascii=False, indent=2),
-                    output_type=TechReviewEnvelope,
-                    timeout_seconds=120,
-                )
-                if not isinstance(tech_review, TechReviewEnvelope):
-                    tech_review = None
+                res_t, meta_t = await self.runner.invoke_json(**tr_kw)
+                if isinstance(res_t, TechReviewEnvelope):
+                    return res_t, meta_t
             except Exception as trev_exc:
                 logger.info("Cross-AI Principal Tech Review skipped: %s", trev_exc)
-                tech_review = None
+            return None, {}
 
-            if tech_review is not None:
-                if not self.store.verify_job_lease(job["id"], job.get("lease_token")):
-                    return
-                blockers = [f for f in tech_review.findings if f.severity == "blocker"]
-                rev_label = f"{tech_rev_meta.get('connection_name') or rev_role} ({tech_rev_meta.get('model') or 'CLI'})"
-                cross_tag = "Cross-AI" if tech_rev_routing.get("cross_provider") else "Internal"
-                self.store.add_event(
-                    project_id,
-                    "Architect",
-                    "architect.tech_review_issues" if blockers else "architect.tech_review_passed",
-                    (
-                        f"[{cross_tag} Tech Review · {rev_label}] Phát hiện {len(blockers)} lỗi blocker kiến trúc: {tech_review.summary_for_human[:180]}"
-                        if blockers
-                        else f"[{cross_tag} Tech Review · {rev_label}] Đạt kiểm định khả thi kỹ thuật ({len(tech_review.findings)} lưu ý): {tech_review.summary_for_human[:180]}"
-                    ),
-                    {
-                        "job_id": job["id"],
-                        "reviewer_role": rev_role,
-                        "reviewer_connection": tech_rev_meta.get("connection_name", ""),
-                        "reviewer_model": tech_rev_meta.get("model", ""),
-                        "author_connection": meta.get("connection_name", ""),
-                        "cross_provider": bool(tech_rev_routing.get("cross_provider")),
-                        "verdict": tech_review.verdict,
-                        "blocker_count": len(blockers),
-                        "findings": [f.model_dump(mode="json") for f in tech_review.findings],
-                    },
-                )
-                actions.append(
-                    f"tech_review.{tech_review.verdict}({rev_role},cross={bool(tech_rev_routing.get('cross_provider'))},blockers={len(blockers)})"
-                )
-
-        # Internal PM Review & Debate Gate (at least 1 check with Architect, up to 1 revision round before handing to Human!)
-        pm_review = None
-        pm_rev_meta: dict[str, Any] = {}
-        if not has_new_blocking_obj and hasattr(self, "_pm_review_stage"):
-            self._emit_progress(
-                project_id,
-                job,
-                f"PM đang đọc & kiểm duyệt Hợp đồng Thiết kế v{saved_adr['version']} cùng Architect (vòng {debate_round + 1}/2)…",
-            )
-            pm_review, pm_rev_meta = await self._pm_review_stage(
+        async def _execute_pm_arch_review() -> tuple[Any, dict[str, Any]]:
+            if not want_pm_review:
+                return None, {}
+            return await self._pm_review_stage(
                 project_id=project_id,
                 job=job,
                 stage_role="Architect",
@@ -353,9 +480,14 @@ class ArchitectStageMixin:
                     "folder_structure": envelope.adr.folder_structure[:25],
                     "fr_coverage_percent": validation["fr_coverage_percent"],
                     "uncovered_frs": validation["uncovered_frs"],
+                    "spec_kit_analysis": {
+                        "status": spec_analysis["status"],
+                        "score": spec_analysis["score"],
+                        "critical_findings": spec_analysis["critical_findings"],
+                        "warnings": spec_analysis["warnings"][:6],
+                    },
                     "endpoint_count": validation["endpoint_count"],
                     "entity_count": validation["entity_count"],
-                    "tech_review_summary": tech_review.summary_for_human if tech_review else "",
                     "tasks": [
                         {
                             "id": t["id"],
@@ -367,24 +499,68 @@ class ArchitectStageMixin:
                         }
                         for t in task_rows
                     ],
+                    **({"prior_blockers_to_verify": prior_arch_blockers} if prior_arch_blockers else {}),
                 },
             )
-            if not self.store.verify_job_lease(job["id"], job.get("lease_token")):
-                return
+
+        (tech_review, tech_rev_meta), (pm_review, pm_rev_meta) = await asyncio.gather(
+            _execute_tech_review(),
+            _execute_pm_arch_review(),
+        )
+        if not self.store.verify_job_lease(job["id"], job.get("lease_token")):
+            return
+
+        if tech_review is not None:
+            blockers = [f for f in tech_review.findings if f.severity == "blocker"]
+            rev_display_role = f"{rev_role}:{rev_seat}" if rev_seat else rev_role
+            rev_label = f"{tech_rev_meta.get('connection_name') or rev_display_role} ({tech_rev_meta.get('model') or 'CLI'})"
+            cross_tag = "Cross-AI" if tech_rev_routing.get("cross_provider") else "Internal"
+            self.store.add_event(
+                project_id,
+                "Architect",
+                "architect.tech_review_issues" if blockers else "architect.tech_review_passed",
+                (
+                    f"[{cross_tag} Tech Review · {rev_label}] Phát hiện {len(blockers)} lỗi blocker kiến trúc: {tech_review.summary_for_human[:180]}"
+                    if blockers
+                    else f"[{cross_tag} Tech Review · {rev_label}] Đạt kiểm định khả thi kỹ thuật ({len(tech_review.findings)} lưu ý): {tech_review.summary_for_human[:180]}"
+                ),
+                {
+                    "job_id": job["id"],
+                    "reviewer_role": rev_display_role,
+                    "reviewer_connection": tech_rev_meta.get("connection_name", ""),
+                    "reviewer_model": tech_rev_meta.get("model", ""),
+                    "author_connection": meta.get("connection_name", ""),
+                    "cross_provider": bool(tech_rev_routing.get("cross_provider")),
+                    "verdict": tech_review.verdict,
+                    "blocker_count": len(blockers),
+                    "findings": [f.model_dump(mode="json") for f in tech_review.findings],
+                },
+            )
+            actions.append(
+                f"tech_review.{tech_review.verdict}({rev_display_role},cross={bool(tech_rev_routing.get('cross_provider'))},blockers={len(blockers)})"
+            )
 
         tech_blockers = [f for f in (tech_review.findings if tech_review else []) if f.severity == "blocker"]
-        needs_arch_revise = debate_round < 1 and (
-            (pm_review is not None and pm_review.verdict == "revise")
-            or (tech_review is not None and tech_review.verdict == "revise" and len(tech_blockers) > 0)
-        )
+        arch_revisers: list[str] = []
+        if tech_review is not None and tech_review.verdict == "revise" and len(tech_blockers) > 0:
+            arch_revisers.append("tech_review")
+        if pm_review is not None and pm_review.verdict == "revise":
+            arch_revisers.append("pm_review")
+        if spec_analysis["status"] == "fail":
+            arch_revisers.append("spec_kit_analyze")
+        needs_arch_revise = debate_round < 1 and bool(arch_revisers)
         if not has_new_blocking_obj and needs_arch_revise:
             next_round = debate_round + 1
             combined_issues: list[str] = []
+            if spec_analysis["critical_findings"]:
+                combined_issues.extend(f"[Spec-Kit Analyze] {c}" for c in spec_analysis["critical_findings"][:4])
             if tech_blockers:
                 combined_issues.extend(f"[{f.dimension}] {f.title}: {f.detail}" for f in tech_blockers[:4])
             if pm_review and pm_review.issues:
                 combined_issues.extend(pm_review.issues[:4])
             feedback_parts: list[str] = []
+            if spec_analysis["critical_findings"]:
+                feedback_parts.append("Spec-Kit Cross-Artifact Analyze (BẮT BUỘC VÁ): " + "; ".join(spec_analysis["critical_findings"][:4]))
             if tech_review and tech_blockers:
                 feedback_parts.append("Phản biện kỹ thuật (Principal Tech Reviewer): " + (tech_review.revision_instructions or "; ".join(f.recommendation or f.detail for f in tech_blockers)))
             if pm_review and pm_review.verdict == "revise":
@@ -410,6 +586,8 @@ class ArchitectStageMixin:
                     "user_message": arch_payload.get("user_message") or "",
                     "pm_feedback": "\n".join(feedback_parts),
                     "debate_round": next_round,
+                    "reviewers_requested_revise": arch_revisers,
+                    "prior_blockers_to_verify": combined_issues[:6],
                 },
             )
             actions.append(f"pm.review_architect=revise(round={next_round}/1)")
@@ -460,13 +638,23 @@ class ArchitectStageMixin:
             )
             actions.append(f"pm.review_architect=approved(rounds={debate_round})")
 
-        auto_gate2 = mode == "autonomous" and not has_new_blocking_obj
+        auto_gate2 = mode == "autonomous" and not has_new_blocking_obj and spec_analysis["status"] != "fail"
 
         if auto_gate2:
             for k in ("adr", "api_contract", "task_contract"):
                 self.store.approve_artifact(project_id, k)
             self.store.update_project(project_id, stage=3)
-            self.workspace_mgr.ensure_repo(project_id, proj["name"])
+            repo_dir = self.workspace_mgr.ensure_repo(project_id, proj["name"])
+            try:
+                sync_workspace_constitution(
+                    repo_dir,
+                    stack_id=stack_spec.id,
+                    product_type=proj.get("product_type", ""),
+                    project_name=proj.get("name", ""),
+                    preset=policy.get("spec_kit_preset"),
+                )
+            except Exception:
+                pass
             actions.append("gate.auto_approved(GATE-2, mode=autonomous)")
             first_code_job = self.enqueue_next_coding_task(project_id)
             if first_code_job:
@@ -494,6 +682,7 @@ class ArchitectStageMixin:
             f"- **Stack**: {envelope.adr.stack_summary}",
             f"- **Hồ sơ đã tạo**: ADR v{saved_adr['version']} ({len(envelope.adr.decisions)} quyết định, {len(adr_diagrams)} sơ đồ) · Interface Contract v{saved_api['version']} ({validation['endpoint_count']} endpoints, {validation['entity_count']} bảng dữ liệu) · Task Plan v{saved_tasks['version']} (**{validation['task_count']} Task / {validation['wave_count']} Wave**).",
             f"- **Độ phủ Requirement**: **{validation['fr_coverage_percent']}% FR**" + (f" *(cảnh báo: {', '.join(validation['uncovered_frs'])})*" if validation["uncovered_frs"] else " (đầy đủ 100%)."),
+            f"- **Spec-Kit Cross-Artifact Analyze**: **{spec_analysis['status'].upper()} ({spec_analysis['score']}/100)** · {len(spec_analysis['critical_findings'])} lỗi chặn · {len(spec_analysis['warnings'])} cảnh báo.",
             (f"\n{tech_line}" if tech_line else None),
             (f"\n✅ **PM đã kiểm duyệt hợp đồng cùng Architect ({debate_round} vòng chỉnh sửa):** {pm_review.summary_for_human}" if (pm_review and pm_review.summary_for_human) else None),
             objection_note,
@@ -518,6 +707,12 @@ class ArchitectStageMixin:
                 "api_version": saved_api["version"],
                 "task_version": saved_tasks["version"],
                 "validation": validation,
+                "spec_analysis": {
+                    "status": spec_analysis["status"],
+                    "score": spec_analysis["score"],
+                    "critical_findings": spec_analysis["critical_findings"],
+                    "warnings": spec_analysis["warnings"],
+                },
                 "tech_review": tech_review.model_dump(mode="json") if tech_review else None,
                 "duration_s": elapsed,
             },

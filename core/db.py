@@ -42,10 +42,11 @@ DEFAULT_PROJECT_POLICY: dict[str, Any] = {
     "max_coding_autofix_rounds": 2,     # 0..3
     "max_qa_bugfix_cycles": 1,          # 0..2
     "allow_browser_qa": "allow",        # allow | block
+    "qa_mode": "screen_only",           # screen_only (UI functional & non-functional) | adversarial_code
     "cross_ai_tech_review": "allow",    # allow | off (Principal Tech Reviewer cross-checks Architect before Gate #2)
     "pr_code_review": "auto",           # auto | always | off (Cross-AI PR Diff Review before merging to main)
     "runtime_stack": DEFAULT_RUNTIME_STACK,  # python-fastapi | node-react-vite | fullstack-py-node
-    "task_max_tokens": 1_500_000,  # 0 = unlimited tokens (still bounded by calls & wall time)
+    "task_max_tokens": 0,  # 0 = unlimited tokens (bounded by real worker quota, max_coding_autofix_rounds & wall time)
 }
 
 
@@ -63,6 +64,8 @@ def normalize_policy(raw: dict[str, Any] | None) -> dict[str, Any]:
             merged["auto_merge_main"] = raw["auto_merge_main"]
         if raw.get("allow_browser_qa") in ("allow", "block"):
             merged["allow_browser_qa"] = raw["allow_browser_qa"]
+        if raw.get("qa_mode") in ("screen_only", "adversarial_code"):
+            merged["qa_mode"] = raw["qa_mode"]
         if raw.get("cross_ai_tech_review") in ("allow", "off"):
             merged["cross_ai_tech_review"] = raw["cross_ai_tech_review"]
         if raw.get("pr_code_review") in ("auto", "always", "off"):
@@ -508,6 +511,26 @@ class CoreStore:
             row = conn.execute(stmt.limit(1)).mappings().first()
             return self._ser_row(row) if row else None
 
+    def list_active_jobs(
+        self,
+        project_id: str,
+        role: str | None = None,
+        *,
+        exclude_job_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """List all pending/running jobs for a project (optionally filtered by role) for parallel Wave scheduling."""
+        with self.engine.begin() as conn:
+            stmt = select(execution_jobs).where(
+                execution_jobs.c.project_id == project_id,
+                execution_jobs.c.status.in_(["pending", "running"]),
+            )
+            if role:
+                stmt = stmt.where(execution_jobs.c.role == role)
+            if exclude_job_id:
+                stmt = stmt.where(execution_jobs.c.id != exclude_job_id)
+            rows = conn.execute(stmt.order_by(execution_jobs.c.created_at)).mappings().all()
+            return [self._ser_row(r) for r in rows]
+
     def cancel_job(self, project_id: str, job_id: str) -> dict[str, Any] | None:
         now = utc_now()
         with self.engine.begin() as conn:
@@ -805,14 +828,31 @@ class CoreStore:
             )
             return res.rowcount == 1
 
+    @staticmethod
+    def _parse_iso_utc(raw: Any) -> datetime | None:
+        if not raw:
+            return None
+        try:
+            dt = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.astimezone(timezone.utc)
+        except (ValueError, TypeError):
+            return None
+
     def claim_next_job(
         self,
         *,
         dispatcher_id: str = "dispatcher-1",
         lease_seconds: int = 900,
         active_job_ids: set[str] | None = None,
+        allow_network_wait: bool = True,
     ) -> dict[str, Any] | None:
-        """Atomically claim one pending job whose project is not paused (PostgreSQL SKIP LOCKED)."""
+        """Atomically claim one pending job whose project is not paused (PostgreSQL SKIP LOCKED).
+
+        Respects `metrics_json['network_wait_until']` so jobs waiting for internet recovery
+        are never claimed early or while outbound connectivity is still down.
+        """
         now = utc_now()
         with self.engine.begin() as conn:
             # Recover expired leases first — NEVER reclaim a job that is still actively executing in-process!
@@ -833,16 +873,34 @@ class CoreStore:
                 .join(projects, projects.c.id == execution_jobs.c.project_id)
                 .where(execution_jobs.c.status == "pending", projects.c.paused.is_(False))
                 .order_by(execution_jobs.c.created_at)
-                .limit(1)
+                .limit(25)
             )
             if self.is_postgres:
                 stmt = stmt.with_for_update(skip_locked=True)
-            row = conn.execute(stmt).mappings().first()
+            rows = conn.execute(stmt).mappings().all()
+            row = None
+            was_network_waiting = False
+            for cand in rows:
+                c_metrics = dict(cand["metrics_json"] or {})
+                wait_until = self._parse_iso_utc(c_metrics.get("network_wait_until"))
+                if wait_until is not None:
+                    if not allow_network_wait or wait_until > now:
+                        continue
+                    was_network_waiting = True
+                row = cand
+                break
             if not row:
                 return None
             lease_token = new_id()
             execution_id = new_id()
             expires = now + timedelta(seconds=lease_seconds)
+            next_metrics = dict(row["metrics_json"] or {})
+            prev_net_retries = int(next_metrics.get("network_retries") or 0)
+            if was_network_waiting:
+                next_metrics.pop("network_wait_until", None)
+                next_metrics.pop("network_wait_started_at", None)
+                next_metrics.pop("network_retries", None)
+                next_metrics.pop("network_last_error", None)
             res = conn.execute(
                 update(execution_jobs)
                 .where(execution_jobs.c.id == row["id"], execution_jobs.c.status == "pending")
@@ -854,10 +912,20 @@ class CoreStore:
                     lease_expires_at=expires,
                     started_at=now,
                     last_error="",
+                    metrics_json=next_metrics,
                 )
             )
             if res.rowcount != 1:
                 return None
+            if was_network_waiting:
+                self._append_event(
+                    conn,
+                    row["project_id"],
+                    row["role"],
+                    "job.network_resumed",
+                    f"Mạng đã phục hồi — tự động chạy tiếp ticket {row['task_id']} sau {prev_net_retries} lần chờ mạng!",
+                    {"job_id": row["id"], "task_id": row["task_id"], "network_retries": prev_net_retries},
+                )
             self._append_event(
                 conn,
                 row["project_id"],
@@ -868,6 +936,151 @@ class CoreStore:
             )
             claimed = conn.execute(select(execution_jobs).where(execution_jobs.c.id == row["id"])).mappings().first()
             return self._ser_row(claimed)
+
+    def has_due_network_wait_jobs(self) -> bool:
+        """Return True if at least one non-paused pending job is waiting on network recovery and due for a probe."""
+        now = utc_now()
+        with self.engine.begin() as conn:
+            rows = conn.execute(
+                select(execution_jobs.c.metrics_json)
+                .join(projects, projects.c.id == execution_jobs.c.project_id)
+                .where(execution_jobs.c.status == "pending", projects.c.paused.is_(False))
+                .limit(50)
+            ).mappings().all()
+            for r in rows:
+                wait_until = self._parse_iso_utc((r["metrics_json"] or {}).get("network_wait_until"))
+                if wait_until is not None and wait_until <= now:
+                    return True
+            return False
+
+    def postpone_due_network_wait_jobs(
+        self,
+        *,
+        delay_seconds: int = 60,
+        max_wait_seconds: int = 7200,
+    ) -> dict[str, int]:
+        """Push due network-paused jobs forward when outbound connectivity is still down (fail only if > max_wait_seconds)."""
+        now = utc_now()
+        postponed = 0
+        expired = 0
+        with self.engine.begin() as conn:
+            rows = conn.execute(
+                select(execution_jobs)
+                .join(projects, projects.c.id == execution_jobs.c.project_id)
+                .where(execution_jobs.c.status == "pending", projects.c.paused.is_(False))
+                .limit(50)
+            ).mappings().all()
+            for row in rows:
+                metrics = dict(row["metrics_json"] or {})
+                wait_until = self._parse_iso_utc(metrics.get("network_wait_until"))
+                if wait_until is None or wait_until > now:
+                    continue
+                started = self._parse_iso_utc(metrics.get("network_wait_started_at")) or now
+                elapsed = (now - started).total_seconds()
+                if elapsed >= max_wait_seconds:
+                    metrics.pop("network_wait_until", None)
+                    conn.execute(
+                        update(execution_jobs)
+                        .where(execution_jobs.c.id == row["id"], execution_jobs.c.status == "pending")
+                        .values(
+                            status="failed",
+                            metrics_json=metrics,
+                            last_error=f"Mất kết nối mạng kéo dài quá {int(max_wait_seconds // 60)} phút — đã giữ Git checkpoint, bấm Thử lại khi có mạng.",
+                            finished_at=now,
+                        )
+                    )
+                    self._append_event(
+                        conn,
+                        row["project_id"],
+                        row["role"],
+                        "job.failed",
+                        f"Ticket {row['task_id']} dừng sau {int(elapsed // 60)} phút mất mạng (đã bảo toàn Git checkpoint).",
+                        {"job_id": row["id"], "task_id": row["task_id"], "network_outage_s": round(elapsed, 1)},
+                    )
+                    expired += 1
+                else:
+                    retries = int(metrics.get("network_retries") or 1) + 1
+                    metrics["network_retries"] = retries
+                    metrics["network_wait_until"] = (now + timedelta(seconds=delay_seconds)).isoformat()
+                    conn.execute(
+                        update(execution_jobs)
+                        .where(execution_jobs.c.id == row["id"], execution_jobs.c.status == "pending")
+                        .values(metrics_json=metrics)
+                    )
+                    if retries % 5 == 0:
+                        self._append_event(
+                            conn,
+                            row["project_id"],
+                            row["role"],
+                            "job.network_wait",
+                            f"Vẫn mất mạng ({int(elapsed // 60)} phút) — tiếp tục giữ ticket {row['task_id']} (không trừ lượt, thử dò lại sau {delay_seconds}s).",
+                            {"job_id": row["id"], "task_id": row["task_id"], "network_retries": retries, "elapsed_s": round(elapsed, 1)},
+                        )
+                    postponed += 1
+        return {"postponed": postponed, "expired": expired}
+
+    def defer_job_for_network(
+        self,
+        job_id: str,
+        *,
+        error: str,
+        delay_seconds: int = 15,
+        max_wait_seconds: int = 7200,
+        lease_token: str | None = None,
+        worker_name: str = "",
+    ) -> dict[str, Any] | None:
+        """Return a job to `pending` with a future `network_wait_until` WITHOUT consuming a retry attempt."""
+        now = utc_now()
+        with self.engine.begin() as conn:
+            row = conn.execute(select(execution_jobs).where(execution_jobs.c.id == job_id)).mappings().first()
+            if not row:
+                return None
+            metrics = dict(row["metrics_json"] or {})
+            started = self._parse_iso_utc(metrics.get("network_wait_started_at")) or now
+            elapsed = (now - started).total_seconds()
+            if elapsed >= max_wait_seconds:
+                return None
+            retries = int(metrics.get("network_retries") or 0) + 1
+            metrics["network_wait_started_at"] = started.isoformat()
+            metrics["network_wait_until"] = (now + timedelta(seconds=delay_seconds)).isoformat()
+            metrics["network_retries"] = retries
+            metrics["network_last_error"] = (error or "")[:800]
+            conds = [execution_jobs.c.id == job_id]
+            if lease_token:
+                conds.extend([execution_jobs.c.status == "running", execution_jobs.c.lease_token == lease_token])
+            res = conn.execute(
+                update(execution_jobs)
+                .where(*conds)
+                .values(
+                    status="pending",
+                    attempt=max(0, int(row["attempt"] or 1) - 1),
+                    worker_name=worker_name or row["worker_name"],
+                    metrics_json=metrics,
+                    last_error=f"[Chờ mạng hồi · lần {retries}] {error[:1800]}",
+                    lease_token=None,
+                    lease_expires_at=None,
+                    finished_at=None,
+                )
+            )
+            if res.rowcount != 1:
+                return None
+            if retries == 1 or retries % 5 == 0:
+                self._append_event(
+                    conn,
+                    row["project_id"],
+                    row["role"],
+                    "job.network_wait",
+                    f"Mất kết nối mạng ở {row['task_id']} — giữ nguyên checkpoint & không trừ lượt retry, tự chạy tiếp sau {delay_seconds}s khi có mạng.",
+                    {
+                        "job_id": job_id,
+                        "task_id": row["task_id"],
+                        "network_retries": retries,
+                        "delay_seconds": delay_seconds,
+                        "error": error[:600],
+                    },
+                )
+            updated = conn.execute(select(execution_jobs).where(execution_jobs.c.id == job_id)).mappings().first()
+            return self._ser_row(updated)
 
     def verify_job_lease(self, job_id: str, lease_token: str | None) -> bool:
         """Fencing check: confirm this worker still owns `job_id` in `running` state before Git merge or DB publish."""
@@ -1197,16 +1410,21 @@ class CoreStore:
     def seed_default_company_lessons(self) -> int:
         from .company_memory import DEFAULT_SEED_LESSONS
         with self.engine.begin() as conn:
-            existing = conn.execute(select(company_lessons.c.id).limit(1)).first()
-            if existing is not None:
-                return 0
+            existing_titles = {
+                str(r[0]).strip()
+                for r in conn.execute(select(company_lessons.c.title)).all()
+                if r and r[0]
+            }
             now = utc_now()
             count = 0
             for item in DEFAULT_SEED_LESSONS:
+                title = str(item["title"])[:240].strip()
+                if title in existing_titles:
+                    continue
                 conn.execute(
                     insert(company_lessons).values(
                         id=new_id(),
-                        title=str(item["title"])[:240],
+                        title=title,
                         stack=str(item.get("stack") or "general")[:64],
                         category=str(item.get("category") or "general")[:48],
                         severity=str(item.get("severity") or "high")[:20],
@@ -1221,6 +1439,7 @@ class CoreStore:
                         updated_at=now,
                     )
                 )
+                existing_titles.add(title)
                 count += 1
             return count
 

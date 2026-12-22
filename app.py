@@ -8,6 +8,7 @@ import sqlite3
 import time
 import uuid
 from pathlib import Path
+from typing import Any
 
 import httpx
 from cryptography.fernet import Fernet
@@ -20,6 +21,17 @@ from core.db import CoreStore, build_engine
 from core.engine import OrchestrationEngine
 from core.github_ci import GitHubCIConfigStore, test_github_ci_connection
 from core.llm_runner import RoleLLMRunner
+from core.plugin_registry import PluginRegistryStore
+from core.role_pools import (
+    ALL_ALLOWED_ASSIGNMENT_KEYS,
+    FALLBACK_KEYS,
+    ROLE_POOL_SPECS,
+    ROLES as ROLE_TUPLE,
+    SQUAD_SEATS,
+    build_role_pools_from_assignments,
+    compile_role_pools_to_assignments,
+)
+from routers.plugins_routes import build_plugins_router
 from routers.workspace import create_workspace_router
 
 ROOT = Path(__file__).parent
@@ -31,18 +43,8 @@ if not KEY.exists():
     with os.fdopen(fd, 'wb') as stream:
         stream.write(Fernet.generate_key())
 vault = Fernet(KEY.read_bytes())
-ROLES = ['PM', 'BA', 'Architect', 'Coding', 'QA', 'Deploy']
-SQUAD_SEATS = [
-    'BA:challenger',
-    'Architect:auditor',
-    'Coding:dev_1',
-    'Coding:dev_2',
-    'Coding:lead',
-    'Coding:reviewer',
-    'QA:triage',
-    'Deploy:reviewer',
-]
-ALLOWED_ASSIGNMENT_KEYS = set(ROLES) | set(SQUAD_SEATS)
+ROLES = list(ROLE_TUPLE)
+ALLOWED_ASSIGNMENT_KEYS = ALL_ALLOWED_ASSIGNMENT_KEYS
 CATALOG = [
     dict(id='managed', name='Docker Worker đã tạo', mode='cli', model='', url='', guide='Mở AI Worker Manager để tạo worker và đăng nhập, sau đó chọn worker tại đây.', link='http://127.0.0.1:8060/'),
     dict(id='groq', name='Groq API', mode='api', model='', url='https://api.groq.com/openai/v1', guide='Tạo key tại Groq Console, nhập key rồi tải danh sách model. Free tier có quota theo model; xem Limits trong Console. Chọn model sinh văn bản để dùng cho agent.', link='https://console.groq.com/keys'),
@@ -57,10 +59,12 @@ CATALOG = [
 with sqlite3.connect(DATA / 'workspace.db') as db:
     db.execute('CREATE TABLE IF NOT EXISTS connections (id TEXT PRIMARY KEY, name TEXT, provider TEXT, model TEXT, endpoint TEXT, secret TEXT, status TEXT, detail TEXT, checked REAL)')
     db.execute('CREATE TABLE IF NOT EXISTS roles (role TEXT PRIMARY KEY, connection_id TEXT)')
+    db.execute('CREATE TABLE IF NOT EXISTS role_pool_meta (role TEXT PRIMARY KEY, active_limit INTEGER NOT NULL DEFAULT 1)')
 
 def connect():
     db = sqlite3.connect(DATA / 'workspace.db')
     db.row_factory = sqlite3.Row
+    db.execute('CREATE TABLE IF NOT EXISTS role_pool_meta (role TEXT PRIMARY KEY, active_limit INTEGER NOT NULL DEFAULT 1)')
     return db
 
 def _resolve_role_connection(role: str):
@@ -77,8 +81,15 @@ def _resolve_role_connection(role: str):
 
 core_store = CoreStore(build_engine(DATA / 'core.db'))
 github_ci_store = GitHubCIConfigStore(DATA / 'github_ci.json', vault)
+plugin_registry = PluginRegistryStore(DATA / 'plugins')
 role_runner = RoleLLMRunner(_resolve_role_connection)
-orchestration_engine = OrchestrationEngine(core_store, role_runner, github_ci_store=github_ci_store)
+orchestration_engine = OrchestrationEngine(
+    core_store,
+    role_runner,
+    github_ci_store=github_ci_store,
+    plugin_registry=plugin_registry,
+    max_concurrency=6,
+)
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
@@ -95,6 +106,7 @@ app = FastAPI(
     redoc_url='/api/redoc',
 )
 app.include_router(create_workspace_router(core_store, orchestration_engine))
+app.include_router(build_plugins_router(registry=plugin_registry, store=core_store, engine=orchestration_engine))
 if (ROOT / 'web').is_dir():
     app.mount('/static', StaticFiles(directory=ROOT / 'web'), name='static')
 
@@ -171,6 +183,11 @@ async def discover_models(body: ModelDiscovery):
     except httpx.HTTPError:
         raise HTTPException(502, 'Không tải được model từ Google; kiểm tra mạng và thử lại')
 
+@app.get('/api/health')
+def health_check():
+    return {'ok': True, 'service': 'ai-orchestrator'}
+
+
 @app.get('/')
 def index():
     target = ROOT / 'web/index.html'
@@ -200,13 +217,20 @@ def state():
             elif item['id'] == 'claude':
                 item['guide'] = 'Chưa có worker Claude trong bộ Docker hiện tại. Hãy dùng Anthropic API hoặc cấu hình worker Claude riêng.'
     with connect() as db:
+        assignments = dict(db.execute('SELECT role,connection_id FROM roles').fetchall())
+        active_limits = {
+            r['role']: int(r['active_limit'])
+            for r in db.execute('SELECT role,active_limit FROM role_pool_meta').fetchall()
+        }
         return dict(
             catalog=catalog,
             manager_url=os.environ.get('WORKER_MANAGER_PUBLIC_URL','http://127.0.0.1:8060/'),
             roles=ROLES,
             seats=SQUAD_SEATS,
+            role_specs=ROLE_POOL_SPECS,
+            role_pools=build_role_pools_from_assignments(assignments, active_limits),
             connections=[public(r) for r in db.execute('SELECT * FROM connections')],
-            assignments=dict(db.execute('SELECT role,connection_id FROM roles').fetchall()),
+            assignments=assignments,
             github_ci=github_ci_store.get_public_config(),
         )
 
@@ -302,14 +326,25 @@ def save(body: Connection):
 
 class BatchRoleAssignments(BaseModel):
     assignments: dict[str, str] = Field(default_factory=dict)
+    role_pools: dict[str, dict[str, Any]] | None = None
 
 
 @app.put('/api/roles')
 def assign_roles_batch(body: BatchRoleAssignments):
-    """Save role & optional squad seat assignments atomically, blocking dead/error connections."""
+    """Save per-role active/fallback pools or legacy role/seat assignments atomically, blocking dead connections."""
+    incoming_assignments: dict[str, str] = dict(body.assignments or {})
+    active_limits_update: dict[str, int] = {}
+    if body.role_pools is not None:
+        try:
+            compiled, compiled_limits = compile_role_pools_to_assignments(body.role_pools)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc))
+        incoming_assignments.update(compiled)
+        active_limits_update.update(compiled_limits)
+
     with connect() as db:
         conns = {r['id']: dict(r) for r in db.execute('SELECT * FROM connections')}
-        for role, cid in body.assignments.items():
+        for role, cid in incoming_assignments.items():
             if role not in ALLOWED_ASSIGNMENT_KEYS:
                 raise HTTPException(422, f'Vai trò / Seat không hợp lệ: {role}')
             clean_cid = (cid or '').strip()
@@ -323,16 +358,26 @@ def assign_roles_batch(body: BatchRoleAssignments):
                     409,
                     f"Không thể gắn kết nối đang lỗi/ngưng hoạt động ({row['name']}) cho vai trò {role}. Hãy kiểm tra lại hoặc chọn kết nối khác.",
                 )
-        for role in [*ROLES, *SQUAD_SEATS]:
-            if role not in body.assignments:
+        for role in [*ROLES, *SQUAD_SEATS, *FALLBACK_KEYS]:
+            if role not in incoming_assignments:
                 continue
-            clean_cid = (body.assignments.get(role) or '').strip()
+            clean_cid = (incoming_assignments.get(role) or '').strip()
             if clean_cid:
                 db.execute('INSERT OR REPLACE INTO roles VALUES (?,?)', (role, clean_cid))
             else:
                 db.execute('DELETE FROM roles WHERE role=?', (role,))
+        for role, lim in active_limits_update.items():
+            db.execute('INSERT OR REPLACE INTO role_pool_meta VALUES (?,?)', (role, int(lim)))
         saved = dict(db.execute('SELECT role,connection_id FROM roles').fetchall())
-    return {'ok': True, 'assignments': saved}
+        saved_limits = {
+            r['role']: int(r['active_limit'])
+            for r in db.execute('SELECT role,active_limit FROM role_pool_meta').fetchall()
+        }
+    return {
+        'ok': True,
+        'assignments': saved,
+        'role_pools': build_role_pools_from_assignments(saved, saved_limits),
+    }
 
 
 @app.post('/api/connections/sync-workers')

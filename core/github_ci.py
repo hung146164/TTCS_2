@@ -274,11 +274,11 @@ jobs:
       - name: Checkout project snapshot
         uses: actions/checkout@v4
 
-      - name: Setup Java 17
+      - name: Setup Java 21
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: '21'
 
       - name: Setup Flutter (cached)
         uses: subosito/flutter-action@v2
@@ -288,6 +288,24 @@ jobs:
 
       - name: Setup Gradle cache
         uses: gradle/actions/setup-gradle@v4
+
+      - name: Cache Android NDK 28 & CMake (saves ~5 min per build)
+        uses: actions/cache@v4
+        with:
+          path: |
+            /usr/local/lib/android/sdk/ndk/28.*
+            /usr/local/lib/android/sdk/cmake/3.22.1
+          key: android-ndk28-cmake-v2-${{{{ hashFiles('android/app/build.gradle*', 'android/build.gradle*') }}}}
+          restore-keys: |
+            android-ndk28-cmake-v2-
+
+      - name: Cache Flutter Pub packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.pub-cache
+          key: pub-cache-${{{{ runner.os }}}}-${{{{ hashFiles('pubspec.lock', 'pubspec.yaml') }}}}
+          restore-keys: |
+            pub-cache-${{{{ runner.os }}}}-
 
       - name: Fetch on-device AI models (optional)
         run: |
@@ -301,8 +319,21 @@ jobs:
         run: flutter pub get
 
       - name: Build Android APK ({mode} · arm64)
+        env:
+          ADMOB_ANDROID_BANNER_ID: ${{{{ secrets.ADMOB_ANDROID_BANNER_ID }}}}
+          ADMOB_ANDROID_INTERSTITIAL_ID: ${{{{ secrets.ADMOB_ANDROID_INTERSTITIAL_ID }}}}
+          ADMOB_ANDROID_REWARDED_ID: ${{{{ secrets.ADMOB_ANDROID_REWARDED_ID }}}}
+          ADMOB_ANDROID_APP_OPEN_ID: ${{{{ secrets.ADMOB_ANDROID_APP_OPEN_ID }}}}
+          REVENUECAT_ANDROID_API_KEY: ${{{{ secrets.REVENUECAT_ANDROID_API_KEY }}}}
         run: |
-          flutter build apk --{mode} --target-platform android-arm64{version_flags}
+          DART_DEFINES=""
+          for K in ADMOB_ANDROID_BANNER_ID ADMOB_ANDROID_INTERSTITIAL_ID ADMOB_ANDROID_REWARDED_ID ADMOB_ANDROID_APP_OPEN_ID REVENUECAT_ANDROID_API_KEY; do
+            V="${{!K}}"
+            if [ -n "$V" ]; then
+              DART_DEFINES="$DART_DEFINES --dart-define=$K=$V"
+            fi
+          done
+          flutter build apk --{mode} --target-platform android-arm64{version_flags} $DART_DEFINES
           mkdir -p dist
           cp -f {apk_src} dist/{out_name}
           ls -lh dist/{out_name}
@@ -345,11 +376,18 @@ def _copy_workspace_snapshot(src_dir: Path, dst_dir: Path) -> int:
     return copied
 
 
-def _apply_android_build_suffix(stage_dir: Path, build_seq: int) -> dict[str, str]:
+def _apply_android_build_suffix(
+    stage_dir: Path,
+    build_seq: int,
+    *,
+    project_name: str = "",
+) -> dict[str, str]:
     """Append incrementing `.v<N>` to Android applicationId & `(v<N>)` to launcher label in CI staging snapshot.
 
     Keeps `namespace` untouched so Kotlin package / MainActivity / MethodChannels stay intact,
     while allowing multiple APK builds to install side-by-side on the same Android device.
+    When `android:label` references `@string/<name>`, updates `res/values/strings.xml` instead of
+    corrupting the `@string/` resource identifier (which would break AAPT linking).
     """
     info: dict[str, str] = {"application_id": "", "app_label": ""}
     if build_seq <= 0:
@@ -382,11 +420,38 @@ def _apply_android_build_suffix(stage_dir: Path, build_seq: int) -> dict[str, st
     manifest_path = stage_dir / "android/app/src/main/AndroidManifest.xml"
     if manifest_path.is_file():
         mraw = manifest_path.read_text(encoding="utf-8", errors="ignore")
+        strings_path = stage_dir / "android/app/src/main/res/values/strings.xml"
 
         def _repl_label(m: re.Match[str]) -> str:
             prefix, quote, cur_lbl = m.group(1), m.group(2), m.group(3)
-            base_lbl = re.sub(r"\s*\(v\d+\)\s*$", "", cur_lbl).strip()
-            new_lbl = f"{base_lbl} (v{build_seq})" if base_lbl else f"App (v{build_seq})"
+            cur_clean = cur_lbl.strip()
+            if cur_clean.startswith("@string/"):
+                res_key = cur_clean[len("@string/"):].strip()
+                if res_key and strings_path.is_file():
+                    sraw = strings_path.read_text(encoding="utf-8", errors="ignore")
+
+                    def _repl_str_res(sm: re.Match[str]) -> str:
+                        base_val = re.sub(r"\s*\(v\d+\)\s*$", "", sm.group(2).strip()).strip()
+                        new_val = f"{base_val} (v{build_seq})" if base_val else f"{project_name or 'App'} (v{build_seq})"
+                        info["app_label"] = new_val
+                        return f"{sm.group(1)}{new_val}{sm.group(3)}"
+
+                    supdated, scount = re.subn(
+                        rf'(<string\s+name=["\']{re.escape(res_key)}["\'][^>]*>)([^<]*)(</string>)',
+                        _repl_str_res,
+                        sraw,
+                        count=1,
+                    )
+                    if scount > 0:
+                        strings_path.write_text(supdated, encoding="utf-8")
+                        return m.group(0)
+                fallback_base = re.sub(r"\s*\(v\d+\)\s*$", "", (project_name or "App").strip()).strip() or "App"
+                new_lbl = f"{fallback_base} (v{build_seq})"
+                info["app_label"] = new_lbl
+                return f"{prefix}{quote}{new_lbl}{quote}"
+
+            base_lbl = re.sub(r"\s*\(v\d+\)\s*$", "", cur_clean).strip()
+            new_lbl = f"{base_lbl} (v{build_seq})" if base_lbl else f"{project_name or 'App'} (v{build_seq})"
             info["app_label"] = new_lbl
             return f"{prefix}{quote}{new_lbl}{quote}"
 
@@ -400,6 +465,84 @@ def _apply_android_build_suffix(stage_dir: Path, build_seq: int) -> dict[str, st
             manifest_path.write_text(mupdated, encoding="utf-8")
 
     return info
+
+
+_DEFAULT_PROGUARD_RULES = """# Auto-generated by AI Orchestrator CI Release Safety Guard
+-keep class io.flutter.app.** { *; }
+-keep class io.flutter.plugin.** { *; }
+-keep class io.flutter.plugins.** { *; }
+-keep class io.flutter.util.** { *; }
+-keep class io.flutter.view.** { *; }
+-keep class io.flutter.** { *; }
+-keep class com.google.android.gms.ads.** { *; }
+-keep class com.google.android.ump.** { *; }
+-keep class com.android.billingclient.** { *; }
+-keep class androidx.datastore.** { *; }
+-keepclasseswithmembernames class * {
+    native <methods>;
+}
+-dontwarn com.google.android.gms.ads.**
+-dontwarn com.android.billingclient.**
+"""
+
+
+def _ensure_android_release_safe(stage_dir: Path) -> dict[str, Any]:
+    """
+    Prevent silent R8 minification & mismatched ABI launch crashes on Android Release APKs:
+    1. Always ensure `android/app/proguard-rules.pro` exists with Flutter/AdMob/Billing/namespace keep rules.
+    2. If `buildTypes { release { ... } }` omits `isMinifyEnabled` (which defaults to R8 full-mode in Flutter/AGP 8+),
+       explicitly disable R8 shrinking (`isMinifyEnabled = false`, `isShrinkResources = false`) and wire `proguard-rules.pro`.
+    3. Ensure `abiFilters` includes only `arm64-v8a` for `--target-platform android-arm64` CI builds so native plugins
+       (e.g. `jni` / `datastore`) never leave orphan `armeabi-v7a` / `x86_64` `.so` dirs without `libflutter.so`.
+    """
+    patched: dict[str, Any] = {"proguard_created": False, "gradle_patched": False}
+    gradle_kts = stage_dir / "android/app/build.gradle.kts"
+    if not gradle_kts.is_file():
+        return patched
+
+    raw = gradle_kts.read_text(encoding="utf-8", errors="ignore")
+    ns_m = re.search(r'\bnamespace\s*=\s*["\']([^"\']+)["\']', raw)
+    namespace = ns_m.group(1).strip() if ns_m else ""
+
+    pg_path = stage_dir / "android/app/proguard-rules.pro"
+    if not pg_path.is_file():
+        rules = _DEFAULT_PROGUARD_RULES
+        if namespace:
+            rules += f"-keep class {namespace}.** {{ *; }}\n"
+        pg_path.write_text(rules, encoding="utf-8")
+        patched["proguard_created"] = True
+
+    injections: list[str] = []
+    if "isMinifyEnabled" not in raw:
+        injections.append("            isMinifyEnabled = false")
+    if "isShrinkResources" not in raw:
+        injections.append("            isShrinkResources = false")
+    if "proguard-rules.pro" not in raw:
+        injections.append(
+            '            proguardFiles(\n'
+            '                getDefaultProguardFile("proguard-android-optimize.txt"),\n'
+            '                "proguard-rules.pro",\n'
+            '            )'
+        )
+    if "abiFilters" not in raw:
+        injections.append(
+            '            ndk {\n'
+            '                abiFilters += listOf("arm64-v8a")\n'
+            '            }'
+        )
+
+    if injections:
+        block_re = re.compile(r'(buildTypes\s*\{[\s\S]*?\brelease\s*\{)', re.MULTILINE)
+        updated, count = block_re.subn(
+            lambda m: m.group(1) + "\n" + "\n".join(injections),
+            raw,
+            count=1,
+        )
+        if count > 0:
+            gradle_kts.write_text(updated, encoding="utf-8")
+            patched["gradle_patched"] = True
+
+    return patched
 
 
 def _git_push_snapshot(
@@ -426,7 +569,8 @@ def _git_push_snapshot(
         if not (stage / "android").exists():
             raise RuntimeError("Workspace chưa có thư mục `android/` — hãy đảm bảo Flutter template đã được scaffold.")
 
-        suffix_info = _apply_android_build_suffix(stage, build_seq)
+        suffix_info = _apply_android_build_suffix(stage, build_seq, project_name=project_name)
+        _ensure_android_release_safe(stage)
 
         wf_dir = stage / ".github" / "workflows"
         wf_dir.mkdir(parents=True, exist_ok=True)
@@ -461,18 +605,41 @@ def _git_push_snapshot(
         _run(["git", "add", "-A"])
         _run(["git", "commit", "-m", f"ci: build {build_mode} APK for {project_name or branch}"])
         commit_sha = _run(["git", "rev-parse", "HEAD"])
-        _run(
-            [
-                "git",
-                "-c",
-                f"http.extraHeader=Authorization: Basic {auth_b64}",
-                "push",
-                "--force",
-                remote_url,
-                f"HEAD:refs/heads/{branch}",
-            ],
-            redact=True,
+        push_cmd = [
+            "git",
+            "-c",
+            f"http.extraHeader=Authorization: Basic {auth_b64}",
+            "push",
+            "--force",
+            remote_url,
+            f"HEAD:refs/heads/{branch}",
+        ]
+        transient_markers = (
+            "could not resolve host",
+            "failed to connect",
+            "connection reset",
+            "timed out",
+            "gnutls",
+            "ssl",
+            "502",
+            "503",
+            "504",
         )
+        last_push_err: Exception | None = None
+        for attempt in range(1, 4):
+            try:
+                _run(push_cmd, redact=True)
+                last_push_err = None
+                break
+            except RuntimeError as exc:
+                last_push_err = exc
+                msg_low = str(exc).lower()
+                if attempt < 3 and any(m in msg_low for m in transient_markers):
+                    time.sleep(4 * attempt)
+                    continue
+                raise
+        if last_push_err is not None:
+            raise last_push_err
         return {
             "commit_sha": commit_sha,
             "branch": branch,
@@ -535,9 +702,15 @@ def run_github_ci_apk_build(
     last_step_reported = ""
     deadline = time.monotonic() + timeout_seconds
 
-    with httpx.Client(timeout=30, follow_redirects=True) as client:
+    with httpx.Client(
+        transport=httpx.HTTPTransport(local_address="0.0.0.0"),
+        timeout=httpx.Timeout(connect=30.0, read=60.0, write=30.0, pool=30.0),
+        follow_redirects=True,
+    ) as client:
         # Poll for the workflow run matching our exact pushed commit_sha
         consecutive_net_errors = 0
+        outage_started_at: float | None = None
+        max_outage_seconds = 2700.0  # Survive up to 45 minutes of local internet drop while GitHub builds in cloud!
         while time.monotonic() < deadline:
             try:
                 r = client.get(
@@ -545,12 +718,31 @@ def run_github_ci_apk_build(
                     params={"branch": branch, "event": "push", "per_page": 5},
                     headers=headers,
                 )
+                if outage_started_at is not None:
+                    outage_dur = round(time.monotonic() - outage_started_at)
+                    _emit(
+                        f"3/4 Mạng đã phục hồi sau {outage_dur}s — tiếp tục theo dõi GitHub Actions build!",
+                        {"run_id": run_id, "run_url": run_url, "outage_seconds": outage_dur},
+                    )
+                    outage_started_at = None
                 consecutive_net_errors = 0
             except (httpx.RequestError, OSError) as exc:
+                now_m = time.monotonic()
                 consecutive_net_errors += 1
-                if consecutive_net_errors >= 6:
-                    raise RuntimeError(f"Mất kết nối tới GitHub Actions sau {consecutive_net_errors} lần thử liên tiếp: {exc}") from exc
-                time.sleep(min(5 * consecutive_net_errors, 15))
+                if outage_started_at is None:
+                    outage_started_at = now_m
+                    _emit(
+                        f"3/4 Mất kết nối tới GitHub Actions — tạm chờ mạng hồi (build trên GitHub vẫn chạy độc lập)...",
+                        {"run_id": run_id, "run_url": run_url, "error": str(exc)[:200]},
+                    )
+                outage_elapsed = now_m - outage_started_at
+                if outage_elapsed >= max_outage_seconds:
+                    raise RuntimeError(
+                        f"[NETWORK_ERROR] Mất kết nối tới GitHub Actions kéo dài quá {int(max_outage_seconds // 60)} phút ({consecutive_net_errors} lần thử): {exc}"
+                    ) from exc
+                wait_s = min(10 * consecutive_net_errors, 30)
+                deadline += wait_s  # Pause local build deadline while local WiFi is down
+                time.sleep(wait_s)
                 continue
             if r.status_code >= 300:
                 if r.status_code in (502, 503, 504):
@@ -640,22 +832,50 @@ def run_github_ci_apk_build(
             }
 
         # Step 4: Download & extract `android-apk` artifact into workspace/.artifacts/
+        # Retry transient DNS / Azure Blob stream interruptions up to 3 times so a brief network hiccup
+        # never wastes a completed 8-minute GitHub Actions build.
         _emit("4/4 GitHub build xong! Đang tải file Android `.apk` về máy cục bộ…", {"run_id": run_id, "run_url": run_url})
-        ar = client.get(
-            f"https://api.github.com/repos/{norm_repo}/actions/runs/{run_id}/artifacts",
-            headers=headers,
-        )
-        if ar.status_code >= 300:
-            raise RuntimeError(f"Không lấy được danh sách artifact từ GitHub ({ar.status_code}): {ar.text[:250]}")
-        artifacts = (ar.json() or {}).get("artifacts") or []
-        apk_art = next((a for a in artifacts if a.get("name") == "android-apk"), None) or (artifacts[0] if artifacts else None)
-        if not apk_art:
-            raise RuntimeError(f"GitHub Actions run #{run_id} thành công nhưng không thấy artifact `android-apk`.")
+        dl_bytes = b""
+        last_dl_err: Exception | None = None
+        for dl_attempt in range(1, 4):
+            try:
+                ar = client.get(
+                    f"https://api.github.com/repos/{norm_repo}/actions/runs/{run_id}/artifacts",
+                    headers=headers,
+                )
+                if ar.status_code >= 300:
+                    raise RuntimeError(f"Không lấy được danh sách artifact từ GitHub ({ar.status_code}): {ar.text[:250]}")
+                artifacts = (ar.json() or {}).get("artifacts") or []
+                apk_art = next((a for a in artifacts if a.get("name") == "android-apk"), None) or (artifacts[0] if artifacts else None)
+                if not apk_art:
+                    raise RuntimeError(f"GitHub Actions run #{run_id} thành công nhưng không thấy artifact `android-apk`.")
 
-        dl_url = apk_art["archive_download_url"]
-        dl = client.get(dl_url, headers=headers, timeout=180)
-        if dl.status_code >= 300:
-            raise RuntimeError(f"Tải artifact APK từ GitHub thất bại ({dl.status_code}).")
+                dl_url = apk_art["archive_download_url"]
+                dl_buf = io.BytesIO()
+                with client.stream(
+                    "GET",
+                    dl_url,
+                    headers=headers,
+                    timeout=httpx.Timeout(connect=30.0, read=120.0, write=30.0, pool=30.0),
+                ) as dl_resp:
+                    if dl_resp.status_code >= 300:
+                        raise RuntimeError(f"Tải artifact APK từ GitHub thất bại ({dl_resp.status_code}).")
+                    for chunk in dl_resp.iter_bytes(chunk_size=131072):
+                        if chunk:
+                            dl_buf.write(chunk)
+                dl_bytes = dl_buf.getvalue()
+                last_dl_err = None
+                break
+            except (httpx.HTTPError, OSError, RuntimeError) as exc:
+                last_dl_err = exc
+                if dl_attempt < 3:
+                    _emit(
+                        f"4/4 Tải `.apk` bị gián đoạn mạng (lần {dl_attempt}/3: {exc}). Tự thử lại sau {dl_attempt * 5}s…",
+                        {"run_id": run_id, "run_url": run_url},
+                    )
+                    time.sleep(dl_attempt * 5)
+        if last_dl_err is not None or not dl_bytes:
+            raise last_dl_err or RuntimeError("Không tải được artifact APK từ GitHub.")
 
         artifacts_dir = workspace_dir / ".artifacts"
         artifacts_dir.mkdir(parents=True, exist_ok=True)
@@ -663,7 +883,7 @@ def run_github_ci_apk_build(
         out_path = artifacts_dir / out_filename
 
         extracted_name = ""
-        with zipfile.ZipFile(io.BytesIO(dl.content)) as zf:
+        with zipfile.ZipFile(io.BytesIO(dl_bytes)) as zf:
             apk_members = [n for n in zf.namelist() if n.lower().endswith(".apk")]
             if not apk_members:
                 raise RuntimeError("File zip artifact từ GitHub không chứa tệp `.apk` nào.")

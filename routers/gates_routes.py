@@ -163,7 +163,7 @@ def register_gate_routes(
             task_id=f"QA-{seq_num:02d}",
             role="QA",
             title="Kiểm thử độc lập toàn bộ ứng dụng trong Docker Sandbox",
-            payload={"kind": "qa_verify"},
+            payload={"kind": "qa_verify", "force": True},
         )
         engine.notify()
         return job
@@ -176,21 +176,15 @@ def register_gate_routes(
         bug_art = store.get_latest_artifact(project_id, "bug_ticket")
         if not bug_art:
             raise HTTPException(404, "Chưa có phiếu lỗi Bug Ticket nào từ QA")
-        seq_num = len(store.list_jobs(project_id)) + 1
         bugs = (bug_art.get("data_json") or {}).get("bugs") or []
-        job = store.enqueue_job(
+        jobs = engine.enqueue_owner_routed_bugfixes(
             project_id,
-            task_id=f"BUGFIX-{seq_num:02d}",
-            role="Coding",
-            title=f"Sửa {len(bugs)} lỗi từ QA (Bug Ticket v{bug_art['version']})",
-            payload={
-                "kind": "fix_bugs",
-                "bugs": bugs,
-                "qa_logs": (bug_art.get("data_json") or {}).get("sandbox_logs", ""),
-            },
+            bugs=bugs,
+            qa_logs=(bug_art.get("data_json") or {}).get("sandbox_logs", ""),
+            task_prefix="BUGFIX",
+            title_prefix=f"Sửa lỗi từ QA (Bug Ticket v{bug_art['version']})",
         )
-        engine.notify()
-        return job
+        return jobs[0] if len(jobs) == 1 else {"jobs": jobs, "parallel": True}
 
     @router.post("/projects/{project_id}/gates/3/approve")
     def approve_gate_3(project_id: str):

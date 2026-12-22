@@ -21,8 +21,10 @@ from ..contracts import (
 from ..llm_runner import RoleLLMRunner
 from ..qa_triage import compute_input_hash
 from ..runtime_stacks import get_runtime_stack
+from ..spec_kit import render_constitution
 from .helpers import _build_metrics, _merge_usage
 from .prompts import (
+    BA_CHALLENGER_PROMPT,
     BA_SYSTEM_PROMPT,
     DiagramRepairBundle,
     PM_REVIEW_ARCHITECT_PROMPT,
@@ -254,24 +256,20 @@ class PMBAStageMixin:
                 instr = pm_result.coding_instruction or pm_result.scope_brief or job["payload_json"].get("user_message", "")
                 if src_art and instr:
                     seq_num = len(self.store.list_jobs(project_id)) + 1
-                    c_job = self.store.enqueue_job(
+                    c_jobs = self.enqueue_owner_routed_bugfixes(
                         project_id,
-                        task_id=f"CODE-FIX-{seq_num:02d}",
-                        role="Coding",
-                        title=f"Chỉnh sửa theo yêu cầu người dùng: {instr[:70]}",
-                        payload={
-                            "kind": "fix_bugs",
-                            "user_instruction": instr,
-                            "bugs": [{"id": f"REQ-{seq_num:02d}", "severity": "high", "title": instr[:160], "repro_steps": instr}],
-                            "qa_logs": "",
-                        },
+                        bugs=[{"id": f"REQ-{seq_num:02d}", "severity": "high", "title": instr[:160], "repro_steps": instr}],
+                        qa_logs="",
+                        user_instruction=instr,
+                        task_prefix="CODE-FIX",
+                        title_prefix="Chỉnh sửa theo yêu cầu người dùng",
                     )
-                    actions.append(f"dispatch_coding({c_job['task_id']})")
-                    self.notify()
+                    for cj in c_jobs:
+                        actions.append(f"dispatch_coding({cj['task_id']})")
                 else:
-                    next_job = self.enqueue_next_coding_task(project_id)
-                    if next_job:
-                        actions.append(f"dispatch_coding({next_job['task_id']})")
+                    next_jobs = self.enqueue_ready_coding_tasks(project_id)
+                    for nj in next_jobs:
+                        actions.append(f"dispatch_coding({nj['task_id']})")
 
         elif pm_result.intent == "dispatch_qa":
             if self.store.has_active_job(project_id, "QA"):
@@ -464,12 +462,22 @@ class PMBAStageMixin:
             )
             return
 
+        policy = proj.get("policy_json") or {}
+        stack_spec_ba = get_runtime_stack(policy.get("runtime_stack"))
+        studio_constitution = render_constitution(
+            stack_spec_ba.id,
+            product_type=proj.get("product_type", ""),
+            hint_text=f"{proj.get('name', '')} {proj.get('description', '')}",
+            workspace_dir=proj.get("workspace_path") or None,
+            preset=policy.get("spec_kit_preset"),
+        )
         context = {
             "project": {
                 "name": proj["name"],
                 "product_type": proj["product_type"],
                 "description": proj["description"],
             },
+            "studio_constitution": studio_constitution,
             "pm_assignment": job["payload_json"],
             "evidence": [{"code": e["code"], "kind": e["kind"], "title": e["title"], "content": e["content"][:3000]} for e in evidences],
             "conversation": [{"sender": m["sender"], "role": m["role"], "content": m["content"][:1000]} for m in history],
@@ -481,7 +489,7 @@ class PMBAStageMixin:
             system_prompt=BA_SYSTEM_PROMPT,
             user_prompt=json.dumps(context, ensure_ascii=False, indent=2),
             output_type=BAResponseEnvelope,
-            timeout_seconds=180,
+            timeout_seconds=420,
         )
         elapsed = round(time.monotonic() - started, 1)
 
@@ -534,83 +542,211 @@ class PMBAStageMixin:
         has_blocking_obj = bool(envelope.objection and envelope.objection.severity == "blocking")
         mode = proj.get("oversight_mode", "steer")
 
-        # Internal PM Review & Debate Gate (at least 1 check with BA, up to MAX_PM_DEBATE_ROUNDS=2 before handing to Human!)
+        # Internal Parallel Review Gate: PM (Human alignment) + optional distinct BA:challenger (AC/contradiction audit)
+        # Focused Re-check on `debate_round >= 1`: only re-run reviewer(s) that requested revision in prior round!
         pm_review: PMReviewEnvelope | None = None
         pm_rev_meta: dict[str, Any] = {}
+        challenger_review: PMReviewEnvelope | None = None
+        challenger_meta: dict[str, Any] = {}
         if not blocking_q and not has_blocking_obj:
-            self._emit_progress(
-                project_id,
-                job,
-                f"PM đang đọc & kiểm duyệt Requirement v{saved['version']} cùng BA (vòng {debate_round + 1}/{MAX_PM_DEBATE_ROUNDS + 1})…",
-            )
-            pm_review, pm_rev_meta = await self._pm_review_stage(
-                project_id=project_id,
-                job=job,
-                stage_role="BA",
-                debate_round=debate_round,
-                artifact_summary={
-                    "version": saved["version"],
-                    "summary": envelope.summary,
-                    "problem_statement": req_data.get("problem_statement", ""),
-                    "requirements": [
-                        {
-                            "id": r.get("id"),
-                            "title": r.get("title"),
-                            "acceptance_criteria": r.get("acceptance_criteria", []),
-                        }
-                        for r in (req_data.get("requirements") or [])
-                    ],
-                },
+            prior_rev_list = list(ba_payload.get("reviewers_requested_revise") or []) if debate_round > 0 else []
+            prior_issues_check = list(ba_payload.get("prior_issues_to_verify") or []) if debate_round > 0 else []
+            run_pm_ba = (not prior_rev_list) or ("pm_review" in prior_rev_list)
+
+            # Activate BA:challenger ONLY when explicitly assigned to a distinct worker/connection from PM
+            has_distinct_challenger = False
+            if hasattr(self.runner, "resolve_seat"):
+                ch_conn, ch_seat_meta = self.runner.resolve_seat("BA", "challenger")
+                pm_conn_b, _ = self.runner.resolve_seat("PM")
+                if ch_conn and not (ch_seat_meta or {}).get("is_fallback"):
+                    ch_cid = str(ch_conn.get("worker_id") or ch_conn.get("endpoint") or ch_conn.get("id") or "")
+                    pm_cid = str((pm_conn_b or {}).get("worker_id") or (pm_conn_b or {}).get("endpoint") or (pm_conn_b or {}).get("id") or "")
+                    if not pm_cid or ch_cid != pm_cid:
+                        has_distinct_challenger = True
+            run_challenger = has_distinct_challenger and ((not prior_rev_list) or ("ba_challenger" in prior_rev_list))
+
+            ba_art_summary = {
+                "version": saved["version"],
+                "summary": envelope.summary,
+                "problem_statement": req_data.get("problem_statement", ""),
+                "screen_blueprints": (req_data.get("screen_blueprints") or [])[:6],
+                "requirements": [
+                    {
+                        "id": r.get("id"),
+                        "title": r.get("title"),
+                        "acceptance_criteria": r.get("acceptance_criteria", []),
+                    }
+                    for r in (req_data.get("requirements") or [])
+                ],
+                **({"prior_issues_to_verify": prior_issues_check} if prior_issues_check else {}),
+            }
+
+            if run_pm_ba and run_challenger:
+                self._emit_progress(
+                    project_id,
+                    job,
+                    f"⚡ Đang chạy SONG SONG BA:challenger & PM kiểm duyệt Requirement v{saved['version']} (vòng {debate_round + 1}/{MAX_PM_DEBATE_ROUNDS + 1})…",
+                )
+            elif run_challenger:
+                self._emit_progress(
+                    project_id,
+                    job,
+                    f"BA:challenger đang kiểm tra lại các điểm đã góp ý ở Requirement v{saved['version']}…",
+                )
+            elif run_pm_ba:
+                self._emit_progress(
+                    project_id,
+                    job,
+                    f"PM đang đọc & kiểm duyệt Requirement v{saved['version']} cùng BA (vòng {debate_round + 1}/{MAX_PM_DEBATE_ROUNDS + 1})…",
+                )
+
+            async def _run_pm_ba_review() -> tuple[PMReviewEnvelope | None, dict[str, Any]]:
+                if not run_pm_ba:
+                    return None, {}
+                return await self._pm_review_stage(
+                    project_id=project_id,
+                    job=job,
+                    stage_role="BA",
+                    debate_round=debate_round,
+                    artifact_summary=ba_art_summary,
+                )
+
+            async def _run_ba_challenger() -> tuple[PMReviewEnvelope | None, dict[str, Any]]:
+                if not run_challenger:
+                    return None, {}
+                ch_ctx = {
+                    "debate_round": debate_round,
+                    "can_revise": debate_round < MAX_PM_DEBATE_ROUNDS,
+                    "project": {
+                        "name": proj["name"],
+                        "product_type": proj["product_type"],
+                        "description": proj["description"][:1500],
+                    },
+                    "artifact_to_review": ba_art_summary,
+                }
+                sig_ch = inspect.signature(self.runner.invoke_json)
+                ch_kw: dict[str, Any] = {
+                    "role": "BA",
+                    "system_prompt": BA_CHALLENGER_PROMPT,
+                    "user_prompt": json.dumps(ch_ctx, ensure_ascii=False, indent=2),
+                    "output_type": PMReviewEnvelope,
+                    "timeout_seconds": 120,
+                }
+                if "seat" in sig_ch.parameters:
+                    ch_kw["seat"] = "challenger"
+                try:
+                    res_c, meta_c = await self.runner.invoke_json(**ch_kw)
+                    if isinstance(res_c, PMReviewEnvelope):
+                        if debate_round >= MAX_PM_DEBATE_ROUNDS and res_c.verdict == "revise":
+                            res_c = PMReviewEnvelope(
+                                verdict="approve",
+                                summary_for_human=res_c.summary_for_human,
+                                issues=res_c.issues,
+                                revision_instruction="",
+                            )
+                        return res_c, meta_c
+                except Exception:
+                    return None, {}
+                return None, {}
+
+            (pm_review, pm_rev_meta), (challenger_review, challenger_meta) = await asyncio.gather(
+                _run_pm_ba_review(),
+                _run_ba_challenger(),
             )
             if not self.store.verify_job_lease(job["id"], job.get("lease_token")):
                 return
-            if pm_review and pm_review.verdict == "revise" and debate_round < MAX_PM_DEBATE_ROUNDS:
-                next_round = debate_round + 1
+
+            if challenger_review is not None:
+                is_ch_rev = challenger_review.verdict == "revise" and debate_round < MAX_PM_DEBATE_ROUNDS
                 self.store.add_event(
                     project_id,
-                    "PM",
-                    "pm.review_ba_revise",
-                    f"PM phản biện BA vòng {next_round}/{MAX_PM_DEBATE_ROUNDS}: phát hiện {len(pm_review.issues)} điểm cần sửa trước khi trình Human.",
-                    {"job_id": job["id"], "debate_round": next_round, "issues": pm_review.issues},
+                    "BA",
+                    "ba.challenger_revise" if is_ch_rev else "ba.challenger_confirmed",
+                    (
+                        f"🛡️ BA:challenger ({challenger_meta.get('connection_name') or 'challenger'}) phát hiện {len(challenger_review.issues)} điểm cần siết ở Requirement v{saved['version']}: {challenger_review.summary_for_human[:160]}"
+                        if is_ch_rev
+                        else f"🛡️ BA:challenger ({challenger_meta.get('connection_name') or 'challenger'}) xác nhận Requirement v{saved['version']}: {challenger_review.summary_for_human[:160]}"
+                    ),
+                    {"job_id": job["id"], "debate_round": debate_round, "issues": challenger_review.issues},
                 )
+                actions.append(f"ba.challenger={challenger_review.verdict}")
+
+            ba_revisers: list[str] = []
+            if pm_review and pm_review.verdict == "revise":
+                ba_revisers.append("pm_review")
+            if challenger_review and challenger_review.verdict == "revise":
+                ba_revisers.append("ba_challenger")
+
+            if ba_revisers and debate_round < MAX_PM_DEBATE_ROUNDS:
+                next_round = debate_round + 1
+                combined_ba_issues: list[str] = []
+                feedback_ba_parts: list[str] = []
+                if pm_review and pm_review.verdict == "revise":
+                    combined_ba_issues.extend(pm_review.issues[:4])
+                    feedback_ba_parts.append("Phản biện PM: " + (pm_review.revision_instruction or "; ".join(pm_review.issues)))
+                    self.store.add_event(
+                        project_id,
+                        "PM",
+                        "pm.review_ba_revise",
+                        f"PM phản biện BA vòng {next_round}/{MAX_PM_DEBATE_ROUNDS}: phát hiện {len(pm_review.issues)} điểm cần sửa trước khi trình Human.",
+                        {"job_id": job["id"], "debate_round": next_round, "issues": pm_review.issues},
+                    )
+                if challenger_review and challenger_review.verdict == "revise":
+                    combined_ba_issues.extend(challenger_review.issues[:4])
+                    feedback_ba_parts.append("Phản biện BA:challenger: " + (challenger_review.revision_instruction or "; ".join(challenger_review.issues)))
+
                 seq_num = len(self.store.list_jobs(project_id)) + 1
                 rev_job = self.store.enqueue_job(
                     project_id,
                     task_id=f"BA-REV-{seq_num:02d}",
                     role="BA",
-                    title=f"Chỉnh sửa Requirement theo phản biện PM (vòng {next_round}/{MAX_PM_DEBATE_ROUNDS})",
+                    title=f"Chỉnh sửa Requirement theo phản biện nội bộ (vòng {next_round}/{MAX_PM_DEBATE_ROUNDS})",
                     payload={
                         "kind": "generate_requirement",
                         "scope_brief": ba_payload.get("scope_brief") or proj["description"],
-                        "focus_points": list(ba_payload.get("focus_points") or []) + list(pm_review.issues[:5]),
+                        "focus_points": list(ba_payload.get("focus_points") or []) + combined_ba_issues[:6],
                         "user_message": ba_payload.get("user_message") or "",
-                        "pm_feedback": pm_review.revision_instruction or "; ".join(pm_review.issues),
+                        "pm_feedback": "\n".join(feedback_ba_parts),
                         "debate_round": next_round,
+                        "reviewers_requested_revise": ba_revisers,
+                        "prior_issues_to_verify": combined_ba_issues[:6],
                         "force": True,
                     },
                 )
                 actions.append(f"pm.review_ba=revise(round={next_round}/{MAX_PM_DEBATE_ROUNDS})")
                 actions.append(f"dispatch_ba({rev_job['task_id']})")
-                issues_md = "\n".join(f"- {it}" for it in pm_review.issues[:6])
+                issues_md = "\n".join(f"- {it}" for it in combined_ba_issues[:6])
+                rev_summary = " ".join(
+                    s for s in [
+                        pm_review.summary_for_human if (pm_review and pm_review.verdict == "revise") else "",
+                        challenger_review.summary_for_human if (challenger_review and challenger_review.verdict == "revise") else "",
+                    ] if s
+                )
                 self.store.add_message(
                     project_id,
                     sender="pm",
                     role="PM",
                     content=(
-                        f"🔄 **PM kiểm duyệt nội bộ BA (vòng {next_round}/{MAX_PM_DEBATE_ROUNDS})** — chưa trình bạn duyệt vội vì phát hiện điểm cần siết lại:\n\n"
-                        f"{pm_review.summary_for_human}\n"
+                        f"🔄 **Kiểm duyệt nội bộ BA (vòng {next_round}/{MAX_PM_DEBATE_ROUNDS})** — chưa trình bạn duyệt vội vì phát hiện điểm cần siết lại:\n\n"
+                        f"{rev_summary}\n"
                         + (f"\n{issues_md}\n" if issues_md else "")
                         + f"\n→ Đã yêu cầu phòng **BA** chỉnh sửa (`{rev_job['task_id']}`) rồi báo lại cho bạn chốt."
                     ),
                     actions=actions,
                 )
                 self.notify()
-                merged_usage = _merge_usage(meta.get("usage"), pm_rev_meta.get("usage"))
+                merged_usage = _merge_usage(_merge_usage(meta.get("usage"), pm_rev_meta.get("usage")), challenger_meta.get("usage"))
                 self.store.complete_job(
                     job["id"],
                     worker_name=meta["connection_name"],
                     model_used=meta["model"],
-                    result={"artifact_id": saved["id"], "version": saved["version"], "pm_review": pm_review.model_dump(mode="json"), "duration_s": elapsed},
+                    result={
+                        "artifact_id": saved["id"],
+                        "version": saved["version"],
+                        "pm_review": pm_review.model_dump(mode="json") if pm_review else None,
+                        "ba_challenger": challenger_review.model_dump(mode="json") if challenger_review else None,
+                        "duration_s": elapsed,
+                    },
                     metrics=_build_metrics(meta, elapsed, usage_override=merged_usage, extra={"pm_review_verdict": "revise", "debate_round": debate_round}),
                     lease_token=job.get("lease_token"),
                 )

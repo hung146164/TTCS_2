@@ -250,7 +250,7 @@ class TaskBudgetTracker:
         *,
         max_calls: int = 6,
         max_tokens: int = 1_500_000,
-        max_wall_seconds: float = 1200.0,
+        max_wall_seconds: float = 3600.0,
         lead_reserve_calls: int = 1,
         lead_reserve_tokens: int = 25_000,
         lead_reserve_seconds: float = 120.0,
@@ -363,7 +363,7 @@ class TaskBudgetTracker:
             "reason": reason,
             "added_calls": max(1, min(10, int(added_calls))),
             "added_tokens": max(5_000, min(5_000_000, int(added_tokens))),
-            "added_wall_seconds": max(30.0, min(2400.0, float(added_wall_seconds))),
+            "added_wall_seconds": max(30.0, min(3600.0, float(added_wall_seconds))),
             "created_at": round(time.time(), 2),
         }
         self.grants.append(grant)
@@ -400,7 +400,7 @@ class TaskBudgetTracker:
         return cls(
             max_calls=int(d.get("base_calls") or p.get("task_max_calls") or 6),
             max_tokens=eff_tokens,
-            max_wall_seconds=float(d.get("base_wall_seconds") or p.get("task_max_wall_seconds") or 1200.0),
+            max_wall_seconds=float(d.get("base_wall_seconds") or p.get("task_max_wall_seconds") or 3600.0),
             lead_reserve_calls=int(d.get("lead_reserve_calls") or 1),
             lead_reserve_tokens=int(d.get("lead_reserve_tokens") or 25_000),
             lead_reserve_seconds=float(d.get("lead_reserve_seconds") or 120.0),

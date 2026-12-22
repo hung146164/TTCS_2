@@ -1,6 +1,6 @@
 """
-Domain: Rule-Based Context Elision — AST/Regex Skeleton extractor & Surgical Repo Context Builder.
-Public: extract_file_skeleton, build_surgical_repo_context, generate_project_map
+Domain: Rule-Based Context Elision — AST/Regex Skeleton extractor, Auto Repo GPS Index & Surgical Repo Context Builder.
+Public: extract_file_skeleton, extract_gps_header, build_surgical_repo_context, generate_project_map
 Depends: ast, fnmatch, pathlib, re
 CalledBy: core.engine.stage_coding
 """
@@ -142,8 +142,33 @@ def _matches_any(rel_path: str, patterns: list[str]) -> bool:
     return False
 
 
-def generate_project_map(repo_dir: Path, file_tree: list[str], *, max_files: int = 40) -> str:
-    """Build a crisp 1-line-per-file map of key source modules so AI locates symbols in 1 glance."""
+_GPS_FIELD_RE = re.compile(r"^\s*(?://|#|/\*|\*)?\s*(Flow|Domain|Public)\s*:\s*(.+)$", re.I)
+
+
+def extract_gps_header(content: str) -> str:
+    """
+    0-token reader for the 4-line GPS module header (`Flow:` / `Domain:` + `Public:`) in the first 16 lines.
+    Returns empty string gracefully if absent (never fails or penalizes missing comments).
+    """
+    flow_txt = ""
+    public_txt = ""
+    for line in content.splitlines()[:16]:
+        m = _GPS_FIELD_RE.match(line.strip())
+        if not m:
+            continue
+        key = m.group(1).lower()
+        val = m.group(2).strip().rstrip("*/").strip()
+        if key in ("flow", "domain") and not flow_txt:
+            flow_txt = val[:110]
+        elif key == "public" and not public_txt:
+            public_txt = val[:80]
+    if flow_txt and public_txt:
+        return f"{flow_txt} [Public: {public_txt}]"
+    return flow_txt or (f"Public: {public_txt}" if public_txt else "")
+
+
+def generate_project_map(repo_dir: Path, file_tree: list[str], *, max_files: int = 45) -> str:
+    """Build a crisp 1-line-per-file Auto Repo GPS Index (reads 4-line GPS header if present, falls back to 0-token symbols)."""
     rows: list[str] = []
     for rel in file_tree:
         if rel.lower().endswith(BINARY_EXTS) or rel.startswith(NOISY_PREFIXES):
@@ -156,9 +181,13 @@ def generate_project_map(repo_dir: Path, file_tree: list[str], *, max_files: int
         except OSError:
             continue
         line_count = txt.count("\n") + 1
-        syms = re.findall(r"(?:class|def|abstract class|enum|function)\s+([A-Za-z_]\w*)", txt)
-        top_syms = ", ".join(dict.fromkeys(syms))[:100]
-        rows.append(f"- `{rel}` ({line_count}L)" + (f": {top_syms}" if top_syms else ""))
+        gps = extract_gps_header(txt)
+        if gps:
+            rows.append(f"- `{rel}` ({line_count}L) — {gps}")
+        else:
+            syms = re.findall(r"(?:class|def|abstract class|enum|function|fun)\s+([A-Za-z_]\w*)", txt)
+            top_syms = ", ".join(dict.fromkeys(syms))[:100]
+            rows.append(f"- `{rel}` ({line_count}L)" + (f": {top_syms}" if top_syms else ""))
         if len(rows) >= max_files:
             break
     return "\n".join(rows)
@@ -247,15 +276,17 @@ def build_surgical_repo_context(
             used_chars += len(skel)
 
     saved_pct = round((1.0 - (used_chars / raw_chars)) * 100.0, 1) if raw_chars > 0 else 0.0
+    auto_gps_index = generate_project_map(repo_dir, eligible)
     pmap_path = repo_dir / "PROJECT_MAP.md"
     project_map = (
-        pmap_path.read_text(encoding="utf-8", errors="replace")[:2000]
+        pmap_path.read_text(encoding="utf-8", errors="replace")[:2400]
         if pmap_path.is_file()
-        else generate_project_map(repo_dir, eligible)
+        else auto_gps_index
     )
     return {
         "file_tree": file_tree,
         "project_map": project_map,
+        "gps_index": auto_gps_index[:2800],
         "full_files": full_files,
         "skeleton_files": skeleton_files,
         "truncated_files": truncated_files,

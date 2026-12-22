@@ -14,7 +14,8 @@ MERMAID_HEADERS = (
     "classDiagram",
 )
 
-COMPANY_DIAGRAM_STANDARD_BA = """QUY TẮC SƠ ĐỒ CÔNG TY (BẮT BUỘC TUÂN THỦ — SẼ BỊ VALIDATOR TỪ CHỐI NẾU VI PHẠM):
+COMPANY_DIAGRAM_STANDARD_BA = """QUY TẮC SƠ ĐỒ CÔNG TY (EDITORIAL CLARITY — BẮT BUỘC TUÂN THỦ):
+0. Mật độ sạch chuẩn Editorial (mật độ 4/10): mỗi sơ đồ tối ưu **5–9 node trọng tâm** (trên 10 node thì gộp bước thừa), nhãn ngắn gọn 3–6 chữ, chỉ vẽ mũi tên mang thông tin thật — không vẽ dây chằng chịt.
 1. User Flow (`flowchart TD`):
    - Phải chia nhóm vai trò/tầng rõ ràng bằng `subgraph` (VD: `subgraph Khach["Khách hàng"]`, `subgraph NhanVien["Vận hành nội bộ"]`).
    - Mọi nhãn node có ký tự đặc biệt/dấu ngoặc PHẢI bọc trong ngoặc kép: `A["Mô tả rõ hành động"]`.
@@ -24,7 +25,8 @@ COMPANY_DIAGRAM_STANDARD_BA = """QUY TẮC SƠ ĐỒ CÔNG TY (BẮT BUỘC TUÂ
    - Mã trạng thái không dấu, viết liền (`Trong`, `DangChoi`, `BaoTri`).
    - Nhãn chuyển trạng thái sau dấu `:` viết ngắn gọn, KHÔNG bọc ngoặc kép, KHÔNG dùng dấu `;`."""
 
-COMPANY_DIAGRAM_STANDARD_ARCHITECT = """QUY TẮC SƠ ĐỒ CÔNG TY (COMPANY DIAGRAM STANDARD v1 — SẼ ĐƯỢC CHẤM ĐIỂM TỰ ĐỘNG):
+COMPANY_DIAGRAM_STANDARD_ARCHITECT = """QUY TẮC SƠ ĐỒ CÔNG TY (COMPANY DIAGRAM STANDARD v2 · EDITORIAL CLARITY — SẼ ĐƯỢC CHẤM ĐIỂM TỰ ĐỘNG):
+0. Mật độ biên tập (4/10): giữ mỗi sơ đồ kiến trúc/sequence tinh gọn (**≤ 9 thành phần chính**), 1 dòng chảy đọc rõ từ trên xuống dưới / trái sang phải, không nhồi chữ dài vào node, không thêm `style` màu sặc sỡ rời rạc.
 1. Sơ đồ Kiến trúc hệ thống (`id="system-architecture"`, `kind="flowchart"`):
    - BẮT BUỘC có ít nhất 2 `subgraph` phân tầng rõ ràng (VD: `subgraph Clients["1. Tầng Giao diện"]`, `subgraph API["2. Tầng API & Realtime"]`, `subgraph Domain["3. Tầng Nghiệp vụ"]`, `subgraph Data["4. Tầng Dữ liệu & Job nền"]`).
    - Ghi rõ giao thức trên mũi tên (`-->|"HTTP REST"|`, `<-->|"WebSocket"|`, `-->|"SQL"|`).

@@ -821,8 +821,8 @@ def test_phase1_autonomous_oversight_policy_and_telemetry(tmp_path):
 
     snap = client.get(f"/api/projects/{pid}").json()
     assert snap["project"]["stage"] == 5
-    # 3 verify calls during T-01 (initial + 2 autofix rounds) + 1 during T-02 + 1 during QA = 5
-    assert len(sandbox.verify_calls) == 5
+    # 3 verify calls during T-01 (initial + 2 autofix rounds) + 1 during T-02 + 0 duplicate in QA (reused Coding verify!) = 4
+    assert len(sandbox.verify_calls) == 4
     tel = snap["telemetry"]
     assert tel["totals"]["completed"] == 7  # PM, BA, Architect, T-01, T-02, QA, Deploy
     assert tel["totals"]["total_tokens"] >= 13500
@@ -1027,7 +1027,7 @@ def test_phase4_adversarial_qa_and_browser_env_catches_404_and_stub(tmp_path):
         verify_command="",
         description="Web bán quần áo",
         oversight_mode="autonomous",
-        policy_json={"allow_browser_qa": "allow", "max_qa_bugfix_cycles": 1},
+        policy_json={"allow_browser_qa": "allow", "max_qa_bugfix_cycles": 1, "qa_mode": "adversarial_code"},
     )
     pid = proj["id"]
     wm.commit_direct(

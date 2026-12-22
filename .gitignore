@@ -5,3 +5,15 @@ __pycache__/
 .env
 *.env
 tools/
+
+# Google Play Release secrets & local exports
+play_keys/
+play_exports/
+Private/
+
+# Local Studio Asset Vault media (keep README & folder template only)
+studio_vault/*
+!studio_vault/README.md
+!studio_vault/00_INBOX_THA_VAO_DAY/
+studio_vault/00_INBOX_THA_VAO_DAY/*
+!studio_vault/00_INBOX_THA_VAO_DAY/.gitkeep

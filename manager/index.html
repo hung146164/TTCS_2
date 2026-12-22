@@ -1,9 +1,64 @@
 <!doctype html><html lang="vi"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>AI Worker Manager</title>
-<style>*{box-sizing:border-box}body{margin:0;font:14px/1.6 system-ui;background:#f5f7fb;color:#243048}header{background:#fff;padding:20px 5%;border-bottom:1px solid #e1e5ef;display:flex;justify-content:space-between;align-items:center}main{max-width:1200px;margin:auto;padding:32px 24px}.mgr-tabs{display:flex;gap:8px;margin:18px 0 22px;border-bottom:1px solid #e1e5ef;padding-bottom:12px}.mgr-tab{background:#fff;border:1px solid #d9e0ec;padding:8px 16px;border-radius:8px;font-weight:600;color:#42526e}.mgr-tab.active{background:#625ce1;color:#fff;border-color:#625ce1}.api-layout{display:grid;grid-template-columns:minmax(320px,420px) 1fr;gap:22px;align-items:start}.api-form{display:flex;flex-direction:column;gap:12px;padding:0}.api-form label{display:grid;gap:5px;font-size:12px}.api-form input,.api-form select{width:100%;min-width:0}@media(max-width:860px){.api-layout{grid-template-columns:1fr}}h1{margin:0;font-size:30px}h2{font-size:18px}p,small{color:#708098}button,input,select{font:inherit;border:1px solid #d9e0ec;padding:9px 13px;border-radius:8px;background:white}button{cursor:pointer}button:disabled{opacity:.5;cursor:wait}a{color:#625ce1}.primary{background:#625ce1;color:#fff;border-color:#625ce1}.danger{color:#b33344}form{display:flex;gap:12px;flex-wrap:wrap;padding:20px 0}label{display:grid;gap:5px;font-size:12px}label input{min-width:250px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:18px}.card{background:white;border:1px solid #e1e5ef;border-radius:14px;padding:22px}.card h2{margin:0}.badge{display:inline-block;background:#eef1f7;padding:3px 9px;border-radius:20px;font-size:12px}.running{background:#ddf6e9;color:#176942}.actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:16px}.detail{overflow-wrap:anywhere;font-size:12px;white-space:pre-wrap}.detail-log{margin:10px 0 0;padding:10px 12px;border-radius:8px;background:#fff5f4;border:1px solid #f2dcd8;color:#9d2d37;font:12px/1.5 ui-monospace,monospace;max-height:170px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;user-select:text}.worker-note{margin:8px 0 0;padding:8px 10px;border-radius:8px;background:#f3f5fa;color:#42526e;font-size:12px;white-space:pre-wrap;overflow-wrap:anywhere}.worker-note.error{background:#fff5f4;border:1px solid #f2dcd8;color:#9d2d37}.worker-note.ok{background:#edf9f3;color:#176942}.status-error{color:#b33344}.status-ok{color:#176942}button[data-action="logs"]{opacity:1!important;cursor:pointer!important}dialog{width:min(850px,calc(100% - 24px));max-height:90vh;padding:24px;border:1px solid #dce0eb;border-radius:15px}dialog::backdrop{background:#17213599}pre{background:#152034;color:#d6e7fa;border-radius:10px;padding:16px;white-space:pre-wrap;overflow-wrap:anywhere;max-height:48vh;overflow:auto;font:12px/1.5 monospace}#terminalButtons{display:flex;gap:6px;flex-wrap:wrap}.terminal-input{display:flex;gap:10px;margin-top:12px}.terminal-input input{flex:1;min-width:0}.dialog-actions{display:flex;gap:10px;justify-content:flex-end;margin-top:18px}#notice{color:#b33344;white-space:pre-wrap}#empty{padding:40px;text-align:center;border:1px dashed #ccd5e3;border-radius:14px}#deleteName{width:100%}[hidden]{display:none!important}#terminalOutput{user-select:text;cursor:text;overflow-anchor:none}.terminal-toolbar{display:flex;gap:8px;flex-wrap:wrap;align-items:center}.auth-help{background:#eef0ff;border-radius:10px;padding:12px 16px}.auth-help ol{padding-left:20px;margin:8px 0}.auth-link{margin:12px 0}.auth-link textarea{width:100%;min-height:64px;font:12px/1.5 monospace;border:1px solid #d9e0ec;border-radius:8px;padding:10px;resize:vertical}#copyState{color:#48627d;font-size:12px}.quota-panel{border-top:1px solid #e1e5ef;margin-top:16px;padding-top:14px}.quota-panel h3{font-size:14px;margin:0 0 8px}.quota-row{margin:10px 0}.quota-line{display:flex;justify-content:space-between;gap:8px}.quota-panel progress{display:block;width:100%;height:10px;margin:6px 0;accent-color:#625ce1}.quota-panel small{display:block}.login-result{padding:12px;border-radius:8px;background:#eef1f7;white-space:pre-wrap}#endLogin{background:#625ce1;color:white}.quota-panel{margin-top:18px;padding-top:18px}.quota-panel h3{display:flex;align-items:center;gap:8px;margin-bottom:14px}.quota-plan{font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:.04em;background:#eef0ff;color:#625ce1;border-radius:5px;padding:2px 7px}.quota-group{margin:0 0 16px}.quota-group h4{font-size:12px;font-weight:650;margin:0 0 8px;color:#53617a}.quota-windows{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.quota-tile{padding:12px;background:#f7faf9;border:1px solid #e4ece8;border-radius:10px;min-width:0}.quota-window{font-size:12px;color:#53617a}.quota-number{display:flex;align-items:baseline;gap:5px;margin:5px 0 8px}.quota-number strong{font-size:24px;line-height:1.1;letter-spacing:-.7px;color:#16765a}.quota-number span{font-size:11px;color:#708098}.quota-tile progress{appearance:none;-webkit-appearance:none;height:5px;margin:0 0 9px;border:0;border-radius:8px;background:#e5ebe8;overflow:hidden;accent-color:#269779}.quota-tile progress::-webkit-progress-bar{background:#e5ebe8;border-radius:8px}.quota-tile progress::-webkit-progress-value{background:#269779;border-radius:8px}.quota-tile progress::-moz-progress-bar{background:#269779;border-radius:8px}.quota-tile.low{background:#fffaf0;border-color:#f0e6ca}.quota-tile.low strong{color:#9c7017}.quota-tile.low progress{accent-color:#c9982b}.quota-tile.low progress::-webkit-progress-value{background:#c9982b}.quota-tile.low progress::-moz-progress-bar{background:#c9982b}.quota-tile.critical{background:#fff5f4;border-color:#f2dcd8}.quota-tile.critical strong{color:#b34f40}.quota-tile.critical progress{accent-color:#cc6a59}.quota-tile.critical progress::-webkit-progress-value{background:#cc6a59}.quota-tile.critical progress::-moz-progress-bar{background:#cc6a59}.quota-reset{font-size:11px;line-height:1.55;color:#708098}.quota-footer{border-top:1px solid #edf0f5;padding-top:10px;font-size:10px;line-height:1.65;color:#8792a4}.quota-footer span{display:block}.quota-empty{background:#f7f8fc;border:1px dashed #dce2ec;border-radius:9px;padding:12px;color:#708098;font-size:12px}.model-control{display:flex;align-items:center;justify-content:space-between;gap:12px;background:#f7f8fc;border-radius:9px;padding:10px 12px;margin-top:16px}.model-control small{display:block;font-size:10px;letter-spacing:.06em;text-transform:uppercase}.model-control code{font:12px/1.5 ui-monospace,monospace;overflow-wrap:anywhere}.model-control>div{min-width:0}.model-control button{white-space:nowrap;font-size:12px;padding:6px 10px}#modelDialog{max-width:580px}#modelSelect{width:100%;margin:8px 0}#modelStatus{font-size:12px;white-space:pre-wrap;min-height:20px}#modelDialog p{font-size:13px}@media(max-width:420px){.quota-windows{grid-template-columns:1fr}.model-control{align-items:flex-start;flex-wrap:wrap}}</style>
+<style>*{box-sizing:border-box}body{margin:0;font:14px/1.55 system-ui;background:#f5f7fb;color:#243048}header{background:#fff;padding:16px 5%;border-bottom:1px solid #e1e5ef;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}main{max-width:1240px;margin:auto;padding:24px 24px 40px}.mgr-tabs{display:flex;gap:8px;margin:18px 0 22px;border-bottom:1px solid #e1e5ef;padding-bottom:12px}.mgr-tab{background:#fff;border:1px solid #d9e0ec;padding:8px 16px;border-radius:8px;font-weight:600;color:#42526e}.mgr-tab.active{background:#625ce1;color:#fff;border-color:#625ce1}.api-layout{display:grid;grid-template-columns:minmax(320px,420px) 1fr;gap:22px;align-items:start}.api-form{display:flex;flex-direction:column;gap:12px;padding:0}.api-form label{display:grid;gap:5px;font-size:12px}.api-form input,.api-form select{width:100%;min-width:0}@media(max-width:860px){.api-layout{grid-template-columns:1fr}}h1{margin:0 0 6px;font-size:24px}h2{font-size:16px}p,small{color:#708098}button,input,select{font:inherit;border:1px solid #d9e0ec;padding:8px 12px;border-radius:8px;background:white}button{cursor:pointer}button:disabled{opacity:.5;cursor:wait}a{color:#625ce1}.primary{background:#625ce1;color:#fff;border-color:#625ce1}.danger{color:#b33344}form{display:flex;gap:10px;flex-wrap:wrap;padding:14px 0}label{display:grid;gap:4px;font-size:12px}label input{min-width:220px}.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(285px,1fr));gap:12px;align-items:start}.card{background:white;border:1px solid #e1e5ef;border-radius:12px;padding:16px;position:relative}.card h2{margin:0}.badge{display:inline-flex;align-items:center;gap:4px;background:#eef1f7;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:500;color:#42526e}.running{background:#ddf6e9;color:#176942}.actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:14px}.detail{overflow-wrap:anywhere;font-size:12px;white-space:pre-wrap}.detail-log{margin:8px 0 0;padding:8px 10px;border-radius:8px;background:#fff5f4;border:1px solid #f2dcd8;color:#9d2d37;font:11.5px/1.45 ui-monospace,monospace;max-height:150px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;user-select:text}.worker-note{margin:8px 0 0;padding:6px 9px;border-radius:7px;background:#f3f5fa;color:#42526e;font-size:11.5px;white-space:pre-wrap;overflow-wrap:anywhere}.worker-note.error{background:#fff5f4;border:1px solid #f2dcd8;color:#9d2d37}.worker-note.ok{background:#edf9f3;color:#176942}.status-error{color:#b33344}.status-ok{color:#176942}button[data-action="logs"]{opacity:1!important;cursor:pointer!important}
+/* Compact Worker & API Card Layout + Overflow (...) Menu */
+.w-card{background:#fff;border:1px solid #e1e5ef;border-radius:12px;padding:13px 14px;position:relative;display:flex;flex-direction:column;gap:9px;transition:border-color .15s,box-shadow .15s}
+.w-card:hover{border-color:#cfd7e8;box-shadow:0 2px 10px rgba(36,48,72,.05)}
+.w-card.is-error{border-color:#f2c9c4}
+.w-head{display:flex;align-items:flex-start;justify-content:space-between;gap:8px}
+.w-ident{min-width:0;flex:1}
+.w-title-row{display:flex;align-items:center;gap:6px;min-width:0}
+.w-dot{width:8px;height:8px;border-radius:50%;flex:0 0 8px;background:#b9c4d6}
+.w-dot.ok{background:#1fa36b}
+.w-dot.err{background:#d64550}
+.w-dot.warn{background:#d99a26}
+.w-name{font-size:14px;font-weight:650;color:#1e2a3f;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.w-sub{display:flex;align-items:center;gap:6px;margin-top:2px;font-size:11px;color:#708098;flex-wrap:wrap}
+.w-prov{background:#f1f3fa;color:#525f7a;padding:1px 6px;border-radius:5px;font-weight:600;font-size:10.5px}
+.w-head-actions{display:flex;align-items:center;gap:5px;flex:0 0 auto}
+.w-menu-wrap{position:relative;flex:0 0 auto}
+.menu-trigger,.icon-btn{width:28px;height:28px;padding:0;border-radius:7px;border:1px solid #e1e5ef;background:#fff;color:#42526e;font-size:15px;line-height:1;display:grid;place-items:center}
+.menu-trigger{font-size:16px;letter-spacing:1px}
+.menu-trigger:hover,.menu-trigger[aria-expanded="true"],.icon-btn:hover:not(:disabled){background:#f2f4fb;border-color:#c6d0e4;color:#1e2a3f}
+.icon-btn.is-spinning{color:#625ce1;border-color:#c9c6f5;background:#f4f3ff}
+.icon-btn.is-spinning .spin-glyph,.reload-all-btn.is-spinning .spin-glyph{display:inline-block;animation:wSpin .85s linear infinite}
+@keyframes wSpin{from{transform:rotate(0deg)}to{transform:rotate(360deg)}}
+.reload-all-btn{display:inline-flex;align-items:center;gap:6px;background:#fff;color:#243048;border:1px solid #d5dceb;font-weight:600;height:39px}
+.reload-all-btn:hover:not(:disabled){background:#f2f4fb;border-color:#bcc7de;color:#625ce1}
+#create{align-items:flex-end}
+.card-menu{position:absolute;top:calc(100% + 5px);right:0;min-width:176px;background:#fff;border:1px solid #dce2ee;border-radius:10px;box-shadow:0 10px 26px rgba(23,33,53,.14);padding:5px;z-index:40;display:flex;flex-direction:column;gap:2px}
+.card-menu[hidden]{display:none!important}
+.card-menu button{width:100%;text-align:left;border:0;background:transparent;padding:7px 10px;border-radius:7px;font-size:12.5px;color:#243048;display:flex;align-items:center;gap:8px;white-space:nowrap}
+.card-menu button:hover:not(:disabled){background:#f3f5fc}
+.card-menu button.danger{color:#b33344}
+.card-menu button.danger:hover:not(:disabled){background:#fff2f1}
+.card-menu .menu-sep{height:1px;background:#edf0f6;margin:4px 4px}
+.w-model-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;background:#f7f8fc;border:1px solid #eceff6;border-radius:8px;padding:6px 9px;cursor:pointer}
+.w-model-bar:hover{border-color:#d5dceb;background:#f2f4fb}
+.w-model-bar code{font:12px/1.35 ui-monospace,monospace;color:#243048;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.w-model-tag{font-size:10px;text-transform:uppercase;letter-spacing:.05em;color:#7a88a0;flex:0 0 auto;font-weight:600}
+.w-quotas{display:flex;flex-direction:column;gap:6px}
+.w-qgroup-label{font-size:10.5px;font-weight:650;color:#66758f;margin-bottom:3px;display:flex;justify-content:space-between;align-items:center}
+.w-qgrid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}
+.w-qitem{background:#f7faf9;border:1px solid #e4ece8;border-radius:7px;padding:5px 8px;min-width:0}
+.w-qitem.low{background:#fffaf0;border-color:#f0e6ca}
+.w-qitem.critical{background:#fff5f4;border-color:#f2dcd8}
+.w-qtop{display:flex;justify-content:space-between;align-items:baseline;gap:4px;font-size:11px;color:#53617a}
+.w-qtop b{font-size:12.5px;color:#16765a;font-variant-numeric:tabular-nums}
+.w-qitem.low .w-qtop b{color:#9c7017}
+.w-qitem.critical .w-qtop b{color:#b34f40}
+.w-qtrack{height:4px;border-radius:4px;background:#e4ebe7;overflow:hidden;margin-top:4px}
+.w-qfill{height:100%;border-radius:4px;background:#269779}
+.w-qitem.low .w-qfill{background:#c9982b}
+.w-qitem.critical .w-qfill{background:#cc6a59}
+.w-qempty{font-size:11.5px;color:#8792a4;background:#f8f9fc;border:1px dashed #dde3ee;border-radius:7px;padding:6px 9px}
+.w-err{font-size:11.5px;color:#9d2d37;background:#fff5f4;border:1px solid #f2dcd8;border-radius:7px;padding:5px 8px}
+.w-err summary{cursor:pointer;font-weight:600;user-select:none}
+.w-err pre{margin:6px 0 0;padding:6px 8px;font-size:11px;background:#fff;color:#9d2d37;border:1px solid #f5dfdc;max-height:110px}
+dialog{width:min(850px,calc(100% - 24px));max-height:90vh;padding:24px;border:1px solid #dce0eb;border-radius:15px}dialog::backdrop{background:#17213599}pre{background:#152034;color:#d6e7fa;border-radius:10px;padding:16px;white-space:pre-wrap;overflow-wrap:anywhere;max-height:48vh;overflow:auto;font:12px/1.5 monospace}#terminalButtons{display:flex;gap:6px;flex-wrap:wrap}.terminal-input{display:flex;gap:10px;margin-top:12px}.terminal-input input{flex:1;min-width:0}.dialog-actions{display:flex;gap:10px;justify-content:flex-end;margin-top:18px}#notice{color:#b33344;white-space:pre-wrap}#empty{padding:40px;text-align:center;border:1px dashed #ccd5e3;border-radius:14px}#deleteName{width:100%}[hidden]{display:none!important}#terminalOutput{user-select:text;cursor:text;overflow-anchor:none}.terminal-toolbar{display:flex;gap:8px;flex-wrap:wrap;align-items:center}.auth-help{background:#eef0ff;border-radius:10px;padding:12px 16px}.auth-help ol{padding-left:20px;margin:8px 0}.auth-link{margin:12px 0}.auth-link textarea{width:100%;min-height:64px;font:12px/1.5 monospace;border:1px solid #d9e0ec;border-radius:8px;padding:10px;resize:vertical}#copyState{color:#48627d;font-size:12px}.login-result{padding:12px;border-radius:8px;background:#eef1f7;white-space:pre-wrap}#endLogin{background:#625ce1;color:white}#modelDialog{max-width:580px}#modelSelect{width:100%;margin:8px 0}#modelStatus{font-size:12px;white-space:pre-wrap;min-height:20px}#modelDialog p{font-size:13px}@media(max-width:420px){.w-qgrid{grid-template-columns:1fr}}</style>
 <header><strong>◈ AI Worker &amp; Connection Manager</strong><div style="display:flex;gap:10px;align-items:center"><button type="button" id="tabWorkersBtn" class="primary">CLI Workers (Docker)</button><button type="button" id="tabApisBtn">Kết nối API (Keys)</button><button type="button" id="tabGithubCiBtn">☁️ GitHub CI (APK)</button><a href="http://127.0.0.1:8040/docs" target="_blank" rel="noopener" style="margin-left:6px;text-decoration:none;font-weight:600">📖 Hướng dẫn (Docs)</a><a href="http://127.0.0.1:8040/" id="orchestrator" style="margin-left:8px">← AI Orchestrator</a></div></header>
 <main>
 <section id="panelWorkers">
-<h1>Quản lý đội CLI của bạn</h1><p>Mỗi worker là một container, một CLI và một phiên tài khoản riêng. Image dùng chung; xóa worker sẽ xóa cả phiên đăng nhập. Tạo xong sẽ tự động đồng bộ sang tab <b>Đội ngũ AI</b> ở Orchestrator.</p><form id="create"><label>Tên worker<input id="name" placeholder="Ví dụ: Antigravity BA" required maxlength="100"></label><label>Loại CLI<select id="provider"><option value="codex">Codex · ChatGPT</option><option value="antigravity">Antigravity · Google</option></select></label><button class="primary" id="createButton">＋ Tạo worker</button></form><div id="notice" role="status"></div><div id="cards" class="grid"></div><div id="empty" hidden>Chưa có worker. Chọn CLI và tạo worker đầu tiên.</div><p><small>Container đang chạy ≠ đã đăng nhập. Bấm Đăng nhập, hoàn tất trên trang chính thức, đóng phiên đăng nhập rồi Kiểm tra. Chỉ quản lý worker do ứng dụng này tạo.</small></p>
+<h1>Quản lý đội CLI của bạn</h1><p>Mỗi worker là một container, một CLI và một phiên tài khoản riêng. Image dùng chung; xóa worker sẽ xóa cả phiên đăng nhập. Tạo xong sẽ tự động đồng bộ sang tab <b>Đội ngũ AI</b> ở Orchestrator.</p><form id="create"><label>Tên worker<input id="name" placeholder="Ví dụ: Antigravity BA" required maxlength="100"></label><label>Loại CLI<select id="provider"><option value="codex">Codex · ChatGPT</option><option value="antigravity">Antigravity · Google</option></select></label><button class="primary" id="createButton">＋ Tạo worker</button><button type="button" id="reloadAllQuotaBtn" class="reload-all-btn" title="Làm mới hạn mức tất cả worker đang chạy"><span class="spin-glyph">↻</span><span id="reloadAllLabel">Làm mới tất cả</span></button></form><div id="notice" role="status"></div><div id="cards" class="grid"></div><div id="empty" hidden>Chưa có worker. Chọn CLI và tạo worker đầu tiên.</div><p><small>Container đang chạy ≠ đã đăng nhập. Bấm Đăng nhập, hoàn tất trên trang chính thức, đóng phiên đăng nhập rồi Kiểm tra. Chỉ quản lý worker do ứng dụng này tạo.</small></p>
 </section>
 <section id="panelApis" hidden>
 <h1>Quản lý Kết nối API (Gemini · OpenAI · Anthropic · Groq · Compatible)</h1>
@@ -88,32 +143,139 @@
 <dialog id="deleteDialog"><h2>Xóa sạch worker?</h2><p>Container, credential volume và cấu hình worker sẽ bị xóa vĩnh viễn. Tạo mới phải đăng nhập lại. Image dùng chung vẫn được giữ.</p><strong id="deleteTarget"></strong><label>Nhập tên worker để xác nhận<input id="deleteName" autocomplete="off"></label><div class="dialog-actions"><button id="cancelDelete">Hủy</button><button id="confirmDelete" class="danger" disabled>Xóa container & tài khoản</button></div></dialog>
 <dialog id="modelDialog"><h2 id="modelTitle">Chọn model</h2><p>Danh sách lấy từ CLI của worker đang kết nối. Model mới áp dụng cho những lần gọi tiếp theo.</p><label for="modelSelect">Model</label><select id="modelSelect" disabled><option value="">Mặc định của CLI</option></select><div id="modelStatus" role="status"></div><p><small>Lưu lựa chọn không gọi model hay tiêu thụ quota tạo nội dung. Sau khi lưu, bấm <b>Kiểm tra</b> trên worker để xác nhận tài khoản có quyền sử dụng model đó.</small></p><div class="dialog-actions"><button id="cancelModel">Hủy</button><button id="saveModel" class="primary" disabled>Lưu model</button></div></dialog>
 <script>
-const $=s=>document.querySelector(s);let rows=[],terminalId=null,deleteId=null,logsWorkerId=null,poll;let terminalPaused=false,terminalLatest='';let modelWorkerId=null,modelRequest=0,modelSaving=false;const busy=new Set(),workerNotes=new Map();const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const $=s=>document.querySelector(s);let rows=[],terminalId=null,deleteId=null,logsWorkerId=null,poll;let terminalPaused=false,terminalLatest='';let modelWorkerId=null,modelRequest=0,modelSaving=false;let openMenuKey=null,reloadingAll=false;const busy=new Set(),quotaBusy=new Set(),workerNotes=new Map();const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 async function api(path,method='GET',body){const r=await fetch('/api/workers'+path,{method,headers:{'Content-Type':'application/json'},body:body===undefined?undefined:JSON.stringify(body)});const d=await r.json();if(!r.ok)throw Error(typeof d.detail==='string'?d.detail:JSON.stringify(d.detail));return d}
 function notice(s){$('#notice').textContent=s}
 function setWorkerNote(id,text,kind=''){if(text)workerNotes.set(id,{text,kind});else workerNotes.delete(id);renderCards()}
 function dateTime(value){if(!Number.isFinite(Number(value))||Number(value)<=0)return 'Chưa có';const d=new Date(Number(value)*1000);return Number.isNaN(d.getTime())?'Chưa có':d.toLocaleString('vi-VN')}
-function accountBadge(account){if(!account)return '<span class="badge">○ Chưa đọc tài khoản</span>';if(account.authenticated===null||account.authenticated===undefined)return '<span class="badge">○ Chưa xác định phiên đăng nhập</span>';return `<span class="badge ${account.authenticated?'running':''}">${account.authenticated?'✓ Đã lưu đăng nhập':'○ Chưa có phiên đăng nhập'}</span>`}
-function quotaWindow(limit){if(limit.window_label)return limit.window_label;const minutes=limit.window_minutes;if(minutes===300)return '5 giờ';if(minutes===10080)return '7 ngày';if(typeof minutes==='number'&&minutes>0)return minutes%1440===0?minutes/1440+' ngày':minutes%60===0?minutes/60+' giờ':minutes+' phút';return 'Cửa sổ hạn mức'}
+function closeAllMenus(){if(!openMenuKey)return;openMenuKey=null;document.querySelectorAll('.card-menu').forEach(m=>{m.hidden=true});document.querySelectorAll('.menu-trigger').forEach(b=>b.setAttribute('aria-expanded','false'))}
+document.addEventListener('click',e=>{if(!e.target.closest('.w-menu-wrap'))closeAllMenus()});
+document.addEventListener('keydown',e=>{if(e.key==='Escape')closeAllMenus()});
+function quotaWindow(limit){if(limit.window_label)return limit.window_label;const minutes=limit.window_minutes;if(minutes===300)return '5 giờ';if(minutes===10080)return '7 ngày';if(typeof minutes==='number'&&minutes>0)return minutes%1440===0?minutes/1440+' ngày':minutes%60===0?minutes/60+' giờ':minutes+' phút';return 'Hạn mức'}
 function remainingQuota(limit){const value=typeof limit.remaining_percent==='number'&&Number.isFinite(limit.remaining_percent)?limit.remaining_percent:typeof limit.used_percent==='number'&&Number.isFinite(limit.used_percent)?100-limit.used_percent:null;return value===null?null:Math.min(100,Math.max(0,value))}
-function quotaPanel(account){
- const q=account?.quota||{};const limits=Array.isArray(q.limits)?q.limits:[];const groups=new Map();
- for(const limit of limits){const group=limit.group||String(limit.name||'Tài khoản').split(' · ')[0];if(!groups.has(group))groups.set(group,[]);groups.get(group).push(limit)}
- const content=[...groups].map(([group,windows])=>`<section class="quota-group"><h4>${esc(group==='codex'?'Codex':group)}</h4><div class="quota-windows">${[...windows].sort((a,b)=>(a.window_minutes||0)-(b.window_minutes||0)).map(limit=>{const remaining=remainingQuota(limit);const level=remaining===null?'':remaining<=10?'critical':remaining<=25?'low':'';const label=quotaWindow(limit);return `<div class="quota-tile ${level}"><div class="quota-window">${esc(label)}</div><div class="quota-number"><strong>${remaining===null?'—':remaining.toLocaleString('vi-VN',{maximumFractionDigits:1})+'%'}</strong><span>${remaining===null?'chưa có số liệu':'còn lại'}</span></div>${remaining===null?'':`<progress max="100" value="${remaining}" aria-label="${esc(group+' · '+label)} còn lại ${remaining}%"></progress>`}<div class="quota-reset">Đặt lại<br>${esc(dateTime(limit.resets_at))}</div></div>`}).join('')}</div></section>`).join('');
- const empty=account?(q.detail||'Nhà cung cấp chưa trả số liệu hạn mức. Không có nghĩa là không giới hạn.'):'Chưa tải hạn mức. Nhấn Làm mới hạn mức để đọc từ tài khoản.';
- return `<section class="quota-panel"><h3>Hạn mức tài khoản${q.plan_type?`<span class="quota-plan">${esc(q.plan_type)}</span>`:''}</h3>${content||`<div class="quota-empty">${esc(empty)}</div>`}${content&&q.status==='error'?`<p class="detail status-error">${esc(q.detail||'Không thể làm mới hạn mức.')}</p>`:''}<div class="quota-footer"><span>${esc(q.source||'Chưa có nguồn')} · Cập nhật ${esc(dateTime(account?.checked_at))}</span><span>Hạn mức dùng chung theo tài khoản, không tách riêng cho container.</span></div></section>`;
-}
-function modelControl(row){return `<section class="model-control"><div><small>Model cho lần gọi tiếp theo</small><code>${esc(row.selected_model||'Mặc định của CLI')}</code></div><button data-action="model" data-id="${row.id}" ${row.container_status!=='running'?'disabled':''}>Đổi model</button></section>`}
-function detailBlock(r){
- const detail=r.status==='error'&&r.detail?`<div class="detail-log" role="status">${esc(r.detail)}</div>`:`<p class="detail status-${r.status}" title="${esc(r.detail)}">${esc(r.detail)}</p>`;
- const note=workerNotes.get(r.id);
- return detail+(note?`<div class="worker-note ${esc(note.kind)}" role="status">${esc(note.text)}</div>`:'');
+function compactQuotaPanel(account){
+ const q=account?.quota||{};const limits=Array.isArray(q.limits)?q.limits:[];
+ if(!limits.length){
+  const msg=account?(q.detail||'Chưa có số liệu hạn mức'):'Chưa tải hạn mức · bấm ⋯ → Làm mới';
+  return `<div class="w-qempty" title="${esc(msg)}">${esc(msg)}</div>`;
+ }
+ const groups=new Map();
+ for(const limit of limits){const g=limit.group||String(limit.name||'Hạn mức').split(' · ')[0];if(!groups.has(g))groups.set(g,[]);groups.get(g).push(limit)}
+ const multi=groups.size>1;
+ const html=[...groups].map(([group,windows])=>{
+  const gTitle=group==='codex'?'Codex':group.replace(/\s*models$/i,'');
+  const items=[...windows].sort((a,b)=>(a.window_minutes||0)-(b.window_minutes||0)).map(limit=>{
+   const rem=remainingQuota(limit);
+   const level=rem===null?'':rem<=10?'critical':rem<=25?'low':'';
+   const label=quotaWindow(limit);
+   const resetTxt='Đặt lại: '+dateTime(limit.resets_at)+(account?.checked_at?' · Cập nhật: '+dateTime(account.checked_at):'');
+   return `<div class="w-qitem ${level}" title="${esc(resetTxt)}"><div class="w-qtop"><span>${esc(label)}</span><b>${rem===null?'—':Math.round(rem)+'%'}</b></div><div class="w-qtrack"><div class="w-qfill" style="width:${rem??0}%"></div></div></div>`;
+  }).join('');
+  return `<div>${multi?`<div class="w-qgroup-label"><span>${esc(gTitle)}</span></div>`:''}<div class="w-qgrid">${items}</div></div>`;
+ }).join('');
+ return `<div class="w-quotas">${html}</div>`;
 }
 function renderCards(){
  $('#empty').hidden=!!rows.length;
- $('#cards').innerHTML=rows.map(r=>`<article class="card"><h2>${esc(r.name)}</h2><p>${esc(r.provider)} · ${esc(r.id.slice(0,8))}</p><span class="badge ${r.container_status==='running'?'running':''}">${esc(r.container_status)}</span> <span class="badge">${r.login_active?'Đang đăng nhập':r.status==='ok'?'✓ Kiểm tra thành công':r.status==='error'?'✕ Kiểm tra lỗi':'○ Chưa kiểm tra'}</span>${accountBadge(r.account)}${detailBlock(r)}${modelControl(r)}${quotaPanel(r.account)}<div class="actions"><button data-action="${r.container_status==='running'?'stop':'start'}" data-id="${r.id}">${r.container_status==='running'?'Dừng':'Bật'}</button><button data-action="login" data-id="${r.id}" ${r.container_status!=='running'?'disabled':''}>Đăng nhập</button><button data-action="probe" data-id="${r.id}" ${r.container_status!=='running'?'disabled':''}>Kiểm tra</button><button data-action="quota" data-id="${r.id}" ${r.container_status!=='running'?'disabled':''}>Làm mới hạn mức</button><button data-action="logs" data-id="${r.id}">Logs</button><button data-action="delete" data-id="${r.id}" class="danger">Xóa</button></div></article>`).join('');
- document.querySelectorAll('[data-action]').forEach(b=>{if(b.dataset.action!=='logs')b.disabled=b.disabled||busy.has(b.dataset.id);b.onclick=()=>act(b.dataset.id,b.dataset.action)});
+ $('#cards').innerHTML=rows.map(r=>{
+  const running=r.container_status==='running';
+  const isBusy=busy.has(r.id);
+  const dotCls=!running?'':r.status==='ok'?'ok':r.status==='error'?'err':'warn';
+  const stateTxt=!running?'Đã dừng':r.login_active?'Đang đăng nhập':r.status==='ok'?'Sẵn sàng':r.status==='error'?'Lỗi kiểm tra':'Chưa kiểm tra';
+  const authTxt=r.account?.authenticated===true?'· ✓ Login':r.account?.authenticated===false?'· ○ Chưa login':'';
+  const menuKey='w:'+r.id;
+  const menuOpen=openMenuKey===menuKey;
+  const note=workerNotes.get(r.id);
+  const errBlock=r.status==='error'&&r.detail?`<details class="w-err"><summary>✕ Lỗi — xem chi tiết</summary><pre>${esc(r.detail)}</pre></details>`:'';
+  const noteBlock=note?`<div class="worker-note ${esc(note.kind)}" role="status">${esc(note.text)}</div>`:'';
+  return `<article class="w-card ${r.status==='error'?'is-error':''}">
+   <div class="w-head">
+    <div class="w-ident">
+     <div class="w-title-row"><span class="w-dot ${dotCls}"></span><span class="w-name" title="${esc(r.name)}">${esc(r.name)}</span></div>
+     <div class="w-sub"><span class="w-prov">${esc(r.provider)}</span><span>${esc(stateTxt)} ${esc(authTxt)}</span></div>
+    </div>
+    <div class="w-head-actions">
+     <button type="button" class="icon-btn ${quotaBusy.has(r.id)?'is-spinning':''}" data-quick-quota="${r.id}" ${!running||isBusy?'disabled':''} title="Làm mới hạn mức" aria-label="Làm mới hạn mức"><span class="spin-glyph">↻</span></button>
+     <div class="w-menu-wrap">
+      <button type="button" class="menu-trigger" data-menu-toggle="${esc(menuKey)}" aria-haspopup="menu" aria-expanded="${menuOpen?'true':'false'}" title="Tùy chọn & chức năng">⋯</button>
+      <div class="card-menu" role="menu" data-menu-panel="${esc(menuKey)}" ${menuOpen?'':'hidden'}>
+       <button type="button" role="menuitem" data-action="model" data-id="${r.id}" ${!running||isBusy?'disabled':''}>⇄ Đổi model</button>
+       <button type="button" role="menuitem" data-action="probe" data-id="${r.id}" ${!running||isBusy?'disabled':''}>✓ Kiểm tra</button>
+       <button type="button" role="menuitem" data-action="quota" data-id="${r.id}" ${!running||isBusy?'disabled':''}>↻ Làm mới hạn mức</button>
+       <button type="button" role="menuitem" data-action="login" data-id="${r.id}" ${!running||isBusy?'disabled':''}>🔑 Đăng nhập</button>
+       <button type="button" role="menuitem" data-action="${running?'stop':'start'}" data-id="${r.id}" ${isBusy?'disabled':''}>${running?'⏸ Dừng container':'▶ Bật container'}</button>
+       <button type="button" role="menuitem" data-action="logs" data-id="${r.id}">📄 Xem Logs</button>
+       <div class="menu-sep"></div>
+       <button type="button" role="menuitem" data-action="delete" data-id="${r.id}" class="danger" ${isBusy?'disabled':''}>🗑 Xóa worker</button>
+      </div>
+     </div>
+    </div>
+   </div>
+   <div class="w-model-bar" data-quick-model="${r.id}" title="${running?'Bấm để đổi model':'Bật worker để đổi model'}">
+    <code>${esc(r.selected_model||'Mặc định của CLI')}</code>
+    <span class="w-model-tag">Model</span>
+   </div>
+   ${compactQuotaPanel(r.account)}
+   ${noteBlock}${errBlock}
+  </article>`;
+ }).join('');
+ document.querySelectorAll('#cards [data-menu-toggle]').forEach(btn=>{
+  btn.onclick=e=>{
+   e.stopPropagation();
+   const key=btn.dataset.menuToggle;
+   const next=openMenuKey===key?null:key;
+   closeAllMenus();
+   if(next){
+    openMenuKey=next;
+    const panel=document.querySelector(`[data-menu-panel="${CSS.escape(next)}"]`);
+    if(panel)panel.hidden=false;
+    btn.setAttribute('aria-expanded','true');
+   }
+  };
+ });
+ document.querySelectorAll('#cards [data-quick-model]').forEach(el=>{
+  el.onclick=()=>{const id=el.dataset.quickModel;const r=rows.find(x=>x.id===id);if(r&&r.container_status==='running'&&!busy.has(id))openModelDialog(id)};
+ });
+ document.querySelectorAll('#cards [data-quick-quota]').forEach(btn=>{
+  btn.onclick=e=>{e.stopPropagation();closeAllMenus();act(btn.dataset.quickQuota,'quota')};
+ });
+ document.querySelectorAll('#cards [data-action]').forEach(b=>{
+  b.onclick=()=>{const id=b.dataset.id,action=b.dataset.action;closeAllMenus();act(id,action)};
+ });
 }
+async function reloadAllQuotas(){
+ if(reloadingAll)return;
+ const targets=rows.filter(r=>r.container_status==='running'&&!busy.has(r.id));
+ if(!targets.length){notice('Không có worker nào đang chạy để làm mới hạn mức.');return}
+ reloadingAll=true;
+ const btn=$('#reloadAllQuotaBtn'),lbl=$('#reloadAllLabel');
+ btn.disabled=true;btn.classList.add('is-spinning');
+ let done=0,ok=0,failed=0;
+ const updateLbl=()=>{lbl.textContent=`Đang làm mới (${done}/${targets.length})…`};
+ updateLbl();notice('');
+ targets.forEach(r=>{busy.add(r.id);quotaBusy.add(r.id)});
+ renderCards();
+ try{
+  await Promise.allSettled(targets.map(async r=>{
+   try{
+    await api('/'+r.id+'/quota','POST');
+    ok++;
+    workerNotes.delete(r.id);
+   }catch(e){
+    failed++;
+    workerNotes.set(r.id,{text:e.message,kind:'error'});
+   }finally{
+    done++;busy.delete(r.id);quotaBusy.delete(r.id);
+    updateLbl();renderCards();
+   }
+  }));
+  await refresh();
+  notice(failed?`Đã làm mới hạn mức ${ok}/${targets.length} worker (${failed} lỗi).`:'');
+ }finally{
+  reloadingAll=false;btn.disabled=false;btn.classList.remove('is-spinning');lbl.textContent='Làm mới tất cả';
+ }
+}
+$('#reloadAllQuotaBtn').onclick=reloadAllQuotas;
 async function refresh(){rows=await api('');renderCards()}
 async function openLogs(id){
  logsWorkerId=id;const row=rows.find(r=>r.id===id);
@@ -129,6 +291,7 @@ async function act(id,action){
  if(action==='model'){openModelDialog(id);return}
  if(action==='delete'){deleteId=id;$('#deleteTarget').textContent=rows.find(r=>r.id===id).name;$('#deleteName').value='';$('#confirmDelete').disabled=true;$('#deleteDialog').showModal();return}
  busy.add(id);
+ if(action==='quota')quotaBusy.add(id);
  const labels={start:'Đang bật worker…',stop:'Đang dừng worker…',probe:'Đang kiểm tra gọi model…',quota:'Đang đọc hạn mức tài khoản…',login:'Đang mở phiên đăng nhập…'};
  setWorkerNote(id,labels[action]||('Đang '+action+'…'));
  try{
@@ -137,7 +300,7 @@ async function act(id,action){
   else workerNotes.delete(id);
   if(action==='login'){terminalId=id;$('#loginResult').hidden=true;terminalLatest='';terminalPaused=false;$('#pauseTerminal').textContent='Tạm dừng cập nhật';$('#pauseTerminal').setAttribute('aria-pressed','false');$('#authLinkBox').hidden=true;$('#authLink').value='';$('#copyState').textContent='';$('#antigravityHelp').hidden=rows.find(r=>r.id===id).provider!=='antigravity';$('#terminalTitle').textContent='Đăng nhập · '+rows.find(r=>r.id===id).name;$('#terminalOutput').textContent='Đang mở CLI…';$('#terminalDialog').showModal();readTerminal()}
  }catch(e){workerNotes.set(id,{text:e.message,kind:'error'})}
- finally{busy.delete(id);await refresh()}
+ finally{busy.delete(id);quotaBusy.delete(id);await refresh()}
 }
 async function openModelDialog(id){
  const row=rows.find(item=>item.id===id);if(!row)return;modelWorkerId=id;const request=++modelRequest;$('#modelTitle').textContent='Chọn model · '+row.name;$('#modelSelect').innerHTML='<option value="">Mặc định của CLI</option>';$('#modelSelect').disabled=true;$('#saveModel').disabled=true;$('#modelStatus').textContent='Đang tải danh sách model từ CLI…';if(!$('#modelDialog').open)$('#modelDialog').showModal();
@@ -183,7 +346,7 @@ $('#hideTerminal').onclick=()=>{$('#terminalDialog').close();clearTimeout(poll)}
 
 $('#refreshLogs').onclick=()=>{if(logsWorkerId)openLogs(logsWorkerId)};$('#closeLogs').onclick=()=>{logsWorkerId=null;$('#logsDialog').close()};$('#logsDialog').addEventListener('close',()=>{logsWorkerId=null});$('#cancelDelete').onclick=()=>$('#deleteDialog').close();$('#deleteName').oninput=()=>$('#confirmDelete').disabled=$('#deleteName').value!==$('#deleteTarget').textContent;
 $('#confirmDelete').onclick=async()=>{$('#confirmDelete').disabled=true;try{await api('/'+deleteId,'DELETE',{confirmation:$('#deleteName').value});workerNotes.delete(deleteId);$('#deleteDialog').close();notice('Đã xóa container và credential volume.');await refresh()}catch(e){notice(e.message)}finally{$('#confirmDelete').disabled=false}};
-refresh().catch(e=>notice(e.message));setInterval(()=>{if(!document.hidden&&!$('#panelWorkers').hidden)refresh().catch(e=>notice(e.message))},5000);
+refresh().catch(e=>notice(e.message));setInterval(()=>{if(!document.hidden&&!$('#panelWorkers').hidden&&!openMenuKey&&!reloadingAll)refresh().catch(e=>notice(e.message))},5000);
 
 /* ==================== TAB 2: API CONNECTIONS MANAGEMENT ==================== */
 let apiCatalog=[],apiConns=[];
@@ -225,17 +388,55 @@ function renderApiCards(){
   $('#apiCards').innerHTML=apiConns.map(c=>{
     const waiting=apiBusy.has(c.id);
     const pName=apiCatalog.find(p=>p.id===c.provider)?.name||c.provider;
-    const badge=c.status==='ok'?'<span class="badge running">✓ Hoạt động</span>':c.status==='error'?'<span class="badge" style="background:#fff5f4;color:#b33344">✕ Lỗi</span>':'<span class="badge">○ Chưa kiểm tra</span>';
-    return `<article class="card"><h2>${esc(c.name)}</h2><p>${esc(pName)} · <code>${esc(c.model||'—')}</code></p>${badge}${c.has_secret?' <span class="badge">Key đã mã hóa</span>':''}${c.status==='error'&&c.detail?`<div class="detail-log">${esc(c.detail)}</div>`:`<p class="detail">${esc(c.detail||'Sẵn sàng gán vai trò tại Orchestrator.')}</p>`}<div class="actions"><button type="button" data-api-test="${esc(c.id)}" ${waiting?'disabled':''}>${waiting?'Đang kiểm tra…':'Kiểm tra'}</button><button type="button" class="danger" data-api-del="${esc(c.id)}" ${waiting?'disabled':''}>Xóa</button></div></article>`;
+    const dotCls=c.status==='ok'?'ok':c.status==='error'?'err':'warn';
+    const stateTxt=c.status==='ok'?'Hoạt động':c.status==='error'?'Lỗi':'Chưa kiểm tra';
+    const menuKey='a:'+c.id;
+    const menuOpen=openMenuKey===menuKey;
+    const errBlock=c.status==='error'&&c.detail?`<details class="w-err"><summary>✕ Lỗi — xem chi tiết</summary><pre>${esc(c.detail)}</pre></details>`:'';
+    return `<article class="w-card ${c.status==='error'?'is-error':''}">
+      <div class="w-head">
+        <div class="w-ident">
+          <div class="w-title-row"><span class="w-dot ${dotCls}"></span><span class="w-name" title="${esc(c.name)}">${esc(c.name)}</span></div>
+          <div class="w-sub"><span class="w-prov">${esc(pName)}</span><span>${esc(stateTxt)}${c.has_secret?' · 🔐 Key':''}</span></div>
+        </div>
+        <div class="w-menu-wrap">
+          <button type="button" class="menu-trigger" data-api-menu="${esc(menuKey)}" aria-haspopup="menu" aria-expanded="${menuOpen?'true':'false'}" title="Tùy chọn">⋯</button>
+          <div class="card-menu" role="menu" data-menu-panel="${esc(menuKey)}" ${menuOpen?'':'hidden'}>
+            <button type="button" role="menuitem" data-api-test="${esc(c.id)}" ${waiting?'disabled':''}>${waiting?'⏳ Đang kiểm tra…':'✓ Kiểm tra'}</button>
+            <div class="menu-sep"></div>
+            <button type="button" role="menuitem" class="danger" data-api-del="${esc(c.id)}" ${waiting?'disabled':''}>🗑 Xóa kết nối</button>
+          </div>
+        </div>
+      </div>
+      <div class="w-model-bar" style="cursor:default">
+        <code>${esc(c.model||'—')}</code>
+        <span class="w-model-tag">API</span>
+      </div>
+      ${errBlock}
+    </article>`;
   }).join('');
+  document.querySelectorAll('#apiCards [data-api-menu]').forEach(btn=>{
+    btn.onclick=e=>{
+      e.stopPropagation();
+      const key=btn.dataset.apiMenu;
+      const next=openMenuKey===key?null:key;
+      closeAllMenus();
+      if(next){
+        openMenuKey=next;
+        const panel=document.querySelector(`[data-menu-panel="${CSS.escape(next)}"]`);
+        if(panel)panel.hidden=false;
+        btn.setAttribute('aria-expanded','true');
+      }
+    };
+  });
   document.querySelectorAll('[data-api-test]').forEach(b=>b.onclick=async()=>{
-    const id=b.dataset.apiTest;apiBusy.add(id);renderApiCards();$('#apiNotice').textContent='';
+    const id=b.dataset.apiTest;closeAllMenus();apiBusy.add(id);renderApiCards();$('#apiNotice').textContent='';
     try{const res=await apiReq('/api/api-connections/'+id+'/test','POST');if(res.status!=='ok')$('#apiNotice').textContent='Kiểm tra lỗi: '+res.detail}
     catch(e){$('#apiNotice').textContent=e.message}
     finally{apiBusy.delete(id);await loadApiConnections()}
   });
   document.querySelectorAll('[data-api-del]').forEach(b=>b.onclick=async()=>{
-    const id=b.dataset.apiDel;const item=apiConns.find(x=>x.id===id);
+    const id=b.dataset.apiDel;closeAllMenus();const item=apiConns.find(x=>x.id===id);
     if(!confirm('Xóa kết nối API "'+(item?.name||id)+'"?'))return;
     apiBusy.add(id);renderApiCards();
     try{await apiReq('/api/api-connections/'+id,'DELETE')}

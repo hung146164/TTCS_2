@@ -45,7 +45,7 @@ let lastEventSeq = 0;
 
 let activeTab = 'workspace';
 let activeDrawer = 'context';
-let drawerOpen = true;
+let drawerOpen = window.innerWidth >= 1220;
 let boardView = 'list';
 let selectedArtifactKind = 'requirement';
 let artifactVersionsCache = [];
@@ -67,13 +67,20 @@ if (window.mermaid) {
     startOnLoad: false,
     securityLevel: 'strict',
     theme: 'base',
+    flowchart: { curve: 'basis', nodeSpacing: 42, rankSpacing: 52, padding: 14, useMaxWidth: true },
+    sequence: { actorMargin: 48, messageMargin: 34, boxMargin: 10, useMaxWidth: true },
     themeVariables: {
-      primaryColor: '#f4f4f2',
-      primaryBorderColor: '#18181b',
-      primaryTextColor: '#18181b',
-      lineColor: '#71717a',
-      secondaryColor: '#fafaf9',
-      tertiaryColor: '#ffffff',
+      background: '#ffffff',
+      primaryColor: '#f8f8f6',
+      primaryBorderColor: '#2d3142',
+      primaryTextColor: '#1f2430',
+      lineColor: '#5c6478',
+      secondaryColor: '#fff5f2',
+      secondaryBorderColor: '#bf4520',
+      tertiaryColor: '#f3f4f6',
+      clusterBkg: '#fafaf8',
+      clusterBorder: '#cbd5e1',
+      edgeLabelBackground: '#ffffff',
       fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif',
       fontSize: '12.5px'
     }
@@ -178,17 +185,27 @@ function switchTab(tab) {
   if (tab === 'ai') {
     renderAI();
     syncAndRefreshAI(false).catch(() => {});
+    if (typeof refreshPlugins === 'function') refreshPlugins();
   }
 }
 
 $$('.nav-item').forEach((btn) => { btn.onclick = () => switchTab(btn.dataset.tab); });
 $$('[data-goto-tab]').forEach((btn) => { btn.onclick = () => switchTab(btn.dataset.gotoTab); });
 
+function syncDrawerState() {
+  const shell = $('#workspaceShell');
+  const btn = $('#toggleDrawerBtn');
+  if (shell) shell.classList.toggle('drawer-closed', !drawerOpen);
+  if (btn) {
+    btn.textContent = drawerOpen ? 'Ẩn ngữ cảnh' : 'Hiện ngữ cảnh';
+    btn.setAttribute('aria-pressed', String(drawerOpen));
+  }
+}
+syncDrawerState();
+
 $('#toggleDrawerBtn').onclick = () => {
   drawerOpen = !drawerOpen;
-  $('#workspaceShell').classList.toggle('drawer-closed', !drawerOpen);
-  $('#toggleDrawerBtn').textContent = drawerOpen ? 'Ẩn ngữ cảnh' : 'Ngữ cảnh';
-  $('#toggleDrawerBtn').setAttribute('aria-pressed', String(drawerOpen));
+  syncDrawerState();
 };
 
 $$('.drawer-tab').forEach((btn) => {
@@ -348,6 +365,8 @@ function renderAllViews() {
   if (activeTab === 'artifacts') renderArtifacts();
   if (activeTab === 'board') renderBoard();
   if (activeTab === 'events') renderEvents();
+  if (typeof refreshFlightTracker === 'function') refreshFlightTracker();
+  if (typeof renderOnboardingBanner === 'function') renderOnboardingBanner();
   if (openJobModalId && $('#jobDialog')?.open) {
     const fresh = (snapshot?.jobs || []).find((j) => j.id === openJobModalId);
     if (fresh) renderJobModalContent(fresh);
@@ -355,11 +374,16 @@ function renderAllViews() {
 }
 
 /* Create & Delete Project */
-$('#newProjectBtn').onclick = () => { $('#newProjectForm').reset(); $('#projectDialog').showModal(); };
+$('#newProjectBtn').onclick = () => {
+  $('#newProjectForm').reset();
+  if (typeof renderNewProjectPluginsPicker === 'function') renderNewProjectPluginsPicker();
+  $('#projectDialog').showModal();
+};
 $('#cancelProjectBtn').onclick = () => $('#projectDialog').close();
 $('#newProjType')?.addEventListener('change', () => {
   if ($('#newProjType').value === 'Mobile / Desktop App' && $('#newProjRuntimeStack')) {
     $('#newProjRuntimeStack').value = 'flutter-mobile';
+    if (typeof renderNewProjectPluginsPicker === 'function') renderNewProjectPluginsPicker();
   }
 });
 $('#newProjectForm').onsubmit = async (e) => {
@@ -367,13 +391,19 @@ $('#newProjectForm').onsubmit = async (e) => {
   const btn = $('#newProjectForm button[type="submit"]');
   btn.disabled = true;
   try {
+    const enabledPlugins = [...document.querySelectorAll('[data-new-proj-plugin]:checked')].map((el) => el.dataset.newProjPlugin);
+    const pol = { runtime_stack: $('#newProjRuntimeStack')?.value || 'python-fastapi' };
+    if (enabledPlugins.length) {
+      pol.enabled_plugins = enabledPlugins;
+      pol.network_install = 'allow';
+    }
     const created = await api('projects', {
       method: 'POST',
       body: JSON.stringify({
         name: $('#newProjName').value.trim(),
         product_type: $('#newProjType').value,
         oversight_mode: $('#newProjOversight')?.value || 'steer',
-        policy_json: { runtime_stack: $('#newProjRuntimeStack')?.value || 'python-fastapi' },
+        policy_json: pol,
         workspace_path: $('#newProjPath').value.trim(),
         import_repo_url: ($('#newProjRepoUrl')?.value || '').trim(),
         import_repo_branch: ($('#newProjRepoBranch')?.value || '').trim(),

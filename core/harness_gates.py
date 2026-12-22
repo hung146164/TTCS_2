@@ -33,6 +33,40 @@ _ANDROID_HARDCODED_OFFLINE_STT = re.compile(
 _WEB_SPEECH_RECOGNITION_RE = re.compile(r"(?:webkitSpeechRecognition|SpeechRecognition)", re.I)
 _WEB_SPEECH_ONEND_RE = re.compile(r"(?:['\"]onend['\"]|\.onend\b|addEventListener\s*\(\s*['\"]end['\"])", re.I)
 
+# Sweet-Spot Anti-God-File & 1-Way Flow Architecture Guard constants (0-token)
+GOD_FILE_WARN_LINES = 400
+GOD_FILE_HARD_LIMIT_LINES = 650
+_JUNK_DRAWER_STEMS = frozenset({"utils", "util", "helpers", "helper", "misc", "common", "stuff"})
+_SHARED_IMPORTS_FEATURES_RE = re.compile(
+    r"(?:^\s*(?:from|import)\s+(?:[A-Za-z0-9_.]+\.)?features\b|"
+    r"^\s*import\s+['\"][^'\"]*/features/|"
+    r"require\(\s*['\"][^'\"]*/features/)",
+    re.M,
+)
+
+# 0-token Product Craft Guards: Zero-Tofu glyphs & Dead Production CTA toasts
+_BROKEN_GLYPH_RE = re.compile(r"[\uFFFD\u25A1\u25A0□]")
+_DIGIT_ENDASH_TOFU_RE = re.compile(r"\d[\u2013\u2014]\d")
+_DEAD_PRODUCTION_CTA_RE = re.compile(
+    r"(?:chưa\s+(?:sẵn\s+sàng|khả\s+dụng)\s+trên\s+(?:môi\s+trường|nền\s+tảng)\s+này|"
+    r"tính\s+năng\s+(?:đang\s+phát\s+triển|sắp\s+ra\s+mắt)|"
+    r"feature\s+not\s+available\s+on\s+this\s+(?:environment|platform))",
+    re.I,
+)
+
+# 0-token Ratchet OS Guards (#11-#17 forged from real-device & Play Production battle scars)
+_CLOUD_ARCHIVE_DECODE_BYTES_RE = re.compile(r"\b(?:BZip2Decoder|TarDecoder)\s*\(\s*\)\s*\.decodeBytes\b")
+_CLOUD_STREAMING_DECODE_RE = re.compile(r"\b(?:InputFileStream|OutputFileStream|decodeBuffer)\b")
+_ADMOB_OVERSIZED_BANNER_RE = re.compile(r"\bgetLargeAnchoredAdaptiveBannerAdSize\b")
+_REWARDED_SHORT_TIMEOUT_RE = re.compile(r"\.timeout\s*\(\s*(?:const\s+)?Duration\s*\(\s*seconds\s*:\s*(\d+)\s*\)")
+_BOOT_UNAWAITED_WARMUP_RE = re.compile(r"\bunawaited\s*\([^)]*\.warmUp\s*\(")
+_SHERPA_NATIVE_CALL_RE = re.compile(r"(?:\.acceptWaveform\s*\(|recognizer!?\.decode\s*\()")
+_SHERPA_INPUT_GUARD_RE = re.compile(r"(?:prepareSafeModelInput|minSamples|3200|4000|4800|8000)")
+_PARALLAX_WRAP_STUTTER_RE = re.compile(
+    r"(?:shift|scrollOffset)\s*=\s*\(\s*runPhase\s*/\s*\(\s*2\s*\*\s*pi\s*\)\s*\)\s*\*",
+    re.I,
+)
+
 
 def _norm_rel(path: str) -> str:
     """Normalize a workspace-relative path without stripping leading dots from dotfiles like `.github/`."""
@@ -101,6 +135,8 @@ def check_pre_merge_paths(
         ".metadata",
         "tool/fetch_models.sh",
         "assets/models/*",
+        "packages/*",
+        "vendor_plugins/*",
         "android/app/src/main/AndroidManifest.xml",
         "web/manifest.json",
     ]
@@ -135,11 +171,14 @@ def run_static_micro_gates(
     changed_files: list[str],
     supports_flutter: bool = False,
     supports_python: bool = True,
+    is_bugfix: bool = False,
 ) -> dict[str, Any]:
     """
     Fast (<0.1s, 0 LLM tokens) mechanical checks on changed files:
-    - Hard violations: Python SyntaxError, NotImplementedError/UnimplementedError, empty/stub HTML (<180 bytes including 0 bytes).
-    - Non-blocking warnings: TODO comments, Flutter web-only import heuristic (Android build remains authoritative).
+    - Hard violations: Python SyntaxError, NotImplementedError/UnimplementedError, empty/stub HTML (<180 bytes),
+      God File (>650 LOC on non-bugfix source files), reverse `shared/ -> features/` dependency.
+    - Non-blocking warnings: TODO comments, >400 LOC soft warning, generic `utils/helpers/misc` naming,
+      Flutter web-only import heuristic.
     """
     violations: list[str] = []
     warnings: list[str] = []
@@ -239,6 +278,126 @@ def run_static_micro_gates(
                             )
             except Exception:
                 pass
+
+        # 8. Sweet-Spot Anti-God-File & 1-Way Flow Architecture Guard (0-token)
+        is_code_src = low.endswith((".py", ".dart", ".js", ".ts", ".jsx", ".tsx", ".kt", ".java", ".swift"))
+        is_generated = low.endswith((".g.dart", ".freezed.dart", ".min.js", ".generated.ts")) or "migrations/" in low
+        if is_code_src and not is_test and not is_generated:
+            line_count = txt.count("\n") + 1
+            if line_count > GOD_FILE_HARD_LIMIT_LINES and not is_bugfix:
+                violations.append(
+                    f"`{norm}`: God File quá lớn ({line_count} dòng > ngưỡng {GOD_FILE_HARD_LIMIT_LINES}) — "
+                    "hãy tách thành các module rõ vai trò (≤ 350 dòng/file) theo dòng chảy (UI / Service / Domain / Repo) "
+                    "và cập nhật `PROJECT_MAP.md`."
+                )
+            elif line_count > GOD_FILE_WARN_LINES:
+                warnings.append(
+                    f"`{norm}`: File đang phình lớn ({line_count} dòng > {GOD_FILE_WARN_LINES}) — cân nhắc tách trách nhiệm."
+                )
+
+            stem = Path(low).stem
+            if stem in _JUNK_DRAWER_STEMS:
+                warnings.append(
+                    f"`{norm}`: Tên file chung chung (`{stem}`) dễ biến thành bãi rác God File — nên đặt tên theo nghiệp vụ cụ thể."
+                )
+
+            if (low.startswith("shared/") or "/shared/" in low) and _SHARED_IMPORTS_FEATURES_RE.search(txt):
+                violations.append(
+                    f"`{norm}`: Vi phạm dòng chảy 1 chiều — module trong `shared/` KHÔNG được import ngược lên `features/`."
+                )
+
+        # 9. Zero-Tofu & Broken Glyph Guard (catches `▯` / `\uFFFD` & Flutter en-dash range `2–5` tofu risk)
+        if not is_test and low.endswith((".dart", ".kt", ".java", ".ts", ".tsx", ".js", ".jsx", ".html")):
+            m_tofu = _BROKEN_GLYPH_RE.search(txt)
+            if m_tofu:
+                lineno = txt[: m_tofu.start()].count("\n") + 1
+                violations.append(
+                    f"`{norm}:{lineno}`: Phát hiện ký tự lỗi font/tofu (`{m_tofu.group(0)}`) trong giao diện — hãy thay bằng ký tự chuẩn."
+                )
+            if supports_flutter and low.endswith(".dart"):
+                m_dash = _DIGIT_ENDASH_TOFU_RE.search(txt)
+                if m_dash:
+                    lineno = txt[: m_dash.start()].count("\n") + 1
+                    warnings.append(
+                        f"`{norm}:{lineno}`: Dãy số dùng dấu gạch nối Unicode (`{m_dash.group(0)}`) dễ hiển thị thành ô vuông `▯` trên một số font Android — nên dùng dấu `-` ASCII."
+                    )
+
+        # 10. Dead / Unwired Production CTA Guard (blocks placeholder 'chưa sẵn sàng' user-facing buttons)
+        if not is_test and low.endswith((".dart", ".kt", ".java", ".ts", ".tsx", ".js", ".jsx")):
+            m_dead = _DEAD_PRODUCTION_CTA_RE.search(txt)
+            if m_dead:
+                lineno = txt[: m_dead.start()].count("\n") + 1
+                violations.append(
+                    f"`{norm}:{lineno}`: Phát hiện nút/CTA chết (`{m_dead.group(0)}`) — bản sản phẩm phải nối chức năng thật (hoặc ẩn/đổi sang mở khóa bằng Sao/Rewarded Ad), không để thông báo chết gây 1★!"
+                )
+
+        # 11. Cloud Archive OOM Guard (blocks in-memory BZip2/Tar decodeBytes on downloaded cloud packs)
+        if not is_test and low.endswith(".dart") and any(k in low for k in ("cloud", "cache", "download", "model")):
+            m_oom = _CLOUD_ARCHIVE_DECODE_BYTES_RE.search(txt)
+            if m_oom and not _CLOUD_STREAMING_DECODE_RE.search(txt):
+                lineno = txt[: m_oom.start()].count("\n") + 1
+                violations.append(
+                    f"`{norm}:{lineno}`: [GATE-11] Giải nén file Cloud bằng `{m_oom.group(0)}` tốn ~230 MB RAM dễ OOM trên máy 3-4 GB — "
+                    "bắt buộc dùng giải nén Stream (`InputFileStream` + `OutputFileStream`)."
+                )
+
+        # 12. AdMob Oversized Banner Guard (blocks 100dp getLargeAnchoredAdaptiveBannerAdSize)
+        if not is_test and low.endswith(".dart"):
+            m_ban = _ADMOB_OVERSIZED_BANNER_RE.search(txt)
+            if m_ban:
+                lineno = txt[: m_ban.start()].count("\n") + 1
+                violations.append(
+                    f"`{norm}:{lineno}`: [GATE-12] Dùng Banner cỡ lớn 100dp (`getLargeAnchoredAdaptiveBannerAdSize`) gây che sân chơi — "
+                    "hãy đổi sang `getCurrentOrientationAnchoredAdaptiveBannerAdSize` (~50-60dp) hoặc `AdSize.banner`."
+                )
+
+        # 13. Rewarded Ad Short Timeout Guard (prevents dropping x2 rewards on 60s+ multi-stage video ads)
+        if not is_test and low.endswith(".dart") and ("showRewarded" in txt or "RewardedAd" in txt):
+            for m_to in _REWARDED_SHORT_TIMEOUT_RE.finditer(txt):
+                secs = int(m_to.group(1))
+                if secs < 120:
+                    lineno = txt[: m_to.start()].count("\n") + 1
+                    violations.append(
+                        f"`{norm}:{lineno}`: [GATE-13] Timeout `showRewarded` quá ngắn ({secs}s < 120s) sẽ làm hụt thưởng trên quảng cáo video >60s — "
+                        "hãy đặt tối thiểu `Duration(seconds: 180)`."
+                    )
+                    break
+
+        # 14. Boot AI Unawaited WarmUp Guard (blocks unlocking Lobby before AI finishes loading into RAM)
+        if not is_test and low.endswith(".dart") and ("boot" in low or "intro" in low) and "loading" in low:
+            m_wu = _BOOT_UNAWAITED_WARMUP_RE.search(txt)
+            if m_wu:
+                lineno = txt[: m_wu.start()].count("\n") + 1
+                violations.append(
+                    f"`{norm}:{lineno}`: [GATE-14] Không được gọi `unawaited(...warmUp())` trong màn hình Boot Loading — "
+                    "phải `await recognizer.warmUp()` xong 100% rồi mới gọi `onReady()` mở Lobby."
+                )
+
+        # 15. Native ONNX / Sherpa Short-Input SIGABRT Guard (blocks uncaught C++ Ort::Exception {2,39})
+        if not is_test and low.endswith(".dart") and "sherpa_onnx" in txt and _SHERPA_NATIVE_CALL_RE.search(txt):
+            if not _SHERPA_INPUT_GUARD_RE.search(txt):
+                violations.append(
+                    f"`{norm}`: [GATE-15] Gọi `sherpa_onnx` native (`acceptWaveform`/`decode`) nhưng thiếu lớp lọc độ dài tối thiểu & zero-pad "
+                    "(`prepareSafeModelInput`: chặn <3200 mẫu, đệm >=8000 mẫu, lọc NaN/Inf) — dễ crash C++ SIGABRT `Invalid input shape`!"
+                )
+
+        # 16. Android SoundPool Low-Latency SFX Guard (warns against per-tap AudioTrack allocation lag)
+        if not is_test and low.endswith((".kt", ".java")) and "audio" in low and "playSfx" in txt:
+            if "AudioTrack.Builder" in txt and "SoundPool" not in txt:
+                warnings.append(
+                    f"`{norm}`: [GATE-16] Phát SFX bằng tạo mới `AudioTrack.Builder` gây trễ 80-250ms & rò rỉ track — "
+                    "nên nạp sẵn file `.ogg`/`.wav` vào `android.media.SoundPool` (<15ms)."
+                )
+
+        # 17. Endless Runner Parallax `% 2π` Wrap Stutter Guard (blocks 0.6s background snap-back bug)
+        if not is_test and low.endswith(".dart") and ("painter" in low or "scene" in low):
+            m_par = _PARALLAX_WRAP_STUTTER_RE.search(txt)
+            if m_par:
+                lineno = txt[: m_par.start()].count("\n") + 1
+                violations.append(
+                    f"`{norm}:{lineno}`: [GATE-17] Tính dịch chuyển nền Parallax từ `runPhase / (2 * pi)` sẽ bị giật lùi mỗi 0.6s khi pha quay vòng — "
+                    "hãy dùng `worldDistance` tăng đơn điệu với lặp liền mạch (`seamless tiling`)."
+                )
 
     return {
         "ok": len(violations) == 0,
