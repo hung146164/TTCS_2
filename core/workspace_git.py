@@ -446,8 +446,12 @@ class ProjectWorkspaceManager:
         return sorted(changed)
 
     @staticmethod
-    def get_diff_text_since(worktree_dir: Path, base_sha: str, *, max_chars: int = 12000) -> tuple[str, int]:
-        """Return a compact unified diff of app source changes since `base_sha` plus changed app-code line count."""
+    def get_diff_text_since(worktree_dir: Path, base_sha: str, *, max_chars: int = 28000) -> tuple[str, int]:
+        """Return a prioritized unified diff of app source changes since `base_sha` plus changed app-code line count.
+
+        Core backend/security/logic files (.py, .dart, .ts, .js, .sql) are always placed BEFORE docs
+        (README.md, PROJECT_MAP.md) so truncation never hides critical business logic from PR reviewers.
+        """
         skip_names = {"pubspec.lock", "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "poetry.lock", ".flutter-plugins-dependencies"}
         skip_exts = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".ico", ".onnx", ".bin", ".apk", ".jar", ".zip", ".tar", ".bz2", ".gz", ".so")
         changed_files = ProjectWorkspaceManager.get_changed_files_since(worktree_dir, base_sha)
@@ -462,21 +466,38 @@ class ProjectWorkspaceManager:
         if not review_files:
             return "", 0
 
+        def _diff_priority(rel: str) -> tuple[int, str]:
+            low = rel.lower()
+            base = Path(rel).name.lower()
+            if base in ("readme.md", "project_map.md", "changelog.md") or low.endswith((".md", ".txt")):
+                return (3, rel)
+            if low.startswith(("tests/", "test/")) or "_test." in base or base.startswith("test_"):
+                return (2, rel)
+            if any(k in low for k in ("auth", "security", "db", "schema", "router", "service", "repo", "main.py", "app.py", "engine")):
+                return (0, rel)
+            if low.endswith((".py", ".dart", ".ts", ".tsx", ".js", ".jsx", ".sql", ".kt", ".swift")):
+                return (1, rel)
+            return (2, rel)
+
+        review_files.sort(key=_diff_priority)
+
         chunks: list[str] = []
         changed_app_lines = 0
         used = 0
 
-        # Tracked diff via git diff
+        # Tracked diff via git diff — iterate per-file in priority order so core logic is never truncated by docs
         if base_sha:
-            diff_res = _run_git(worktree_dir, ["diff", "-U3", base_sha, "--", *review_files[:30]], check=False)
-            raw_diff = diff_res.stdout or ""
-            for line in raw_diff.splitlines():
-                if (line.startswith("+") and not line.startswith("+++")) or (line.startswith("-") and not line.startswith("---")):
-                    changed_app_lines += 1
-            if raw_diff.strip():
-                piece = raw_diff[:max_chars]
-                chunks.append(piece)
-                used += len(piece)
+            for rel in review_files[:40]:
+                diff_res = _run_git(worktree_dir, ["diff", "-U3", base_sha, "--", rel], check=False)
+                raw_diff = diff_res.stdout or ""
+                for line in raw_diff.splitlines():
+                    if (line.startswith("+") and not line.startswith("+++")) or (line.startswith("-") and not line.startswith("---")):
+                        changed_app_lines += 1
+                if raw_diff.strip() and used < max_chars:
+                    remain = max_chars - used
+                    piece = raw_diff[:remain]
+                    chunks.append(piece)
+                    used += len(piece)
 
         # Include untracked new source files not covered by `git diff <base_sha>`
         if used < max_chars:

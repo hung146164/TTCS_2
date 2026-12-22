@@ -113,25 +113,38 @@ function sanitizeMermaidClient(kind, source) {
     return [lines[0], ...lines.slice(1).map((l) => replaceNonEntitySemicolons(l, ',').replace(/(:\s*)"([^"]+)"\s*$/, '$1$2'))].join('\n');
   }
   if (kind === 'erDiagram' || header.startsWith('erDiagram')) {
+    const ER_RESERVED = new Set(['class', 'style', 'classdef', 'direction', 'acctitle', 'accdescr']);
+    const quoteErEnt = (name) => (ER_RESERVED.has(String(name || '').toLowerCase()) ? `"${name}"` : name);
     const out = [lines[0]];
     let inBlock = false;
     for (const line of lines.slice(1)) {
       const s = line.trim();
-      if (s.endsWith('{')) { inBlock = true; out.push(line); continue; }
+      if (s.endsWith('{')) {
+        inBlock = true;
+        out.push(line.replace(/^(\s*)([A-Za-z_][A-Za-z0-9_-]*)(\s*\{)$/, (_, sp, ent, br) => `${sp}${quoteErEnt(ent)}${br}`));
+        continue;
+      }
       if (s === '}') { inBlock = false; out.push(line); continue; }
       if (inBlock && s && !s.startsWith('%%')) {
         out.push(replaceNonEntitySemicolons(line.replace(/^(\s*)([A-Za-z_][A-Za-z0-9_]*)\([^)]*\)/, '$1$2'), ''));
       } else {
-        const idx = line.indexOf(':');
+        let fixedLine = line;
+        if (!s.startsWith('%%')) {
+          fixedLine = fixedLine.replace(
+            /^(\s*)([A-Za-z_][A-Za-z0-9_-]*)(\s+[|}o][|o.\-{}]+[|{o]\s+)([A-Za-z_][A-Za-z0-9_-]*)(\s*:.*)$/,
+            (_, sp, e1, rel, e2, rest) => `${sp}${quoteErEnt(e1)}${rel}${quoteErEnt(e2)}${rest}`
+          );
+        }
+        const idx = fixedLine.indexOf(':');
         if (idx >= 0 && !s.startsWith('%%')) {
-          const left = line.slice(0, idx);
-          const label = replaceNonEntitySemicolons(line.slice(idx + 1).trim(), ',');
+          const left = fixedLine.slice(0, idx);
+          const label = replaceNonEntitySemicolons(fixedLine.slice(idx + 1).trim(), ',');
           if (label && !(label.startsWith('"') && label.endsWith('"')) && !/^[A-Za-z0-9_-]+$/.test(label)) {
             out.push(`${left}: "${label}"`);
             continue;
           }
         }
-        out.push(line);
+        out.push(fixedLine);
       }
     }
     return out.join('\n');

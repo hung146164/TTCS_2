@@ -125,16 +125,29 @@ def _scopes_overlap(files_a: list[str], files_b: list[str]) -> bool:
     return False
 
 
+def _is_orchestrator_capable_connection(conn: dict[str, Any] | None) -> bool:
+    """Return True for multi-agent Orchestrator-class CLI models that can safely drive 3 isolated worktree slots."""
+    if not isinstance(conn, dict):
+        return False
+    if conn.get("multi_slot") is True:
+        return True
+    model_str = str(conn.get("model") or "").lower()
+    return "orchestrator" in model_str
+
+
 def discover_coding_dev_seats(runner: Any) -> tuple[list[str], dict[str, str]]:
     """
-    Discover distinct configured dev seats (`dev_1`, `dev_2`, `dev_3`) on the runner.
-    Returns `(seats, seat_to_connection_id)` deduplicated by underlying connection/worker ID so we only
-    dispatch truly parallel coding jobs when distinct workers/connections are attached.
+    Discover configured dev seats (`dev_1`, `dev_2`, `dev_3`) on the runner.
+    Returns `(seats, seat_to_connection_id)`.
+    - For standard workers: deduplicated by underlying connection/worker ID so parallel coding only runs across distinct workers.
+    - For Orchestrator-class CLI models (e.g. `gemini-pro-orchestrator-*`) when only 1 active seat is configured:
+      automatically exposes 3 parallel virtual slots (`dev_1`, `dev_2`, `dev_3`) on isolated Git worktrees while preserving per-module sessions.
     Always returns at least `["dev_1"]`.
     """
     seats: list[str] = []
     seat_conn: dict[str, str] = {}
     seen_conns: set[str] = set()
+    first_conn_obj: dict[str, Any] | None = None
 
     resolve_fn = getattr(runner, "resolve_seat", None)
     if not callable(resolve_fn):
@@ -147,6 +160,8 @@ def discover_coding_dev_seats(runner: Any) -> tuple[list[str], dict[str, str]]:
             continue
         if not conn:
             continue
+        if seat == "dev_1":
+            first_conn_obj = conn
         if conn.get("provider") == "managed":
             conn_id = str(
                 conn.get("worker_id")
@@ -174,6 +189,15 @@ def discover_coding_dev_seats(runner: Any) -> tuple[list[str], dict[str, str]]:
         seen_conns.add(conn_id or seat)
         seats.append(seat)
         seat_conn[seat] = conn_id or seat
+
+    if len(seats) == 1 and _is_orchestrator_capable_connection(first_conn_obj):
+        base_id = seat_conn.get("dev_1", "orchestrator")
+        seats = ["dev_1", "dev_2", "dev_3"]
+        seat_conn = {
+            "dev_1": base_id,
+            "dev_2": base_id,
+            "dev_3": base_id,
+        }
 
     if not seats:
         seats = ["dev_1"]

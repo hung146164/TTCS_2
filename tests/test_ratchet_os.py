@@ -255,7 +255,7 @@ def test_live_progress_endpoint_reports_steps_and_apk_status(tmp_path: Path):
     assert len(body["active_jobs"]) == 1
     active = body["active_jobs"][0]
     assert active["task_id"] == "TASK-07"
-    assert active["current_step"] == "17 Gate 0-token"
+    assert active["current_step"] == "17 Gate & Sandbox"
     assert len(active["steps"]) == 5
     assert body["last_completed"]["task_id"] == "CI-APK-05"
 
@@ -304,3 +304,175 @@ def test_seed_demo_project_is_idempotent_and_populates_5_stages(tmp_path: Path, 
     d2 = r2.json()
     assert d2["created"] is False
     assert d2["project"]["id"] == pid
+
+
+def test_live_progress_code_prefix_worktree_and_newest_event(tmp_path: Path):
+    import subprocess
+    from fastapi import APIRouter, FastAPI
+    from fastapi.testclient import TestClient
+
+    from routers.delivery_routes import register_delivery_routes
+
+    proj_ws = tmp_path / "p2"
+    wt_dir = proj_ws / ".worktrees" / "T-02__deadbeef"
+    wt_dir.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-q"], cwd=wt_dir, check=True)
+    (wt_dir / "app").mkdir(exist_ok=True)
+    (wt_dir / "app" / "auth.py").write_text("print('hi')\n", encoding="utf-8")
+
+    class _FakeWsMgr:
+        def project_dir(self, pid: str) -> Path:
+            return tmp_path / pid
+
+        def get_apk_info(self, pid: str):
+            return {"available": False}
+
+    class _FakeStore:
+        def list_jobs(self, pid: str):
+            return [
+                {
+                    "id": "job-code-2",
+                    "task_id": "CODE-T-02",
+                    "role": "Coding",
+                    "title": "Auth & Users",
+                    "status": "running",
+                    "worker_name": "join",
+                    "model_used": "gemini-pro-orchestrator-neon",
+                    "started_at": "2026-12-22T10:00:00+00:00",
+                }
+            ]
+
+        def list_events(self, pid: str, limit: int = 80):
+            # Newest-first (ORDER BY seq DESC) just like CoreStore.list_events
+            return [
+                {
+                    "seq": 22,
+                    "event_type": "job.progress",
+                    "summary": "CODE-T-02: NEWEST progress event",
+                    "payload_json": {"job_id": "job-code-2"},
+                    "created_at": "2026-12-22T10:02:00+00:00",
+                },
+                {
+                    "seq": 20,
+                    "event_type": "job.started",
+                    "summary": "CODE-T-02: OLDEST start event",
+                    "payload_json": {"job_id": "job-code-2"},
+                    "created_at": "2026-12-22T10:00:01+00:00",
+                },
+            ]
+
+    class _FakeEngine:
+        workspace_mgr = _FakeWsMgr()
+        sandbox = None
+        github_ci_store = None
+
+    app = FastAPI()
+    router = APIRouter(prefix="/api")
+    proj = {"id": "p2", "name": "DemoWeb", "policy_json": {"runtime_stack": "python-fastapi"}}
+    register_delivery_routes(router, _FakeStore(), _FakeEngine(), lambda pid: proj)
+    app.include_router(router)
+
+    client = TestClient(app)
+    resp = client.get("/api/projects/p2/live-progress")
+    assert resp.status_code == 200
+    active = resp.json()["active_jobs"][0]
+    assert active["latest_event"]["summary"] == "CODE-T-02: NEWEST progress event"
+    assert active["modified_count"] >= 1
+    assert any(f["name"] == "auth.py" for f in active["modified_files"])
+
+
+def test_pm_job_serialization_non_punitive_recovery_and_auto_approve_actor(tmp_path: Path, monkeypatch):
+    from core.db import CoreStore, build_engine
+
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    store = CoreStore(build_engine(tmp_path / "pm_serial.db"))
+    proj = store.create_project(
+        name="TestProj",
+        product_type="Web",
+        workspace_path="./w",
+        verify_command="",
+        description="desc",
+    )
+    pid = proj["id"]
+
+    j1 = store.enqueue_job(pid, task_id="PM-INTAKE", role="PM", title="Intake", payload={})
+    j2 = store.enqueue_job(pid, task_id="PM-TURN-02", role="PM", title="Turn 2", payload={})
+
+    claimed1 = store.claim_next_job()
+    assert claimed1 is not None and claimed1["id"] == j1["id"]
+
+    # While PM-INTAKE is running, PM-TURN-02 must NOT be claimed concurrently!
+    claimed2 = store.claim_next_job()
+    assert claimed2 is None
+
+    # set_job_runtime_info persists live worker & model
+    store.set_job_runtime_info(j1["id"], worker_name="Andre", model_used="gemini-pro-orchestrator-neon")
+    j1_live = next(j for j in store.list_jobs(pid) if j["id"] == j1["id"])
+    assert j1_live["worker_name"] == "Andre"
+    assert j1_live["model_used"] == "gemini-pro-orchestrator-neon"
+
+    # Non-punitive restart recovery refunds attempt (1 -> 0) and keeps status pending
+    recovered = store.recover_stale_jobs()
+    assert recovered == 1
+    j1_after = next(j for j in store.list_jobs(pid) if j["id"] == j1["id"])
+    assert j1_after["status"] == "pending"
+    assert j1_after["attempt"] == 0
+
+    # Auto-approve logs [System] actor instead of User
+    store.save_artifact(
+        pid,
+        kind="requirement",
+        stage_label="Giai đoạn 1",
+        owner_role="BA",
+        title="Req",
+        data={"requirements": []},
+        status="draft",
+    )
+    store.approve_artifact(pid, "requirement", auto_mode="semi_auto")
+    evs = store.list_events(pid, limit=10)
+    approve_ev = next(e for e in evs if e["event_type"] == "artifact.approved")
+    assert approve_ev["role"] == "System"
+    assert "tự động duyệt" in approve_ev["summary"].lower()
+
+
+def test_orchestrator_coding_seats_expand_to_3_parallel_slots():
+    from core.coding_squad import discover_coding_dev_seats
+
+    class _RunnerOrch:
+        def resolve_seat(self, role: str, seat: str):
+            conn = {"id": "c1", "worker_id": "w1", "model": "gemini-pro-orchestrator-neon", "provider": "managed"}
+            return conn, {"is_fallback": seat != "dev_1"}
+
+    class _RunnerStd:
+        def resolve_seat(self, role: str, seat: str):
+            conn = {"id": "c2", "worker_id": "w2", "model": "gemini-helium-high", "provider": "managed"}
+            return conn, {"is_fallback": seat != "dev_1"}
+
+    orch_seats, _ = discover_coding_dev_seats(_RunnerOrch())
+    std_seats, _ = discover_coding_dev_seats(_RunnerStd())
+    assert orch_seats == ["dev_1", "dev_2", "dev_3"]
+    assert std_seats == ["dev_1"]
+
+
+def test_get_diff_text_since_prioritizes_core_code_over_docs(tmp_path: Path):
+    import subprocess
+    from core.workspace_git import ProjectWorkspaceManager
+
+    wm = ProjectWorkspaceManager(tmp_path)
+    repo = wm.ensure_repo("diffprio", "DiffPrio")
+    base_sha = wm.get_head_sha(repo)
+
+    # Add huge docs file + small critical backend python file
+    (repo / "PROJECT_MAP.md").write_text("# Map\n" + ("doc line\n" * 600), encoding="utf-8")
+    (repo / "app").mkdir(exist_ok=True)
+    (repo / "app" / "auth.py").write_text("def verify_token(tok: str) -> bool:\n    return bool(tok)\n", encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-m", "add docs and auth"], cwd=repo, check=True)
+
+    diff_txt, app_lines = wm.get_diff_text_since(repo, base_sha, max_chars=2000)
+    assert app_lines >= 2
+    assert "app/auth.py" in diff_txt
+    assert "verify_token" in diff_txt
+    # Core python code must appear before docs (or docs truncated while core code kept intact)
+    if "PROJECT_MAP.md" in diff_txt:
+        assert diff_txt.index("app/auth.py") < diff_txt.index("PROJECT_MAP.md")

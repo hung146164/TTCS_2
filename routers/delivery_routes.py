@@ -566,12 +566,20 @@ def register_delivery_routes(
             wt_root = ws_dir / ".worktrees"
             if not wt_root.is_dir():
                 return []
-            matches = sorted(wt_root.glob(f"{task_id}*"), key=lambda p: p.stat().st_mtime, reverse=True)
+            raw_tid = re.sub(r"^(?:CODE|BUGFIX)-", "", str(task_id).strip(), flags=re.I)
+            cand_map: dict[str, Path] = {}
+            for pat in (f"{raw_tid}*", f"{task_id}*"):
+                if not pat or pat == "*":
+                    continue
+                for p in wt_root.glob(pat):
+                    if p.is_dir():
+                        cand_map[str(p)] = p
+            matches = sorted(cand_map.values(), key=lambda p: p.stat().st_mtime, reverse=True)
             if not matches:
                 return []
             try:
                 out = subprocess.check_output(
-                    ["git", "-C", str(matches[0]), "status", "--porcelain"],
+                    ["git", "-C", str(matches[0]), "status", "--porcelain", "-uall"],
                     text=True,
                     timeout=3,
                     stderr=subprocess.DEVNULL,
@@ -598,17 +606,37 @@ def register_delivery_routes(
             ).lower()
 
             if role == "Coding":
-                labels = ["Nhận lệnh", "Sửa mã nguồn", "17 Gate 0-token", "Sandbox Test", "Merge main"]
+                labels = ["Nhận lệnh", "Agentic Code", "17 Gate & Sandbox", "PR Review", "Merge main"]
                 if status == "pending":
                     idx = 0
-                elif "merge" in ev_blob:
+                elif "merge" in ev_blob and "pre_merge" not in ev_blob:
                     idx = 4
-                elif any(k in ev_blob for k in ("sandbox", "flutter test", "pytest", "verify")):
+                elif any(k in ev_blob for k in ("pr review", "pr_review", "pr_owner", "pr_lead")):
                     idx = 3
-                elif any(k in ev_blob for k in ("micro_gate", "gate", "review")):
+                elif any(k in ev_blob for k in ("sandbox", "flutter test", "pytest", "verify", "micro_gate", "gate")):
                     idx = 2
                 else:
                     idx = 1 if (mod_files or status == "running") else 0
+            elif role == "BA":
+                labels = ["Nhận lệnh", "Soạn Requirement", "Phản biện PM", "Xuất hồ sơ"]
+                if status == "pending":
+                    idx = 0
+                elif any(k in ev_blob for k in ("approved", "artifact.created")):
+                    idx = 3
+                elif any(k in ev_blob for k in ("challenger", "review_ba", "phản biện")):
+                    idx = 2
+                else:
+                    idx = 1
+            elif role == "Architect":
+                labels = ["Nhận lệnh", "Thiết kế ADR/DAG", "Spec-Kit & Review", "Xuất hồ sơ"]
+                if status == "pending":
+                    idx = 0
+                elif any(k in ev_blob for k in ("approved", "gate.opened")):
+                    idx = 3
+                elif any(k in ev_blob for k in ("tech_review", "review_architect", "spec_analysis", "spec-kit")):
+                    idx = 2
+                else:
+                    idx = 1
             elif role == "QA":
                 labels = ["Khởi tạo QA", "Sandbox Test", "Web Preview", "Chấm điểm QA"]
                 if status == "pending":
@@ -646,14 +674,17 @@ def register_delivery_routes(
                 continue
             jid = j.get("id")
             tid = str(j.get("task_id") or "")
+            raw_tid = re.sub(r"^(?:CODE|BUGFIX)-", "", tid, flags=re.I)
             j_evs = [
                 e for e in events
                 if (e.get("payload_json") or {}).get("job_id") == jid
                 or (tid and tid in str(e.get("summary") or ""))
+                or (raw_tid and raw_tid != tid and raw_tid in str(e.get("summary") or ""))
             ]
             mod_files = _scan_worktree_files(tid) if j.get("role") == "Coding" else []
             steps, cur_label = _build_steps(j, mod_files, j_evs)
-            latest_ev = j_evs[-1] if j_evs else None
+            # store.list_events() returns newest-first (ORDER BY seq DESC), so index 0 is the latest event!
+            latest_ev = j_evs[0] if j_evs else None
             active_out.append(
                 {
                     "id": jid,

@@ -74,6 +74,44 @@ with db() as c:
     c.execute('CREATE TABLE IF NOT EXISTS worker_accounts (worker_id TEXT PRIMARY KEY, payload TEXT NOT NULL, checked REAL NOT NULL)')
     c.execute("CREATE TABLE IF NOT EXISTS worker_models (worker_id TEXT PRIMARY KEY, catalog TEXT NOT NULL DEFAULT '[]', fetched REAL, selected_model TEXT NOT NULL DEFAULT '')")
 
+
+async def _startup_refresh_worker_accounts():
+    """After Manager starts/restarts, gently re-sync /account for running workers so UI never falsely shows stale auth."""
+    await asyncio.sleep(3.0)
+    try:
+        with db() as c:
+            rows = [dict(r) for r in c.execute('SELECT * FROM workers')]
+    except Exception:
+        return
+    for r in rows:
+        wid = r.get('id') or ''
+        if not wid or sessions.get(wid, {}).get('active'):
+            continue
+        try:
+            obj = container(r)
+            if obj.status != 'running':
+                continue
+            resp = await _request_worker_serialized(wid, 'GET', f'http://{obj.name}:8090/account', timeout=25, max_409_retries=1)
+            if resp.status_code != 200:
+                continue
+            acc = normalize_account(resp.json())
+            with db() as c:
+                c.execute('INSERT OR REPLACE INTO worker_accounts VALUES (?,?,?)', (wid, json.dumps(acc, ensure_ascii=False), time.time()))
+                # Also sync worker status if account explicitly reports authenticated while DB still says untested/error
+                if acc.get('authenticated') and (r.get('status') in ('untested', 'error', '')):
+                    email = acc.get('email') or acc.get('plan') or 'Authenticated'
+                    c.execute(
+                        'UPDATE workers SET status=?, detail=?, checked=? WHERE id=?',
+                        ('ok', f'Đã xác thực ({email})', time.time(), wid),
+                    )
+        except Exception:
+            continue
+
+
+@app.on_event('startup')
+async def _on_manager_startup():
+    asyncio.create_task(_startup_refresh_worker_accounts())
+
 @app.middleware('http')
 async def origin_check(request: Request, call_next):
     from urllib.parse import urlsplit

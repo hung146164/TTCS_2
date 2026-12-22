@@ -22,6 +22,7 @@ const ARTIFACT_CATALOG = [
   { kind: 'adr', title: 'Architecture Decision (ADR)', stage: 'Giai đoạn 2', role: 'Architect' },
   { kind: 'api_contract', title: 'API / Interface Contract', stage: 'Giai đoạn 2', role: 'Architect' },
   { kind: 'task_contract', title: 'Task Contract · Wave DAG', stage: 'Giai đoạn 2', role: 'Architect' },
+  { kind: 'spec_analysis', title: 'Spec-Kit Analysis · Đối chiếu chéo', stage: 'Giai đoạn 2', role: 'System' },
   { kind: 'source_code', title: 'Source Code · Worktree Diff', stage: 'Giai đoạn 3', role: 'Coding' },
   { kind: 'test_result', title: 'Test Result · Kiểm thử thật', stage: 'Giai đoạn 4', role: 'QA' },
   { kind: 'bug_ticket', title: 'Bug Ticket · Phiếu lỗi', stage: 'Giai đoạn 4', role: 'QA' },

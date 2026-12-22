@@ -266,6 +266,77 @@ function renderTaskContractView(data) {
   `;
 }
 
+function renderSpecAnalysisView(data) {
+  const status = String(data.status || 'pass').toLowerCase();
+  const statusCls = status === 'pass' ? 'ok' : (status === 'warn' ? 'warn' : 'danger');
+  const score = data.score ?? 100;
+  const frTotal = Number(data.fr_total || 0);
+  const frUncovered = Array.isArray(data.fr_uncovered) ? data.fr_uncovered : [];
+  const frCovered = Math.max(0, frTotal - frUncovered.length);
+  const acTotal = Number(data.ac_total || 0);
+  const acCovered = Number(data.ac_covered_estimate || 0);
+  const crits = Array.isArray(data.critical_findings) ? data.critical_findings : [];
+  const warns = Array.isArray(data.warnings) ? data.warnings : [];
+  const lifeRisks = Array.isArray(data.lifecycle_risks) ? data.lifecycle_risks : [];
+  const constViol = Array.isArray(data.constitution_violations) ? data.constitution_violations : [];
+  const acMatrix = Array.isArray(data.ac_matrix) ? data.ac_matrix : [];
+
+  return `
+    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px">
+      <span class="tag ${statusCls}">Spec-Kit: ${esc(status.toUpperCase())} (${esc(score)}/100)</span>
+      ${data.preset ? `<span class="tag">Preset: ${esc(data.preset)}</span>` : ''}
+      <span class="tag ${frUncovered.length ? 'warn' : 'ok'}">FR phủ Task: ${frCovered}/${frTotal}</span>
+      <span class="tag">AC ước tính phủ: ${acCovered}/${acTotal}</span>
+      <span class="tag ${crits.length ? 'danger' : 'ok'}">${crits.length} lỗi chặn</span>
+      <span class="tag ${warns.length ? 'warn' : ''}">${warns.length} cảnh báo</span>
+    </div>
+    ${crits.length ? `
+      <div class="section-block" style="margin-top:0">
+        <h4>Lỗi chặn cần xử lý trước khi Code (${crits.length})</h4>
+        <div class="card-surface" style="padding:12px 14px;border-left:3px solid var(--danger)">
+          <ul style="margin:0;padding-left:16px;font-size:12.5px;color:var(--ink)">${crits.map((c) => `<li>${esc(c)}</li>`).join('')}</ul>
+        </div>
+      </div>` : ''}
+    ${warns.length ? `
+      <div class="section-block">
+        <h4>Cảnh báo nhất quán &amp; Hiến pháp Studio (${warns.length})</h4>
+        <div class="card-surface" style="padding:12px 14px;border-left:3px solid var(--warn)">
+          <ul style="margin:0;padding-left:16px;font-size:12.5px;color:var(--ink-secondary)">${warns.map((w) => `<li>${esc(w)}</li>`).join('')}</ul>
+        </div>
+      </div>` : ''}
+    ${(!crits.length && !warns.length) ? `
+      <div class="card-surface" style="padding:12px 14px;margin-bottom:14px;border-left:3px solid var(--ok);font-size:13px">
+        Spec ↔ ADR ↔ Interface Contract ↔ Task Plan nhất quán 100% và tuân thủ Hiến pháp Studio.
+      </div>` : ''}
+    ${(lifeRisks.length || constViol.length) ? `
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-bottom:16px">
+        <div class="card-surface" style="padding:12px 14px">
+          <div class="drawer-section-head"><h4>Rủi ro vòng đời (Lifecycle)</h4></div>
+          <ul style="margin:0;padding-left:16px;font-size:12.5px;color:var(--ink-secondary)">${lifeRisks.map((x) => `<li>${esc(x)}</li>`).join('') || '<li>Không phát hiện</li>'}</ul>
+        </div>
+        <div class="card-surface" style="padding:12px 14px">
+          <div class="drawer-section-head"><h4>Vi phạm Hiến pháp Studio</h4></div>
+          <ul style="margin:0;padding-left:16px;font-size:12.5px;color:var(--ink-secondary)">${constViol.map((x) => `<li>${esc(x)}</li>`).join('') || '<li>Tuân thủ đầy đủ</li>'}</ul>
+        </div>
+      </div>` : ''}
+    ${acMatrix.length ? `
+      <div class="section-block">
+        <h4>Bảng đối chiếu FR → Task (${acMatrix.length})</h4>
+        <table class="clean-table">
+          <thead><tr><th>FR</th><th>Số AC</th><th>Task đảm nhận</th><th>Trạng thái</th></tr></thead>
+          <tbody>${acMatrix.map((row) => `
+            <tr>
+              <td><code>${esc(row.fr_id || row.id || '')}</code></td>
+              <td>${esc(row.ac_count ?? 0)}</td>
+              <td><code>${esc((row.task_ids || []).join(', ') || 'Chưa gắn')}</code></td>
+              <td><span class="tag ${(row.covered !== false && (row.task_ids || []).length) ? 'ok' : 'warn'}">${(row.covered !== false && (row.task_ids || []).length) ? 'Đã phủ' : 'Thiếu task'}</span></td>
+            </tr>`).join('')}
+          </tbody>
+        </table>
+      </div>` : ''}
+  `;
+}
+
 function formatDevSummary(text) {
   const raw = String(text || '').trim();
   if (!raw) return '';
@@ -470,6 +541,7 @@ function renderTestResultView(data, projId) {
       <span class="tag ${sb.ok ? 'ok' : 'danger'}">Coding Tests: exit ${esc(sb.exit_code ?? 0)} (${esc(sb.duration_s ?? 0)}s)</span>
       <span class="tag ${adv.skipped ? '' : (adv.ok ? 'ok' : 'danger')}">QA Cấp 2 (Phản biện): ${adv.skipped ? 'SKIP' : (adv.ok ? 'PASS' : 'FAIL')}${adv.duration_s ? ` (${esc(adv.duration_s)}s)` : ''}</span>
       <span class="tag ${br.skipped ? '' : (br.ok ? 'ok' : 'danger')}">BrowserEnv (Playwright): ${br.skipped ? 'SKIP' : (br.ok ? 'PASS' : `${brIssues.length} lỗi`)}${br.pages_checked ? ` · ${br.pages_checked} trang` : ''}</span>
+      ${br.auto_login && br.auto_login.attempted ? `<span class="tag ${(br.auto_login.succeeded || br.auto_login.ok) ? 'ok' : 'warn'}">🔐 Auto-Login: ${(br.auto_login.succeeded || br.auto_login.ok) ? `PASS (${esc(br.auto_login.username || 'seed')})` : 'Chưa vào được'}</span>` : ''}
       ${vpMatrix ? `<span class="tag ${vpMatrix.total_issues === 0 ? 'ok' : 'warn'}">Ma trận Độ phân giải: ${esc(vpMatrix.viewports_passed)}/${esc(vpMatrix.viewports_checked)} PASS</span>` : ''}
       ${visScore != null ? `<span class="tag ${visScore >= 7 ? 'ok' : (visScore >= 6 ? 'warn' : 'danger')}">Visual/UX: ${esc(visScore)}/10</span>` : ''}
       <span class="tag">${esc(data.bug_count ?? 0)} Bug</span>
@@ -809,6 +881,7 @@ async function renderArtifacts() {
     else if (selectedArtifactKind === 'adr') body.innerHTML = renderAdrView(real.data_json || {});
     else if (selectedArtifactKind === 'api_contract') body.innerHTML = renderApiContractView(real.data_json || {});
     else if (selectedArtifactKind === 'task_contract') body.innerHTML = renderTaskContractView(real.data_json || {});
+    else if (selectedArtifactKind === 'spec_analysis') body.innerHTML = renderSpecAnalysisView(real.data_json || {});
     else if (selectedArtifactKind === 'source_code') body.innerHTML = renderSourceCodeView(real.data_json || {}, snapshot.project.id);
     else if (selectedArtifactKind === 'test_result') body.innerHTML = renderTestResultView(real.data_json || {}, snapshot.project.id);
     else if (selectedArtifactKind === 'bug_ticket') body.innerHTML = renderBugTicketView(real.data_json || {});

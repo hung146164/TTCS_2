@@ -615,7 +615,14 @@ class CoreStore:
             row = conn.execute(select(artifacts).where(artifacts.c.id == aid)).mappings().first()
             return self._ser_row(row)
 
-    def approve_artifact(self, project_id: str, kind: str) -> dict[str, Any] | None:
+    def approve_artifact(
+        self,
+        project_id: str,
+        kind: str,
+        *,
+        actor: str = "User",
+        auto_mode: str = "",
+    ) -> dict[str, Any] | None:
         now = utc_now()
         with self.engine.begin() as conn:
             row = conn.execute(
@@ -629,13 +636,19 @@ class CoreStore:
             conn.execute(
                 update(artifacts).where(artifacts.c.id == row["id"]).values(status="approved", approved_at=now)
             )
+            ev_role = "System" if auto_mode else (actor or "User")
+            summary = (
+                f"Hệ thống tự động duyệt hồ sơ {row['title']} (v{row['version']} · chế độ {auto_mode})"
+                if auto_mode
+                else f"Người dùng duyệt hồ sơ {row['title']} (v{row['version']})"
+            )
             self._append_event(
                 conn,
                 project_id,
-                "User",
+                ev_role,
                 "artifact.approved",
-                f"Người dùng duyệt hồ sơ {row['title']} (v{row['version']})",
-                {"kind": kind, "version": row["version"]},
+                summary,
+                {"kind": kind, "version": row["version"], "auto_mode": auto_mode or None},
             )
             updated = conn.execute(select(artifacts).where(artifacts.c.id == row["id"])).mappings().first()
             return self._ser_row(updated)
@@ -791,17 +804,21 @@ class CoreStore:
                 select(execution_jobs).where(execution_jobs.c.status == "running")
             ).mappings().all()
             for row in rows:
-                next_status = "pending" if row["attempt"] < row["max_attempts"] else "failed"
+                # Host/container restarts are infrastructure interruptions, NOT AI failures:
+                # refund the attempt counter so restarts never exhaust retry budget.
+                refunded_attempt = max(0, int(row["attempt"] or 1) - 1)
+                next_status = "pending"
                 conn.execute(
                     update(execution_jobs)
                     .where(execution_jobs.c.id == row["id"])
                     .values(
                         status=next_status,
+                        attempt=refunded_attempt,
                         lease_token=None,
                         lease_expires_at=None,
-                        started_at=None if next_status == "pending" else row["started_at"],
-                        finished_at=now if next_status == "failed" else None,
-                        last_error="Hệ thống vừa khởi động lại khi ticket đang chạy — tự động thu hồi.",
+                        started_at=None,
+                        finished_at=None,
+                        last_error="Hệ thống vừa khởi động lại khi ticket đang chạy — tự động xếp hàng lại (không trừ lượt thử).",
                     )
                 )
                 self._append_event(
@@ -878,9 +895,21 @@ class CoreStore:
             if self.is_postgres:
                 stmt = stmt.with_for_update(skip_locked=True)
             rows = conn.execute(stmt).mappings().all()
+            # Serialize PM jobs per project so PM-INTAKE and user PM-TURN never execute concurrently on the same project
+            running_pm_projects = {
+                r[0]
+                for r in conn.execute(
+                    select(execution_jobs.c.project_id).where(
+                        execution_jobs.c.status == "running",
+                        execution_jobs.c.role == "PM",
+                    )
+                ).all()
+            }
             row = None
             was_network_waiting = False
             for cand in rows:
+                if cand["role"] == "PM" and cand["project_id"] in running_pm_projects:
+                    continue
                 c_metrics = dict(cand["metrics_json"] or {})
                 wait_until = self._parse_iso_utc(c_metrics.get("network_wait_until"))
                 if wait_until is not None:
@@ -1097,6 +1126,18 @@ class CoreStore:
             rows = conn.execute(select(execution_jobs).where(execution_jobs.c.status == "running")).mappings().all()
             return [self._ser_row(r) for r in rows]
 
+    def set_job_runtime_info(self, job_id: str, *, worker_name: str = "", model_used: str = "") -> None:
+        """Record live executing worker/model right after claim so Live Flight Tracker never shows blank worker."""
+        patch: dict[str, Any] = {}
+        if worker_name:
+            patch["worker_name"] = worker_name[:200]
+        if model_used:
+            patch["model_used"] = model_used[:200]
+        if not patch:
+            return
+        with self.engine.begin() as conn:
+            conn.execute(update(execution_jobs).where(execution_jobs.c.id == job_id).values(**patch))
+
     def complete_job(
         self,
         job_id: str,
@@ -1115,6 +1156,17 @@ class CoreStore:
             row = conn.execute(select(execution_jobs).where(execution_jobs.c.id == job_id)).mappings().first()
             if not row:
                 return None
+            # Prefer true wall-clock duration (includes challenger/PR review rounds) while keeping llm_duration_s
+            started_dt = row.get("started_at")
+            if started_dt is not None:
+                if getattr(started_dt, "tzinfo", None) is None:
+                    started_dt = started_dt.replace(tzinfo=timezone.utc)
+                wall_s = round(max(0.0, (now - started_dt).total_seconds()), 1)
+                reported_s = float(clean_metrics.get("duration_s") or 0.0)
+                if wall_s > reported_s + 1.0:
+                    if reported_s > 0:
+                        clean_metrics.setdefault("llm_duration_s", reported_s)
+                    clean_metrics["duration_s"] = wall_s
             conds = [execution_jobs.c.id == job_id]
             if lease_token:
                 conds.extend([execution_jobs.c.status == "running", execution_jobs.c.lease_token == lease_token])

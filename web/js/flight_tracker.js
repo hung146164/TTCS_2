@@ -46,25 +46,44 @@
     }
   }
 
+  function shortModelLabel(model) {
+    const m = String(model || '').trim();
+    if (!m) return '';
+    return m.length > 26 ? `${m.slice(0, 24)}…` : m;
+  }
+
+  function syncPmComposerHint(activeJobs) {
+    const inp = $('#pmInput');
+    if (!inp || inp.disabled) return;
+    const pmRunning = (activeJobs || []).some((j) => j.role === 'PM' && j.status === 'running');
+    if (pmRunning) {
+      if (!inp.dataset.origPlaceholder) inp.dataset.origPlaceholder = inp.placeholder || '';
+      inp.placeholder = 'PM đang xử lý tin trước: tin nhắn mới sẽ xếp hàng tự động sau khi xong…';
+    } else if (inp.dataset.origPlaceholder) {
+      inp.placeholder = inp.dataset.origPlaceholder;
+    }
+  }
+
   function renderFlightTracker(data) {
     const bar = $('#flightTrackerBar');
     if (!bar) return;
     syncTopBarQuickActions(data);
 
     const active = data?.active_jobs || [];
+    syncPmComposerHint(active);
     if (!active.length) {
       const last = data?.last_completed;
       const lastHtml = last
         ? `<span class="ft-idle-dot ${last.status === 'completed' ? 'ok' : 'danger'}"></span>
-           <span>Gần nhất: <code>${esc(last.task_id || '')}</code> (${esc(last.role || '')}) — <strong>${last.status === 'completed' ? 'Hoàn tất' : 'Cần kiểm tra'}</strong></span>`
+           <span>Gần nhất: <code>${esc(last.task_id || '')}</code> (${esc(last.role || '')}): <strong>${last.status === 'completed' ? 'Hoàn tất' : 'Cần kiểm tra'}</strong></span>`
         : `<span class="ft-idle-dot ok"></span><span>Hệ thống sẵn sàng · Nhắn ngắn gọn cho PM để bắt đầu</span>`;
       bar.className = 'flight-tracker-bar is-idle';
       bar.innerHTML = `
         <div class="ft-idle-row">
           <div class="ft-idle-left">${lastHtml}</div>
           <div class="ft-idle-right">
-            <button type="button" class="ft-pill-btn" data-ft-jump="executive" title="17 bộ lọc kiểm tra mã nguồn tự động 0 tốn token — bấm xem Tổng quan Công ty">17 Gate 0-token</button>
-            <button type="button" class="ft-pill-btn" data-ft-jump="memory" title="Bộ nhớ kinh nghiệm công ty tự học sau mỗi dự án — bấm xem Bộ nhớ Công ty">Ratchet OS</button>
+            <button type="button" class="ft-pill-btn" data-ft-jump="executive" title="17 bộ lọc kiểm tra mã nguồn tự động 0 tốn token · bấm xem Tổng quan Công ty">17 Gate 0-token</button>
+            <button type="button" class="ft-pill-btn" data-ft-jump="memory" title="Bộ nhớ kinh nghiệm công ty tự học sau mỗi dự án · bấm xem Bộ nhớ Công ty">Ratchet OS</button>
           </div>
         </div>`;
       bar.querySelectorAll('[data-ft-jump]').forEach((b) => {
@@ -73,8 +92,10 @@
       return;
     }
 
-    const primary = active[0];
-    const extraCount = active.length - 1;
+    const sortedActive = [...active].sort((a, b) => (a.status === 'running' ? 0 : 1) - (b.status === 'running' ? 0 : 1));
+    const primary = sortedActive[0];
+    const extraJobs = sortedActive.slice(1, 4);
+    const hiddenCount = Math.max(0, sortedActive.length - 4);
     const stepsHtml = (primary.steps || []).map((st, i) => `
       <div class="ft-step ft-step-${esc(st.state)}">
         <span class="ft-step-dot">${st.state === 'done' ? '✓' : (i + 1)}</span>
@@ -96,6 +117,38 @@
       ? `<div class="ft-latest-line">↳ <code>${esc(fmtTime(ev.created_at))}</code> ${esc(ev.summary)}</div>`
       : '';
 
+    const primaryWorkerMeta = [
+      primary.worker_name ? esc(primary.worker_name) : '',
+      primary.model_used ? `<code>${esc(shortModelLabel(primary.model_used))}</code>` : '',
+    ].filter(Boolean).join(' · ');
+
+    const parallelHtml = extraJobs.length
+      ? `<div class="ft-parallel-list">
+          ${extraJobs.map((job) => {
+            const jFiles = job.modified_files || [];
+            const jWorker = [job.worker_name, shortModelLabel(job.model_used)].filter(Boolean).join(' · ');
+            const isRun = job.status === 'running';
+            return `
+              <div class="ft-slot-row ${isRun ? 'is-running' : 'is-pending'}">
+                <div class="ft-slot-left">
+                  <span class="${isRun ? 'ft-pulse ft-pulse-sm' : 'ft-idle-dot'}" aria-hidden="true"></span>
+                  <span class="ft-role-badge ${roleBadgeClass(job.role)}">${esc(job.role)}</span>
+                  <code class="ft-task-id">${esc(job.task_id)}</code>
+                  <span class="ft-slot-step">${esc(job.current_step || (isRun ? 'Đang chạy' : 'Đang chờ'))}</span>
+                  ${jWorker ? `<span class="ft-worker">· ${esc(jWorker)}</span>` : ''}
+                  ${jFiles.length ? `<span class="ft-file-chip">${jFiles.length} file</span>` : ''}
+                </div>
+                <div class="ft-slot-right">
+                  <span class="ft-timer ft-timer-sm">⏱ ${fmtDur(job.elapsed_seconds)}</span>
+                  <button class="btn sm" type="button" data-ft-log="${esc(job.id)}">Log</button>
+                  <button class="btn sm ghost-danger" type="button" data-ft-cancel="${esc(job.id)}">Hủy</button>
+                </div>
+              </div>`;
+          }).join('')}
+          ${hiddenCount > 0 ? `<div class="ft-slot-more">+${hiddenCount} ticket khác đang chờ trong hàng đợi</div>` : ''}
+        </div>`
+      : '';
+
     bar.className = 'flight-tracker-bar is-active';
     bar.innerHTML = `
       <div class="ft-active-head">
@@ -104,8 +157,8 @@
           <span class="ft-role-badge ${roleBadgeClass(primary.role)}">${esc(primary.role)}</span>
           <code class="ft-task-id">${esc(primary.task_id)}</code>
           <strong class="ft-step-now">${esc(primary.current_step || 'Đang chạy')}</strong>
-          ${primary.worker_name ? `<span class="ft-worker">· ${esc(primary.worker_name)}</span>` : ''}
-          ${extraCount > 0 ? `<span class="ft-more-jobs">+${extraCount} việc khác</span>` : ''}
+          ${primaryWorkerMeta ? `<span class="ft-worker">· ${primaryWorkerMeta}</span>` : ''}
+          ${sortedActive.length > 1 ? `<span class="ft-more-jobs">⚡ ${sortedActive.length} luồng đang mở</span>` : ''}
         </div>
         <div class="ft-active-actions">
           <span class="ft-timer" data-elapsed-since="${esc(primary.started_at || '')}">⏱ ${fmtDur(primary.elapsed_seconds)}</span>
@@ -115,7 +168,8 @@
       </div>
       <div class="ft-stepper" role="list">${stepsHtml}</div>
       ${filesHtml}
-      ${evHtml}`;
+      ${evHtml}
+      ${parallelHtml}`;
 
     bar.querySelectorAll('[data-ft-log]').forEach((btn) => {
       btn.onclick = () => {

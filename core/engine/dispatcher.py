@@ -136,6 +136,20 @@ class OrchestrationEngine(
         recovered = self.store.recover_stale_jobs()
         if recovered:
             logger.info("Recovered %d stale running job(s) on startup", recovered)
+            # Prune orphan worktrees left behind by interrupted containers so disk stays clean
+            try:
+                import shutil, subprocess
+                for proj in self.store.list_projects():
+                    ws = self.workspace_mgr.project_dir(proj["id"])
+                    wt_root = ws / ".worktrees"
+                    if wt_root.is_dir():
+                        for entry in wt_root.iterdir():
+                            if entry.is_dir():
+                                shutil.rmtree(entry, ignore_errors=True)
+                        if (ws / ".git").exists():
+                            subprocess.run(["git", "-C", str(ws), "worktree", "prune"], check=False, timeout=5, capture_output=True)
+            except Exception as exc:
+                logger.warning("Orphan worktree prune skipped: %s", exc)
         if self._task is None or self._task.done():
             self._stop = False
             self._task = asyncio.create_task(self._loop(), name="orchestrator-dispatcher")
@@ -270,6 +284,20 @@ class OrchestrationEngine(
         lease_token = job.get("lease_token")
         execution_id = str(job.get("execution_id") or "")
         self._active_job_ids.add(job_id)
+        # Immediately record the assigned worker/model so Live Flight Tracker displays live ownership from second 0
+        try:
+            resolve_fn = getattr(self.runner, "resolve_seat", None)
+            if callable(resolve_fn) and hasattr(self.store, "set_job_runtime_info"):
+                seat_hint = str((job.get("payload_json") or {}).get("dev_seat") or ("dev_1" if role == "Coding" else ""))
+                conn_obj, _ = resolve_fn(role, seat_hint) if seat_hint else resolve_fn(role)
+                if isinstance(conn_obj, dict):
+                    self.store.set_job_runtime_info(
+                        job_id,
+                        worker_name=str(conn_obj.get("name") or ""),
+                        model_used=str(conn_obj.get("model") or ""),
+                    )
+        except Exception:
+            pass
         current_task = asyncio.current_task()
         if current_task is not None:
             self._job_tasks[job_id] = current_task

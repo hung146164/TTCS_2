@@ -780,7 +780,7 @@ class PMBAStageMixin:
                 summary_lines.append(f"- `{q['id']}`: {q['question']}{hint}")
             actions.append("clarify_blocking_questions()")
         elif auto_gate1:
-            self.store.approve_artifact(project_id, "requirement")
+            self.store.approve_artifact(project_id, "requirement", auto_mode=mode)
             default_tech = proj["tech_constraints"] or "Python FastAPI + SQLite + Web UI nhẹ (chạy mượt trong Docker Sandbox)"
             self.store.update_project(project_id, stage=max(2, proj["stage"]), tech_constraints=default_tech)
             actions.append(f"gate.auto_approved(GATE-1, mode={mode})")

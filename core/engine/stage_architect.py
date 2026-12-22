@@ -510,11 +510,29 @@ class ArchitectStageMixin:
         if not self.store.verify_job_lease(job["id"], job.get("lease_token")):
             return
 
+        is_true_cross_ai = False
         if tech_review is not None:
+            def _detect_model_family(model_name: str, provider_name: str = "") -> str:
+                m = f"{model_name or ''} {provider_name or ''}".lower()
+                if any(k in m for k in ("gpt", "codex", "openai", "o1-", "o3-", "o4-")):
+                    return "openai"
+                if any(k in m for k in ("claude", "sonnet", "opus", "haiku", "anthropic")):
+                    return "anthropic"
+                if "gemini" in m or "google" in m:
+                    return "google"
+                if "deepseek" in m:
+                    return "deepseek"
+                if "qwen" in m:
+                    return "qwen"
+                return (provider_name or "").strip().lower()
+
+            author_fam = _detect_model_family(str(meta.get("model") or ""), str(meta.get("provider") or ""))
+            rev_fam = _detect_model_family(str(tech_rev_meta.get("model") or ""), str(tech_rev_meta.get("provider") or ""))
+            is_true_cross_ai = bool(author_fam and rev_fam and author_fam != rev_fam)
             blockers = [f for f in tech_review.findings if f.severity == "blocker"]
             rev_display_role = f"{rev_role}:{rev_seat}" if rev_seat else rev_role
             rev_label = f"{tech_rev_meta.get('connection_name') or rev_display_role} ({tech_rev_meta.get('model') or 'CLI'})"
-            cross_tag = "Cross-AI" if tech_rev_routing.get("cross_provider") else "Internal"
+            cross_tag = "Cross-AI" if is_true_cross_ai else "Independent Session"
             self.store.add_event(
                 project_id,
                 "Architect",
@@ -530,14 +548,15 @@ class ArchitectStageMixin:
                     "reviewer_connection": tech_rev_meta.get("connection_name", ""),
                     "reviewer_model": tech_rev_meta.get("model", ""),
                     "author_connection": meta.get("connection_name", ""),
-                    "cross_provider": bool(tech_rev_routing.get("cross_provider")),
+                    "author_model": meta.get("model", ""),
+                    "cross_provider": is_true_cross_ai,
                     "verdict": tech_review.verdict,
                     "blocker_count": len(blockers),
                     "findings": [f.model_dump(mode="json") for f in tech_review.findings],
                 },
             )
             actions.append(
-                f"tech_review.{tech_review.verdict}({rev_display_role},cross={bool(tech_rev_routing.get('cross_provider'))},blockers={len(blockers)})"
+                f"tech_review.{tech_review.verdict}({rev_display_role},cross={is_true_cross_ai},blockers={len(blockers)})"
             )
 
         tech_blockers = [f for f in (tech_review.findings if tech_review else []) if f.severity == "blocker"]
@@ -595,8 +614,8 @@ class ArchitectStageMixin:
             issues_md = "\n".join(f"- {it}" for it in combined_issues[:6])
             review_header = (
                 f"🔄 **Phản biện nội bộ Architect (vòng {next_round}/1"
-                + (" · Cross-AI Tech Review" if tech_blockers else "")
-                + ")** — chưa mở Cổng #2 vội vì phát hiện điểm cần siết chặt:"
+                + ((" · Cross-AI Tech Review" if is_true_cross_ai else " · Independent Tech Review") if tech_blockers else "")
+                + ")**: chưa mở Cổng #2 vội vì phát hiện điểm cần siết chặt:"
             )
             self.store.add_message(
                 project_id,
@@ -642,7 +661,7 @@ class ArchitectStageMixin:
 
         if auto_gate2:
             for k in ("adr", "api_contract", "task_contract"):
-                self.store.approve_artifact(project_id, k)
+                self.store.approve_artifact(project_id, k, auto_mode="autonomous")
             self.store.update_project(project_id, stage=3)
             repo_dir = self.workspace_mgr.ensure_repo(project_id, proj["name"])
             try:
@@ -670,7 +689,7 @@ class ArchitectStageMixin:
 
         tech_line = None
         if tech_review is not None:
-            tr_tag = "Cross-AI Tech Review" if tech_rev_routing.get("cross_provider") else "Principal Tech Review"
+            tr_tag = "Cross-AI Tech Review" if is_true_cross_ai else "Independent Tech Review"
             tr_who = tech_rev_meta.get("connection_name") or tech_rev_routing.get("reviewer_role") or "Reviewer"
             tech_line = f"🛡️ **{tr_tag} ({tr_who}):** {tech_review.summary_for_human}"
 

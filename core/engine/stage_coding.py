@@ -1509,7 +1509,7 @@ class CodingStageMixin:
             pr_review_summary: dict[str, Any] | None = None
             if pr_review_mode != "off" and hasattr(self.workspace_mgr, "get_diff_text_since"):
                 diff_txt, changed_app_lines = await asyncio.to_thread(
-                    self.workspace_mgr.get_diff_text_since, wt_dir, base_sha, max_chars=12000
+                    self.workspace_mgr.get_diff_text_since, wt_dir, base_sha, max_chars=28000
                 )
                 should_run_pr = bool(diff_txt.strip()) and (
                     pr_review_mode == "always" or changed_app_lines >= 25
@@ -1524,7 +1524,7 @@ class CodingStageMixin:
                     self._emit_progress(
                         project_id,
                         job,
-                        f"4.8/5 Cross-AI PR Review ({pr_rev_role}) đang soi diff ({changed_app_lines} dòng) trước khi merge vào main…",
+                        f"4.8/5 PR Review ({pr_rev_role}) đang soi diff ({changed_app_lines} dòng) trước khi merge vào main…",
                     )
                     pr_ctx = {
                         "task_id": task_id,
@@ -1553,12 +1553,32 @@ class CodingStageMixin:
                         acc_usage = _merge_usage(acc_usage, pr_meta.get("usage"))
                         llm_calls += int(pr_meta.get("llm_calls") or 1)
                         crit_findings = [f for f in pr_res.findings if f.severity == "critical"]
-                        cross_tag = "Cross-AI" if pr_routing.get("cross_provider") else "Peer"
+
+                        def _pr_model_family(model_name: str, provider_name: str = "") -> str:
+                            m = f"{model_name or ''} {provider_name or ''}".lower()
+                            if any(k in m for k in ("gpt", "codex", "openai", "o1-", "o3-", "o4-")):
+                                return "openai"
+                            if any(k in m for k in ("claude", "sonnet", "opus", "haiku", "anthropic")):
+                                return "anthropic"
+                            if "gemini" in m or "google" in m:
+                                return "google"
+                            if "deepseek" in m:
+                                return "deepseek"
+                            if "qwen" in m:
+                                return "qwen"
+                            return (provider_name or "").strip().lower()
+
+                        author_fam = _pr_model_family(str(meta.get("model") or ""), str(meta.get("provider") or ""))
+                        rev_fam = _pr_model_family(str(pr_meta.get("model") or ""), str(pr_meta.get("provider") or ""))
+                        is_true_cross_pr = bool(author_fam and rev_fam and author_fam != rev_fam)
+                        cross_tag = "Cross-AI" if is_true_cross_pr else "Independent Session"
                         pr_review_summary = {
                             "verdict": pr_res.verdict,
                             "reviewer_role": pr_rev_role,
                             "reviewer_connection": pr_meta.get("connection_name", ""),
-                            "cross_provider": bool(pr_routing.get("cross_provider")),
+                            "reviewer_model": pr_meta.get("model", ""),
+                            "author_model": meta.get("model", ""),
+                            "cross_provider": is_true_cross_pr,
                             "critical_count": len(crit_findings),
                             "warning_count": len(pr_res.findings) - len(crit_findings),
                             "summary": pr_res.summary,
@@ -1679,7 +1699,7 @@ class CodingStageMixin:
                                 for f in crit_findings[:5]
                             )
                             pr_fix_note = (
-                                f"Cross-AI PR Reviewer phát hiện {len(crit_findings)} lỗi CRITICAL trong `git diff` trước khi merge:\n"
+                                f"{cross_tag} PR Reviewer phát hiện {len(crit_findings)} lỗi CRITICAL trong `git diff` trước khi merge:\n"
                                 f"{pr_fix_bullets}\n"
                                 + (f"\nChỉ thị chốt hạ từ Coding:lead: {lead_override_directive}\n" if lead_override_directive else "")
                                 + "\nHãy vá dứt điểm đúng các lỗi CRITICAL trên và chạy lại lệnh verify để PASS 100%!"

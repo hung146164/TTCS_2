@@ -404,6 +404,7 @@ class DockerSandboxRunner:
         start_command: str = "",
         routes_to_audit: list[str] | None = None,
         browser_checks: list[dict[str, Any]] | None = None,
+        login_credentials: list[dict[str, str]] | None = None,
         mobile_viewport: bool = False,
         timeout_seconds: int = 120,
     ) -> dict[str, Any]:
@@ -413,6 +414,7 @@ class DockerSandboxRunner:
             "start_command": start_command,
             "routes_to_audit": list(routes_to_audit or []),
             "browser_checks": list(browser_checks or []),
+            "login_credentials": list(login_credentials or []),
             "mobile_viewport": bool(mobile_viewport),
             "evidence_dir": f"/workspaces/{safe_pid}/.qa_evidence",
         }

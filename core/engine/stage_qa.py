@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import re
 import time
 from typing import Any
 
@@ -365,21 +366,37 @@ class QAStageMixin:
                     if rr.startswith("/") and rr not in audit_routes:
                         audit_routes.append(rr)
             browser_checks = [c.model_dump(mode="json") for c in (adv_plan.browser_checks if adv_plan else [])]
+            # Extract seed login credentials from project description / requirement so Playwright can test protected routes
+            seed_creds: list[dict[str, str]] = []
+            cred_blob = f"{proj.get('description') or ''}\n{json.dumps(req_data, ensure_ascii=False)[:4000]}"
+            for m_cred in re.finditer(r"`?([a-zA-Z0-9_.@-]{3,32})\s*/\s*([a-zA-Z0-9_!@#$%^&*.-]{4,32})`?", cred_blob):
+                u_cand, p_cand = m_cred.group(1), m_cred.group(2)
+                if "/" in u_cand or u_cand.lower() in ("http", "https", "api", "get", "post", "put", "delete", "utf-8", "json", "text", "web", "app"):
+                    continue
+                if any(ch.isdigit() for ch in p_cand) or u_cand.lower() in ("admin", "user", "staff", "giaovu", "teacher", "demo", "manager"):
+                    if not any(c["username"] == u_cand for c in seed_creds):
+                        seed_creds.append({"username": u_cand, "password": p_cand})
             self._emit_progress(
                 project_id,
                 job,
                 f"3/4 BrowserEnv Playwright (Chromium --network none): kiểm thử {len(audit_routes)} trang & chụp bằng chứng…",
             )
             try:
+                sig_bqa = inspect.signature(self.sandbox.run_browser_qa)
+                bqa_kw: dict[str, Any] = {
+                    "project_id": project_id,
+                    "workdir_rel": safe_pid,
+                    "start_command": eff_start_cmd,
+                    "routes_to_audit": audit_routes,
+                    "browser_checks": browser_checks,
+                    "mobile_viewport": is_flutter,
+                    "timeout_seconds": 120,
+                }
+                if "login_credentials" in sig_bqa.parameters:
+                    bqa_kw["login_credentials"] = seed_creds[:4]
                 browser_qa_run = await asyncio.to_thread(
                     self.sandbox.run_browser_qa,
-                    project_id=project_id,
-                    workdir_rel=safe_pid,
-                    start_command=eff_start_cmd,
-                    routes_to_audit=audit_routes,
-                    browser_checks=browser_checks,
-                    mobile_viewport=is_flutter,
-                    timeout_seconds=120,
+                    **bqa_kw,
                 )
                 inter_rep = browser_qa_run.get("interactions") or {}
                 inter_run = int(inter_rep.get("flows_run") or 0)
@@ -759,25 +776,26 @@ class QAStageMixin:
                         "affected_files": [],
                     }
                 ]
-            saved_bugs = self.store.save_artifact(
-                project_id,
-                kind="bug_ticket",
-                title="Bug Ticket · Phiếu lỗi",
-                stage_label="Giai đoạn 4",
-                owner_role="QA",
-                status="in_review",
-                data={
-                    "bugs": bugs_data,
-                    "qa_summary": qa_res.summary,
-                    "sandbox_logs": sandbox_res["logs"][-4000:],
-                    "adversarial_logs": str(adversarial_run.get("logs") or "")[-3000:],
-                    "browser_issues": browser_qa_run.get("issues") or [],
-                },
-                diagrams=[],
-                validation={"open_bugs": len(bugs_data)},
-                created_by=creator,
-            )
-            actions.append(f"artifact.created(bug_ticket@v{saved_bugs['version']})")
+            if bugs_data:
+                saved_bugs = self.store.save_artifact(
+                    project_id,
+                    kind="bug_ticket",
+                    title="Bug Ticket · Phiếu lỗi",
+                    stage_label="Giai đoạn 4",
+                    owner_role="QA",
+                    status="in_review",
+                    data={
+                        "bugs": bugs_data,
+                        "qa_summary": qa_res.summary,
+                        "sandbox_logs": sandbox_res["logs"][-4000:],
+                        "adversarial_logs": str(adversarial_run.get("logs") or "")[-3000:],
+                        "browser_issues": browser_qa_run.get("issues") or [],
+                    },
+                    diagrams=[],
+                    validation={"open_bugs": len(bugs_data)},
+                    created_by=creator,
+                )
+                actions.append(f"artifact.created(bug_ticket@v{saved_bugs['version']})")
 
         self.store.update_project(project_id, stage=max(4, proj["stage"]))
         mode = proj.get("oversight_mode", "steer")
@@ -786,7 +804,7 @@ class QAStageMixin:
 
         gate3_note = ""
         if effective_passed and mode in ("semi_auto", "autonomous"):
-            self.store.approve_artifact(project_id, "test_result")
+            self.store.approve_artifact(project_id, "test_result", auto_mode=mode)
             self.store.update_project(project_id, stage=5)
             actions.append(f"gate.auto_approved(GATE-3, mode={mode})")
             if not self.store.has_active_job(project_id, "Deploy"):

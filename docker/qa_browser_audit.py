@@ -295,6 +295,68 @@ def run_audit(config: dict[str, Any]) -> dict[str, Any]:
                 if r.startswith("/") and r not in queue:
                     queue.append(r)
 
+            # Auto-Login helper for auth-protected web apps (CRM/LMS/Admin dashboards)
+            auto_login_report: dict[str, Any] = {"attempted": False, "ok": False, "succeeded": False, "username": ""}
+            raw_creds = list(config.get("login_credentials") or [])
+            default_fallbacks = [
+                {"username": "admin", "password": "admin123"},
+                {"username": "admin@example.com", "password": "admin123"},
+                {"username": "demo", "password": "demo123"},
+            ]
+            for fb in default_fallbacks:
+                if not any(str(c.get("username")) == fb["username"] for c in raw_creds if isinstance(c, dict)):
+                    raw_creds.append(fb)
+
+            if not is_mobile:
+                try:
+                    page.goto(base_url + "/", wait_until="networkidle", timeout=12000)
+                except Exception:
+                    try:
+                        page.goto(base_url + "/", wait_until="domcontentloaded", timeout=8000)
+                    except Exception:
+                        pass
+                landed_path = (urllib.parse.urlsplit(page.url).path or "/").lower()
+                has_pw_input = page.locator('input[type="password"]').count() > 0
+                if has_pw_input and (any(k in landed_path for k in ("login", "signin", "auth")) or page.locator('input[type="text"], input[type="email"], input[name*="user"]').count() > 0):
+                    auto_login_report["attempted"] = True
+                    try:
+                        if evidence_dir:
+                            page.screenshot(path=str(evidence_dir / "00_login.png"))
+                    except Exception:
+                        pass
+                    for cred in raw_creds[:5]:
+                        if not isinstance(cred, dict):
+                            continue
+                        u_val = str(cred.get("username") or "").strip()
+                        p_val = str(cred.get("password") or "").strip()
+                        if not u_val or not p_val:
+                            continue
+                        try:
+                            u_loc = page.locator('input[name="username"], input[name="email"], input[type="email"], input[type="text"], #username').first
+                            p_loc = page.locator('input[type="password"], input[name="password"], #password').first
+                            sub_loc = page.locator('button[type="submit"], input[type="submit"], button:has-text("Đăng nhập"), button:has-text("Login"), button:has-text("Sign in")').first
+                            if u_loc.is_visible() and p_loc.is_visible() and sub_loc.is_visible():
+                                u_loc.fill(u_val)
+                                p_loc.fill(p_val)
+                                sub_loc.click()
+                                try:
+                                    page.wait_for_url(lambda u: "login" not in u.lower() and "signin" not in u.lower(), timeout=5000)
+                                except Exception:
+                                    pass
+                                try:
+                                    page.wait_for_load_state("networkidle", timeout=5000)
+                                except Exception:
+                                    page.wait_for_timeout(1200)
+                                after_path = (urllib.parse.urlsplit(page.url).path or "/").lower()
+                                still_pw = page.locator('input[type="password"]').count() > 0 and any(k in after_path for k in ("login", "signin"))
+                                if not still_pw:
+                                    auto_login_report.update(ok=True, succeeded=True, username=u_val, landed=after_path)
+                                    # Clear expected 401/login transition noise recorded before auth succeeded
+                                    failed_requests[:] = [r for r in failed_requests if int(r.get("status") or 0) != 401]
+                                    break
+                        except Exception:
+                            continue
+
             visited: set[str] = set()
             max_pages = 12
 
@@ -621,6 +683,7 @@ def run_audit(config: dict[str, Any]) -> dict[str, Any]:
         "issues": unique_issues,
         "pages": pages_report,
         "screenshots": screenshots,
+        "auto_login": auto_login_report,
         "interactions": interactions_report,
         "viewport_matrix": viewport_matrix_report,
         "console_errors": console_errors[:20],
