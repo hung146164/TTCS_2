@@ -796,7 +796,7 @@ async def run_agentic_task(body: RunAgenticTask):
                     args.extend([use_sid, '-'])
                 else:
                     args = [
-                        'codex', 'exec', '--json', '--full-auto', '--skip-git-repo-check',
+                        'codex', 'exec', '--json', '--approve-for-me', '--skip-git-repo-check',
                         '--sandbox', 'workspace-write', '-C', str(target_dir),
                         '-o', output_file,
                     ]

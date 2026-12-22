@@ -197,8 +197,10 @@ class PMBAStageMixin:
         new_pm_sid = str(meta.get("session_id") or "").strip()
         new_pm_wid = str(meta.get("worker_id") or "").strip()
         if new_pm_sid and (new_pm_sid != pm_sid or new_pm_wid != pm_wid):
-            policy_cur["pm_session"] = {"session_id": new_pm_sid, "worker_id": new_pm_wid}
-            self.store.update_project(project_id, policy_json=policy_cur)
+            fresh_proj = self.store.get_project(project_id) or proj
+            fresh_pol = dict(fresh_proj.get("policy_json") or policy_cur)
+            fresh_pol["pm_session"] = {"session_id": new_pm_sid, "worker_id": new_pm_wid}
+            self.store.update_project(project_id, policy_json=fresh_pol)
 
         actions = [f"{meta['connection_name']} · {meta['model']} · {elapsed}s", f"pm.intent={pm_result.intent}"]
         if meta.get("resumed"):
@@ -401,8 +403,10 @@ class PMBAStageMixin:
         new_sid = str(r_meta.get("session_id") or "").strip()
         new_wid = str(r_meta.get("worker_id") or "").strip()
         if new_sid and (new_sid != pm_sid or new_wid != pm_wid):
-            policy_cur["pm_session"] = {"session_id": new_sid, "worker_id": new_wid}
-            self.store.update_project(project_id, policy_json=policy_cur)
+            fresh_proj = self.store.get_project(project_id) or proj
+            fresh_pol = dict(fresh_proj.get("policy_json") or policy_cur)
+            fresh_pol["pm_session"] = {"session_id": new_sid, "worker_id": new_wid}
+            self.store.update_project(project_id, policy_json=fresh_pol)
         # Hard-enforce max 2 debate rounds even if LLM says revise at round >= 2
         if not can_revise and review_res.verdict == "revise":
             review_res = PMReviewEnvelope(

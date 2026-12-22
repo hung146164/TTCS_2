@@ -553,7 +553,11 @@ class CodingStageMixin:
                             [],
                             f"chore(plugins): vendor {', '.join(v['id'] for v in vendored)}",
                         )
-                if stack_spec.supports_flutter and (repo_dir / "packages").is_dir():
+        # Always exclude vendored `packages/**` from root `flutter analyze` regardless of plugin order or policy race
+        if stack_spec.supports_flutter:
+            async with self._git_lock(project_id):
+                repo_dir = await asyncio.to_thread(self.workspace_mgr.ensure_repo, project_id, proj["name"])
+                if (repo_dir / "packages").is_dir():
                     patched_ao = await asyncio.to_thread(ensure_flutter_analysis_excludes_packages, repo_dir)
                     if patched_ao:
                         await asyncio.to_thread(
