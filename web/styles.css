@@ -2533,10 +2533,55 @@ dialog.wide { max-width: min(94vw, 960px); }
 }
 [data-theme="dark"] .nav-list-primary .nav-item.active svg { stroke: var(--brand); }
 [data-theme="dark"] .msg-avatar.pm { background: #2dd4bf; color: #042f2e; }
+[data-theme="dark"] .msg-block.user .msg-text,
 [data-theme="dark"] .msg-block.user .msg-body {
   background: #1d2430;
   border-color: #2e3748;
   color: var(--ink);
+}
+[data-theme="dark"] .msg-block.user .msg-text code {
+  background: #0f141c;
+  border-color: #2e3748;
+  color: #5eead4;
+}
+.stage-review-banner {
+  padding: 12px 14px;
+  margin-bottom: 16px;
+  border-left: 3px solid #bf4520;
+  background: #fffaf8;
+}
+.blueprint-head {
+  padding: 9px 12px;
+  background: var(--surface-subtle);
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+.blueprint-zone {
+  padding: 6px 8px;
+  border: 1px dashed var(--border-strong);
+  border-radius: 6px;
+  background: var(--canvas);
+  font-size: 11.5px;
+  color: var(--ink);
+}
+.blueprint-action-tag {
+  font-size: 11px;
+  background: #fff5f2;
+  color: #9a3412;
+  border: 1px solid #fed7aa;
+}
+[data-theme="dark"] .stage-review-banner {
+  background: rgba(191, 69, 32, 0.12);
+  border-left-color: #fb923c;
+  color: var(--ink);
+}
+[data-theme="dark"] .blueprint-action-tag {
+  background: rgba(251, 146, 60, 0.16);
+  color: #fdba74;
+  border-color: rgba(251, 146, 60, 0.35);
 }
 [data-theme="dark"] .composer-box {
   background: var(--surface);

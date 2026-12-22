@@ -16,7 +16,7 @@ function renderScreenBlueprintsSection(screens) {
           const nexts = sc.next_screens || [];
           return `
             <div class="card-surface" style="padding:0;overflow:hidden;border:1px solid var(--border);display:flex;flex-direction:column">
-              <div style="padding:9px 12px;background:#f8f8f6;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;align-items:center;gap:8px">
+              <div class="blueprint-head">
                 <strong style="font-size:12.5px">${esc(sc.id || 'SCR')} · ${esc(sc.name || '')}</strong>
                 ${(sc.requirement_ids || []).length ? `<code style="font-size:10.5px">${esc(sc.requirement_ids.join(', '))}</code>` : ''}
               </div>
@@ -25,13 +25,13 @@ function renderScreenBlueprintsSection(screens) {
                 ${zones.length ? `
                   <div style="display:flex;flex-direction:column;gap:5px">
                     ${zones.map((z, idx) => `
-                      <div style="padding:6px 8px;border:1px dashed #cbd5e1;border-radius:6px;background:#fcfcfb;font-size:11.5px;color:var(--ink)">
+                      <div class="blueprint-zone">
                         <span class="muted" style="font-family:var(--font-mono);font-size:10px;margin-right:4px">Z${idx + 1}</span>${esc(z)}
                       </div>`).join('')}
                   </div>` : ''}
                 ${acts.length ? `
                   <div style="display:flex;flex-wrap:wrap;gap:5px;margin-top:2px">
-                    ${acts.map((a) => `<span class="tag" style="font-size:11px;background:#fff5f2;color:#9a3412;border:1px solid #fed7aa">▶ ${esc(a)}</span>`).join('')}
+                    ${acts.map((a) => `<span class="tag blueprint-action-tag">▶ ${esc(a)}</span>`).join('')}
                   </div>` : ''}
                 ${nexts.length ? `<div class="muted" style="font-size:11px;margin-top:auto;padding-top:6px;border-top:1px solid var(--border)">Điều hướng → <code>${esc(nexts.join(' · '))}</code></div>` : ''}
               </div>
@@ -58,8 +58,8 @@ function renderStageReviewBanner(kind) {
   if (!matched.length) return '';
   const recent = matched.slice(0, 4);
   return `
-    <div class="card-surface" style="padding:12px 14px;margin-bottom:16px;border-left:3px solid #bf4520;background:#fffaf8">
-      <div style="font-weight:600;font-size:12.5px;margin-bottom:6px">🛡️ Nhật ký Kiểm duyệt chéo (${recent.length} bước gần nhất)</div>
+    <div class="card-surface stage-review-banner">
+      <div style="font-weight:600;font-size:12.5px;margin-bottom:6px;color:var(--ink)">🛡️ Nhật ký Kiểm duyệt chéo (${recent.length} bước gần nhất)</div>
       <div style="display:flex;flex-direction:column;gap:5px;font-size:12px;color:var(--ink-secondary)">
         ${recent.map((e) => {
           const isPass = e.event_type.endsWith('passed') || e.event_type.endsWith('confirmed');

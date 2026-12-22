@@ -96,6 +96,44 @@ DOM_AUDIT_JS = r"""(label) => {
     }
   }
 
+  // 7. Automated Dark/Light readability contrast guard (catches white-on-white or dark-on-dark regressions)
+  const parseRgba = (c) => {
+    const m = String(c || '').match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([0-9.]+))?\)/);
+    if (!m) return null;
+    return { r: +m[1], g: +m[2], b: +m[3], a: m[4] === undefined ? 1 : +m[4] };
+  };
+  const relLum = (c) => {
+    const f = (v) => { const s = v / 255; return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4); };
+    return 0.2126 * f(c.r) + 0.7152 * f(c.g) + 0.0722 * f(c.b);
+  };
+  const effectiveBg = (el) => {
+    let cur = el;
+    while (cur && cur.nodeType === 1) {
+      const bg = parseRgba(getComputedStyle(cur).backgroundColor);
+      if (bg && bg.a > 0.25) return bg;
+      cur = cur.parentElement;
+    }
+    return document.documentElement.dataset.theme === 'dark' ? { r: 11, g: 13, b: 16, a: 1 } : { r: 255, g: 255, b: 255, a: 1 };
+  };
+  const contrastTargets = scope.querySelectorAll('.msg-block.user .msg-text, .stage-review-banner, .blueprint-head, .blueprint-zone, .decision-card h3, .card-surface > strong');
+  for (const el of contrastTargets) {
+    const r = el.getBoundingClientRect();
+    if (r.width === 0 || r.height === 0) continue;
+    const fg = parseRgba(getComputedStyle(el).color);
+    const bg = effectiveBg(el);
+    if (!fg || !bg) continue;
+    const l1 = Math.max(relLum(fg), relLum(bg));
+    const l2 = Math.min(relLum(fg), relLum(bg));
+    const ratio = (l1 + 0.05) / (l2 + 0.05);
+    if (ratio < 3.0) {
+      issues.push({
+        kind: 'low_text_contrast',
+        selector: el.className ? `.${String(el.className).trim().split(/\s+/)[0]}` : el.tagName,
+        detail: `contrast=${ratio.toFixed(2)} (<3.0) fg=rgb(${fg.r},${fg.g},${fg.b}) on bg=rgb(${bg.r},${bg.g},${bg.b})`,
+      });
+    }
+  }
+
   return { label, issue_count: issues.length, issues };
 }"""
 
@@ -165,6 +203,12 @@ def run_audit() -> int:
                     art_btn.click()
                     page.wait_for_timeout(450)
                     check(f"artifact_{art_kind}")
+                    if art_kind in ("requirement", "adr") and page.locator('#themeSegmented [data-theme-set="dark"]').is_visible():
+                        page.locator('#themeSegmented [data-theme-set="dark"]').click()
+                        page.wait_for_timeout(150)
+                        check(f"artifact_{art_kind}_dark")
+                        page.locator('#themeSegmented [data-theme-set="light"]').click()
+                        page.wait_for_timeout(120)
 
             # Also check App_ln_v3 artifacts on desktop viewport (where real sequence diagrams live!)
             if vp_name == "desktop_1280":
