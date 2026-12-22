@@ -4,6 +4,29 @@
  * LoadedBy: web/index.html (2/6)
  */
 /* ==================== TAB 1: WORKSPACE & PM ==================== */
+function formatReadableInline(text) {
+  return esc(text || '').replace(/`([^`]+)`/g, '<code>$1</code>');
+}
+
+function renderReadableQaSummary(rawText) {
+  const txt = String(rawText || 'Phòng QA đã chạy kiểm thử thật trong Docker Sandbox.').trim();
+  if (txt.length <= 240) {
+    return `<p>${formatReadableInline(txt)}</p>`;
+  }
+  // Split into clean readable sentences so long QA verdicts never render as a dense 12-line brick
+  const parts = txt.split(/(?<=[.!?])\s+(?=[A-ZĐÀ-Ỹ0-9])/).filter(Boolean);
+  const verdictLine = parts.length > 1 ? parts[parts.length - 1] : txt.slice(0, 180) + '…';
+  const detailLines = parts.length > 1 ? parts.slice(0, -1) : [txt];
+  return `
+    <div class="qa-verdict-lead">${formatReadableInline(verdictLine)}</div>
+    <details class="qa-summary-details">
+      <summary>▾ Xem chi tiết báo cáo QA (${detailLines.length} ý)</summary>
+      <ul class="qa-summary-list">
+        ${detailLines.map((line) => `<li>${formatReadableInline(line)}</li>`).join('')}
+      </ul>
+    </details>`;
+}
+
 function renderStageBar() {
   const stage = snapshot ? snapshot.project.stage : 0;
   $('#stageBar').innerHTML = STAGES.map((s) => {
@@ -261,14 +284,14 @@ function renderDecisionCards() {
             <span class="tag ${passed ? 'ok' : 'warn'}">${passed ? 'QA PASS' : `${bugCount || 1} lỗi cần xem`}</span>
           </div>
         </div>
-        <p>${esc(testArt.data_json?.summary || 'Phòng QA đã chạy kiểm thử thật trong Docker Sandbox.')}</p>
+        ${renderReadableQaSummary(testArt.data_json?.summary)}
         ${uatList.length ? `
           <div style="margin:8px 0 12px;padding:10px 12px;border-radius:8px;background:var(--surface-2);border:1px solid var(--border)">
             <div style="font-size:12px;font-weight:600;margin-bottom:6px">Phiếu Nghiệm Thu Con Người · 2 phút (Tầng T3 — phần máy không tự test được):</div>
             ${uatList.map((u) => `
               <label style="display:flex;gap:8px;align-items:flex-start;font-size:12.5px;margin:4px 0;cursor:pointer">
                 <input type="checkbox" style="margin-top:3px">
-                <span><strong>[${esc(u.fr_id || 'UAT')}]</strong> ${esc(u.check || '')}</span>
+                <span><strong>[${esc(u.fr_id || 'UAT')}]</strong> ${formatReadableInline(u.check || '')}</span>
               </label>`).join('')}
           </div>` : ''}
         <div class="decision-actions">
@@ -360,7 +383,20 @@ function renderWorkspace(opts = {}) {
   $('#wsProjectName').textContent = proj.name;
   $('#wsStageMeta').textContent = `Giai đoạn ${proj.stage} · ${st.label} · ${st.gate}`;
   $('#projectTypeBadge').textContent = proj.product_type;
-  $('#projectDesc').textContent = proj.description;
+  const descEl = $('#projectDesc');
+  const descToggle = $('#projectDescToggle');
+  const rawDesc = String(proj.description || '').trim();
+  descEl.innerHTML = formatReadableInline(rawDesc || 'Chưa có mô tả dự án.');
+  const isLongDesc = rawDesc.length > 210;
+  descEl.classList.toggle('is-clamped', isLongDesc);
+  if (descToggle) {
+    descToggle.hidden = !isLongDesc;
+    descToggle.textContent = 'Xem đầy đủ ▾';
+    descToggle.onclick = () => {
+      const clamped = descEl.classList.toggle('is-clamped');
+      descToggle.textContent = clamped ? 'Xem đầy đủ ▾' : 'Thu gọn ▴';
+    };
+  }
   $('#projectWorkspace').textContent = proj.workspace_path || '—';
   $('#projectVerify').textContent = proj.verify_command || 'Chưa cấu hình';
   syncGovernanceControls(proj);

@@ -62,7 +62,9 @@ const busyConnections = new Set();
 let removingId = null;
 let removingBusy = false;
 
-if (window.mermaid) {
+function initMermaidTheme() {
+  if (!window.mermaid) return;
+  const isDark = document.documentElement.dataset.theme === 'dark';
   mermaid.initialize({
     startOnLoad: false,
     suppressErrorRendering: true,
@@ -70,20 +72,75 @@ if (window.mermaid) {
     theme: 'base',
     flowchart: { curve: 'basis', nodeSpacing: 42, rankSpacing: 52, padding: 14, useMaxWidth: true },
     sequence: { actorMargin: 48, messageMargin: 34, boxMargin: 10, useMaxWidth: true },
-    themeVariables: {
-      background: '#ffffff',
-      primaryColor: '#f8f8f6',
-      primaryBorderColor: '#2d3142',
-      primaryTextColor: '#1f2430',
-      lineColor: '#5c6478',
-      secondaryColor: '#fff5f2',
-      secondaryBorderColor: '#bf4520',
-      tertiaryColor: '#f3f4f6',
-      clusterBkg: '#fafaf8',
-      clusterBorder: '#cbd5e1',
-      edgeLabelBackground: '#ffffff',
-      fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif',
-      fontSize: '12.5px'
+    themeVariables: isDark
+      ? {
+          background: '#151921',
+          primaryColor: '#1b202a',
+          primaryBorderColor: '#4b5563',
+          primaryTextColor: '#f3f4f6',
+          lineColor: '#94a3b8',
+          secondaryColor: '#132a29',
+          secondaryBorderColor: '#2dd4bf',
+          tertiaryColor: '#1f2633',
+          clusterBkg: '#11151c',
+          clusterBorder: '#374051',
+          edgeLabelBackground: '#151921',
+          actorBkg: '#1b202a',
+          actorBorder: '#4b5563',
+          actorTextColor: '#f3f4f6',
+          signalColor: '#cbd5e1',
+          signalTextColor: '#f3f4f6',
+          labelBoxBkgColor: '#1b202a',
+          labelBoxBorderColor: '#374051',
+          labelTextColor: '#e5e7eb',
+          fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif',
+          fontSize: '12.5px',
+        }
+      : {
+          background: '#ffffff',
+          primaryColor: '#f8f8f6',
+          primaryBorderColor: '#2d3142',
+          primaryTextColor: '#1f2430',
+          lineColor: '#5c6478',
+          secondaryColor: '#fff5f2',
+          secondaryBorderColor: '#bf4520',
+          tertiaryColor: '#f3f4f6',
+          clusterBkg: '#fafaf8',
+          clusterBorder: '#cbd5e1',
+          edgeLabelBackground: '#ffffff',
+          fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif',
+          fontSize: '12.5px',
+        },
+  });
+}
+
+function applyThemePreference(pref, rerenderDiagrams = false) {
+  const clean = ['system', 'light', 'dark'].includes(pref) ? pref : 'system';
+  const prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+  const resolved = clean === 'system' ? (prefersDark ? 'dark' : 'light') : clean;
+  document.documentElement.dataset.themePref = clean;
+  document.documentElement.dataset.theme = resolved;
+  try { localStorage.setItem('ai_orch_theme', clean); } catch (_) {}
+  $$('#themeSegmented [data-theme-set]').forEach((btn) => {
+    const active = btn.dataset.themeSet === clean;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-pressed', String(active));
+  });
+  initMermaidTheme();
+  if (rerenderDiagrams && activeTab === 'artifacts' && typeof renderArtifacts === 'function') {
+    renderArtifacts();
+  }
+}
+
+initMermaidTheme();
+applyThemePreference(localStorage.getItem('ai_orch_theme') || 'system', false);
+$$('#themeSegmented [data-theme-set]').forEach((btn) => {
+  btn.addEventListener('click', () => applyThemePreference(btn.dataset.themeSet, true));
+});
+if (window.matchMedia) {
+  window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
+    if ((localStorage.getItem('ai_orch_theme') || 'system') === 'system') {
+      applyThemePreference('system', true);
     }
   });
 }

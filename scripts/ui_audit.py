@@ -120,8 +120,18 @@ def run_audit() -> int:
                 res = page.evaluate(DOM_AUDIT_JS, f"{vp_name}::{name}")
                 report.append(res)
 
-            # Tab 1: Workspace
-            check("tab_workspace")
+            # Tab 1: Workspace (Light + Dark mode verification)
+            check("tab_workspace_light")
+            dark_btn = page.locator('#themeSegmented [data-theme-set="dark"]')
+            if dark_btn.is_visible():
+                dark_btn.click()
+                page.wait_for_timeout(200)
+                theme_val = page.evaluate("() => document.documentElement.dataset.theme")
+                if theme_val != "dark":
+                    report.append({"label": f"{vp_name}::dark_theme_toggle", "issue_count": 1, "issues": [{"kind": "theme_switch_failed", "selector": "#themeSegmented", "detail": f"expected dark, got {theme_val}"}]})
+                check("tab_workspace_dark")
+                page.locator('#themeSegmented [data-theme-set="light"]').click()
+                page.wait_for_timeout(150)
 
             # Open New Project modal + expand Advanced + select Mobile Flutter
             if page.locator("#newProjectBtn").is_visible():
