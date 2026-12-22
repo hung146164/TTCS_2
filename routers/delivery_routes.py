@@ -621,9 +621,9 @@ def register_delivery_routes(
                 labels = ["Nhận lệnh", "Soạn Requirement", "Phản biện PM", "Xuất hồ sơ"]
                 if status == "pending":
                     idx = 0
-                elif any(k in ev_blob for k in ("approved", "artifact.created")):
+                elif any(k in ev_blob for k in ("artifact.approved", "gate.opened")):
                     idx = 3
-                elif any(k in ev_blob for k in ("challenger", "review_ba", "phản biện")):
+                elif any(k in ev_blob for k in ("ba.challenger", "pm.review_ba", "song song ba:challenger")):
                     idx = 2
                 else:
                     idx = 1
@@ -631,9 +631,9 @@ def register_delivery_routes(
                 labels = ["Nhận lệnh", "Thiết kế ADR/DAG", "Spec-Kit & Review", "Xuất hồ sơ"]
                 if status == "pending":
                     idx = 0
-                elif any(k in ev_blob for k in ("approved", "gate.opened")):
+                elif any(k in ev_blob for k in ("artifact.approved", "gate.opened")):
                     idx = 3
-                elif any(k in ev_blob for k in ("tech_review", "review_architect", "spec_analysis", "spec-kit")):
+                elif any(k in ev_blob for k in ("architect.tech_review", "pm.review_architect", "spec_kit.analyze", "principal tech review")):
                     idx = 2
                 else:
                     idx = 1

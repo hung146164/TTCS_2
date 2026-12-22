@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import json
 import os
 from typing import Any, Callable, TypeVar
@@ -14,6 +15,11 @@ from .contracts import compact_schema, parse_model_json
 from .role_pools import MAX_FALLBACKS_PER_ROLE, is_failover_eligible_error
 
 T = TypeVar("T", bound=BaseModel)
+
+# Per-async-task callback invoked when a worker starts or fails over: (worker_name, model_used, attempt_idx, reason)
+ACTIVE_WORKER_CALLBACK: contextvars.ContextVar[Callable[[str, str, int, str], None] | None] = contextvars.ContextVar(
+    "ACTIVE_WORKER_CALLBACK", default=None
+)
 
 
 class RoleNotAssignedError(RuntimeError):
@@ -485,6 +491,12 @@ class RoleLLMRunner:
             lock_key = str(conn.get("worker_id") or conn.get("id") or conn_name)
             try:
                 async with self._lock_for(lock_key):
+                    cb = ACTIVE_WORKER_CALLBACK.get()
+                    if callable(cb):
+                        try:
+                            cb(conn_name, model, idx, first_failover_reason if idx > 0 else "")
+                        except Exception:
+                            pass
                     if execution_id and isinstance(active_map, dict):
                         active_map[execution_id] = conn
                     try:
@@ -563,6 +575,7 @@ class RoleLLMRunner:
                         "prompt": full_prompt,
                         "timeout_seconds": timeout_seconds,
                         "execution_id": execution_id,
+                        "reasoning_effort": "medium",
                     }
                     if image_rels:
                         run_payload["image_rels"] = list(image_rels[:3])
@@ -666,6 +679,12 @@ class RoleLLMRunner:
             lock_key = str(conn.get("worker_id") or conn.get("id") or conn_name)
             try:
                 async with self._lock_for(lock_key):
+                    cb = ACTIVE_WORKER_CALLBACK.get()
+                    if callable(cb):
+                        try:
+                            cb(conn_name, model, idx, first_failover_reason if idx > 0 else "")
+                        except Exception:
+                            pass
                     if execution_id and isinstance(active_map, dict):
                         active_map[execution_id] = conn
                     try:
@@ -783,6 +802,12 @@ class RoleLLMRunner:
             lock_key = str(conn.get("worker_id") or conn.get("id") or conn_name)
             try:
                 async with self._lock_for(lock_key):
+                    cb = ACTIVE_WORKER_CALLBACK.get()
+                    if callable(cb):
+                        try:
+                            cb(conn_name, model, idx, first_failover_reason if idx > 0 else "")
+                        except Exception:
+                            pass
                     if execution_id and isinstance(active_map, dict):
                         active_map[execution_id] = conn
                     try:

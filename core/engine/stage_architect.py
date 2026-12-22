@@ -93,6 +93,35 @@ class ArchitectStageMixin:
             else:
                 starter_files = ["requirements.txt", "app/main.py", "tests/"]
 
+        prev_adr_digest: dict[str, Any] | None = None
+        if prev_adr and isinstance(prev_adr.get("data_json"), dict):
+            pad = prev_adr["data_json"]
+            prev_tc = self.store.get_latest_artifact(project_id, "task_contract")
+            prev_tasks = ((prev_tc or {}).get("data_json") or {}).get("tasks") or []
+            prev_adr_digest = {
+                "stack_summary": pad.get("stack_summary", ""),
+                "architecture_style": pad.get("architecture_style", ""),
+                "data_strategy": str(pad.get("data_strategy") or "")[:600],
+                "security_rules": list(pad.get("security_rules") or [])[:8],
+                "folder_structure": list(pad.get("folder_structure") or [])[:35],
+                "decisions": [
+                    {"id": d.get("id"), "title": d.get("title"), "decision": str(d.get("decision") or "")[:240]}
+                    for d in (pad.get("decisions") or [])[:8]
+                    if isinstance(d, dict)
+                ],
+                "existing_tasks": [
+                    {
+                        "id": t.get("id"),
+                        "wave": t.get("wave"),
+                        "title": t.get("title"),
+                        "depends_on": t.get("depends_on") or [],
+                        "allowed_files": (t.get("allowed_files") or [])[:8],
+                    }
+                    for t in prev_tasks[:12]
+                    if isinstance(t, dict)
+                ],
+            }
+
         context = {
             "project": {
                 "name": proj["name"],
@@ -108,7 +137,7 @@ class ArchitectStageMixin:
                 {"code": o["code"], "target_ref": o["target_ref"], "reason": o["reason"], "resolution": o["resolution_json"]}
                 for o in resolved_objs
             ],
-            "previous_adr": prev_adr["data_json"] if prev_adr else None,
+            "previous_adr_digest": prev_adr_digest,
             "pm_assignment": job["payload_json"],
         }
         if stack_skill:
@@ -145,9 +174,9 @@ class ArchitectStageMixin:
         envelope, meta = await self.runner.invoke_json(
             role="Architect",
             system_prompt=ARCHITECT_SYSTEM_PROMPT,
-            user_prompt=json.dumps(context, ensure_ascii=False, indent=2),
+            user_prompt=json.dumps(context, ensure_ascii=False, separators=(",", ":")),
             output_type=ArchitectResponseEnvelope,
-            timeout_seconds=420,
+            timeout_seconds=540,
         )
         elapsed = round(time.monotonic() - started, 1)
 

@@ -52,24 +52,26 @@ class Probe(BaseModel):
 
 
 class RunTask(BaseModel):
-    prompt: str = Field(min_length=1, max_length=120000)
+    prompt: str = Field(min_length=1, max_length=300000)
     model: str = Field(default='', max_length=200)
     timeout_seconds: int = Field(default=150, ge=15, le=1800)
     execution_id: str = Field(default='', max_length=64)
     image_rels: list[str] = Field(default_factory=list, max_length=4)
     session_id: str = Field(default='', max_length=128)
+    reasoning_effort: str = Field(default='', max_length=24)
 
 
 class RunAgenticTask(BaseModel):
-    prompt: str = Field(min_length=1, max_length=120000)
+    prompt: str = Field(min_length=1, max_length=300000)
     workdir_rel: str = Field(min_length=1, max_length=300)
     model: str = Field(default='', max_length=200)
     timeout_seconds: int = Field(default=1800, ge=30, le=2400)
     execution_id: str = Field(default='', max_length=64)
     session_id: str = Field(default='', max_length=128)
+    reasoning_effort: str = Field(default='', max_length=24)
 
 
-WORKER_PROTOCOL_VERSION = '2.9'
+WORKER_PROTOCOL_VERSION = '2.10'
 SESSION_ID_RE = re.compile(r'^[A-Za-z0-9._-]{4,128}$')
 
 _WORKER_NET_ERR_TOKENS = (
@@ -598,50 +600,58 @@ async def run_prompt(body: RunTask):
 
         async def _run_once(use_sid: str) -> tuple[int, bytes, bytes, str]:
             output_file = None
+            eff_effort = (body.reasoning_effort or '').strip().lower()
+            if eff_effort not in ('low', 'medium', 'high', 'xhigh', 'max'):
+                eff_effort = ''
             if provider == 'codex':
                 import tempfile
                 fd, output_file = tempfile.mkstemp(prefix='codex-out-', suffix='.txt', dir='/tmp')
                 os.close(fd)
+                codex_effort = eff_effort or 'medium'
                 if use_sid:
                     args = [
                         'codex', 'exec', 'resume', '--json', '--ignore-user-config',
-                        '--skip-git-repo-check', '-o', output_file,
-                    ]
-                    for img in resolved_images:
-                        args.extend(['-i', str(img)])
-                    if body.model:
-                        args.extend(['--model', body.model])
-                    args.extend([use_sid, eff_prompt])
-                else:
-                    args = [
-                        'codex', 'exec', '--json', '--ignore-user-config',
-                        '--skip-git-repo-check', '--sandbox', 'read-only',
+                        '--skip-git-repo-check', '-c', f'model_reasoning_effort="{codex_effort}"',
                         '-o', output_file,
                     ]
                     for img in resolved_images:
                         args.extend(['-i', str(img)])
                     if body.model:
                         args.extend(['--model', body.model])
-                    args.append(eff_prompt)
+                    args.extend([use_sid, '-'])
+                else:
+                    args = [
+                        'codex', 'exec', '--json', '--ignore-user-config',
+                        '--skip-git-repo-check', '--sandbox', 'read-only',
+                        '-c', f'model_reasoning_effort="{codex_effort}"',
+                        '-o', output_file,
+                    ]
+                    for img in resolved_images:
+                        args.extend(['-i', str(img)])
+                    if body.model:
+                        args.extend(['--model', body.model])
+                    args.append('-')
             elif provider == 'antigravity':
                 args = [
                     'agy', '--output-format', 'json', '--mode', 'plan',
+                    '--disable-slash-commands',
                     '--print-timeout', f'{max(15, body.timeout_seconds - 10)}s',
                 ]
                 if use_sid:
                     args.extend(['--resume', use_sid])
                 if resolved_images:
                     args.append('--dangerously-skip-permissions')
+                if eff_effort:
+                    args.extend(['--effort', eff_effort])
                 if body.model:
                     args.extend(['--model', body.model])
-                args.extend(['-p', eff_prompt])
             else:
                 raise HTTPException(422, f'CLI provider không hỗ trợ: {provider}')
 
             proc = await asyncio.create_subprocess_exec(
                 *args,
                 cwd=run_cwd,
-                stdin=asyncio.subprocess.DEVNULL,
+                stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 start_new_session=True,
@@ -650,7 +660,10 @@ async def run_prompt(body: RunTask):
                 active_executions[body.execution_id] = proc
             captured_last = ''
             try:
-                out_b, err_b = await asyncio.wait_for(proc.communicate(), body.timeout_seconds)
+                out_b, err_b = await asyncio.wait_for(
+                    proc.communicate(input=eff_prompt.encode('utf-8')),
+                    body.timeout_seconds,
+                )
             except asyncio.TimeoutError:
                 try:
                     os.killpg(proc.pid, signal.SIGKILL)
@@ -766,6 +779,9 @@ async def run_agentic_task(body: RunAgenticTask):
 
         async def _run_agentic_once(use_sid: str) -> tuple[int, bytes, bytes, str]:
             output_file = None
+            eff_effort = (body.reasoning_effort or '').strip().lower()
+            if eff_effort not in ('low', 'medium', 'high', 'xhigh', 'max'):
+                eff_effort = ''
             if provider == 'codex':
                 import tempfile
                 fd, output_file = tempfile.mkstemp(prefix='codex-agentic-', suffix='.txt', dir='/tmp')
@@ -775,29 +791,34 @@ async def run_agentic_task(body: RunAgenticTask):
                         'codex', 'exec', 'resume', '--json', '--skip-git-repo-check',
                         '-o', output_file,
                     ]
+                    if eff_effort:
+                        args.extend(['-c', f'model_reasoning_effort="{eff_effort}"'])
                     if body.model:
                         args.extend(['--model', body.model])
-                    args.extend([use_sid, body.prompt])
+                    args.extend([use_sid, '-'])
                 else:
                     args = [
                         'codex', 'exec', '--json', '--full-auto', '--skip-git-repo-check',
                         '--sandbox', 'workspace-write', '-C', str(target_dir),
                         '-o', output_file,
                     ]
+                    if eff_effort:
+                        args.extend(['-c', f'model_reasoning_effort="{eff_effort}"'])
                     if body.model:
                         args.extend(['--model', body.model])
-                    args.append(body.prompt)
+                    args.append('-')
             elif provider == 'antigravity':
                 args = [
                     'agy', '--output-format', 'json', '--mode', 'auto',
-                    '--dangerously-skip-permissions',
+                    '--dangerously-skip-permissions', '--disable-slash-commands',
                     '--print-timeout', f'{max(30, body.timeout_seconds - 15)}s',
                 ]
                 if use_sid:
                     args.extend(['--resume', use_sid])
+                if eff_effort:
+                    args.extend(['--effort', eff_effort])
                 if body.model:
                     args.extend(['--model', body.model])
-                args.extend(['-p', body.prompt])
             else:
                 raise HTTPException(422, f'CLI provider không hỗ trợ Agentic mode: {provider}')
 
@@ -805,7 +826,7 @@ async def run_agentic_task(body: RunAgenticTask):
                 *args,
                 cwd=str(target_dir),
                 env=child_env,
-                stdin=asyncio.subprocess.DEVNULL,
+                stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 start_new_session=True,
@@ -814,7 +835,10 @@ async def run_agentic_task(body: RunAgenticTask):
                 active_executions[body.execution_id] = proc
             captured_last = ''
             try:
-                out_b, err_b = await asyncio.wait_for(proc.communicate(), body.timeout_seconds)
+                out_b, err_b = await asyncio.wait_for(
+                    proc.communicate(input=body.prompt.encode('utf-8')),
+                    body.timeout_seconds,
+                )
             except asyncio.TimeoutError:
                 try:
                     os.killpg(proc.pid, signal.SIGKILL)

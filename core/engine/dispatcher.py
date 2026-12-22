@@ -304,6 +304,31 @@ class OrchestrationEngine(
         hb_task = asyncio.create_task(
             self._lease_heartbeat(job_id, lease_token, current_task, role=role, execution_id=execution_id)
         )
+        cb_token = None
+        try:
+            from ..llm_runner import ACTIVE_WORKER_CALLBACK
+
+            def _on_live_worker(w_name: str, w_model: str, idx: int, reason: str) -> None:
+                if hasattr(self.store, "set_job_runtime_info"):
+                    try:
+                        self.store.set_job_runtime_info(job_id, worker_name=w_name, model_used=w_model)
+                    except Exception:
+                        pass
+                if idx > 0:
+                    try:
+                        self.store.add_event(
+                            project_id,
+                            role,
+                            "job.failover",
+                            f"[{job.get('task_id')}] Failover sang dự phòng {w_name} ({w_model or 'CLI'}) sau lỗi: {reason[:120]}",
+                            {"job_id": job_id, "worker_name": w_name, "model_used": w_model, "attempt_idx": idx},
+                        )
+                    except Exception:
+                        pass
+
+            cb_token = ACTIVE_WORKER_CALLBACK.set(_on_live_worker)
+        except Exception:
+            cb_token = None
         try:
             if role == "PM":
                 await self._run_pm_job(job)
@@ -387,6 +412,12 @@ class OrchestrationEngine(
                     actions=[f"job.{updated['status']}({job['task_id']})"],
                 )
         finally:
+            if cb_token is not None:
+                try:
+                    from ..llm_runner import ACTIVE_WORKER_CALLBACK
+                    ACTIVE_WORKER_CALLBACK.reset(cb_token)
+                except Exception:
+                    pass
             hb_task.cancel()
             try:
                 await hb_task
