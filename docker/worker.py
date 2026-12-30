@@ -5,6 +5,7 @@ import json
 import math
 import re
 import time
+from datetime import datetime
 from pathlib import Path
 from contextlib import asynccontextmanager
 import signal
@@ -486,6 +487,155 @@ async def account():
         return await antigravity_account()
 
 
+def normalize_claude_rate_limits(usage_resp: dict) -> dict | None:
+    """Convert Claude Code CLI `get_usage` rate_limits into normalized Worker Manager quota windows."""
+    if not isinstance(usage_resp, dict):
+        return None
+    rate_limits = usage_resp.get('rate_limits')
+    if not isinstance(rate_limits, dict):
+        return None
+    windows = (
+        ('five_hour', 'Claude', '5 giờ', 300),
+        ('seven_day', 'Claude', '7 ngày', 10080),
+        ('seven_day_opus', 'Claude Opus', '7 ngày', 10080),
+        ('seven_day_sonnet', 'Claude Sonnet', '7 ngày', 10080),
+    )
+    limits = []
+    for key, group, win_label, mins in windows:
+        bucket = rate_limits.get(key)
+        if not isinstance(bucket, dict):
+            continue
+        raw_val = bucket.get('utilization_precise')
+        if isinstance(raw_val, bool) or not isinstance(raw_val, (int, float)) or not math.isfinite(raw_val):
+            raw_val = bucket.get('utilization')
+        if isinstance(raw_val, bool) or not isinstance(raw_val, (int, float)) or not math.isfinite(raw_val):
+            continue
+        used = max(0.0, min(100.0, float(raw_val)))
+        remaining = round(100.0 - used, 2)
+        reset_ts = None
+        raw_reset = bucket.get('resets_at')
+        if isinstance(raw_reset, (int, float)) and not isinstance(raw_reset, bool) and math.isfinite(raw_reset):
+            reset_ts = float(raw_reset)
+        elif isinstance(raw_reset, str) and raw_reset.strip():
+            try:
+                reset_ts = datetime.fromisoformat(raw_reset.strip().replace('Z', '+00:00')).timestamp()
+            except ValueError:
+                reset_ts = None
+        limits.append({
+            'name': f'{group} · {win_label}',
+            'group': group,
+            'window_label': win_label,
+            'used_percent': used,
+            'remaining_percent': remaining,
+            'window_minutes': mins,
+            'resets_at': reset_ts,
+        })
+    if not limits:
+        return None
+    return {
+        'status': 'ok',
+        'source': 'Claude Code CLI get_usage',
+        'detail': 'Hạn mức tài khoản do Anthropic cung cấp qua Claude Code CLI.',
+        'limits': limits,
+        'plan_type': usage_resp.get('subscription_type'),
+    }
+
+
+def parse_claude_models_from_init(init_resp: dict) -> list[dict]:
+    """Parse live model catalog from Claude Code CLI `initialize` control_response."""
+    if not isinstance(init_resp, dict) or not isinstance(init_resp.get('models'), list):
+        return []
+    raw_models = init_resp['models']
+    default_resolved = ''
+    for item in raw_models:
+        if isinstance(item, dict) and item.get('value') == 'default':
+            default_resolved = str(item.get('resolvedModel') or '').strip()
+            break
+    catalog = []
+    seen = set()
+    marked_default = False
+    for item in raw_models:
+        if not isinstance(item, dict):
+            continue
+        mid = str(item.get('value') or '').strip()
+        if not mid or mid == 'default' or mid in seen or not MODEL_ID.fullmatch(mid):
+            continue
+        seen.add(mid)
+        disp = str(item.get('displayName') or mid).strip()
+        resolved = str(item.get('resolvedModel') or '').strip()
+        label = f'{disp} ({resolved})' if (resolved and resolved != mid and resolved not in disp) else disp
+        is_def = False
+        if not marked_default and default_resolved and resolved == default_resolved:
+            is_def = True
+            marked_default = True
+        catalog.append({'id': mid, 'name': label[:300], 'is_default': is_def})
+    return catalog
+
+
+async def claude_control_query(include_usage: bool = False) -> tuple[dict, dict | None]:
+    """Query Claude Code CLI 0-token SDK control protocol (`initialize` and optional `get_usage`)."""
+    process = await asyncio.create_subprocess_exec(
+        'claude', '-p',
+        '--input-format', 'stream-json',
+        '--output-format', 'stream-json',
+        '--verbose',
+        '--safe-mode',
+        '--strict-mcp-config',
+        '--disable-slash-commands',
+        '--no-session-persistence',
+        '--tools', '',
+        cwd='/opt',
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+        start_new_session=True,
+        limit=2 * 1024 * 1024,
+    )
+
+    async def send_ctrl(req_id: str, subtype: str):
+        msg = {'type': 'control_request', 'request_id': req_id, 'request': {'subtype': subtype}}
+        process.stdin.write((json.dumps(msg) + '\n').encode())
+        await process.stdin.drain()
+
+    async def wait_ctrl(req_id: str) -> dict:
+        while True:
+            line = await process.stdout.readline()
+            if not line:
+                raise RuntimeError('claude control channel exited')
+            raw = line.decode(errors='replace').strip()
+            if not raw or not raw.startswith('{'):
+                continue
+            try:
+                payload = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(payload, dict) or payload.get('type') != 'control_response':
+                continue
+            resp = payload.get('response')
+            if isinstance(resp, dict) and resp.get('request_id') == req_id:
+                if resp.get('subtype') != 'success':
+                    raise RuntimeError(str(resp.get('error') or 'control_request rejected'))
+                inner = resp.get('response')
+                return inner if isinstance(inner, dict) else {}
+
+    try:
+        async def run():
+            await send_ctrl('init_1', 'initialize')
+            init_resp = await wait_ctrl('init_1')
+            usage_resp = None
+            if include_usage:
+                try:
+                    await send_ctrl('usage_1', 'get_usage')
+                    usage_resp = await wait_ctrl('usage_1')
+                except (RuntimeError, ValueError):
+                    usage_resp = None
+            return init_resp, usage_resp
+
+        return await asyncio.wait_for(run(), 20)
+    finally:
+        await stop_model_process(process)
+
+
 async def claude_account():
     process = await asyncio.create_subprocess_exec(
         'claude', 'auth', 'status',
@@ -500,6 +650,7 @@ async def claude_account():
     email = None
     plan = None
     detail = 'Chưa đọc được trạng thái đăng nhập Claude Code.'
+    quota = None
     try:
         stdout, _stderr = await asyncio.wait_for(process.communicate(), 15)
         raw = stdout.decode(errors='replace').strip()
@@ -515,7 +666,12 @@ async def claude_account():
                 plan = data.get('subscriptionType') or data.get('plan') or None
                 who = f' ({email})' if email else ''
                 plan_str = f' · gói {plan}' if plan else ''
-                detail = f'Đã đăng nhập Claude Code{who}{plan_str}. CLI chưa cung cấp quota dạng số.'
+                detail = f'Đã đăng nhập Claude Code{who}{plan_str}.'
+                try:
+                    _, usage_resp = await claude_control_query(include_usage=True)
+                    quota = normalize_claude_rate_limits(usage_resp)
+                except (asyncio.TimeoutError, RuntimeError, ValueError, OSError):
+                    quota = None
             else:
                 detail = 'Chưa đăng nhập Claude Code. Nhấn Đăng nhập để xác thực tài khoản Anthropic.'
         else:
@@ -524,17 +680,19 @@ async def claude_account():
     except asyncio.TimeoutError:
         await stop_model_process(process)
         detail = 'Đọc trạng thái đăng nhập Claude Code quá thời gian; thử lại sau.'
+    if not quota:
+        quota = {
+            'status': 'unavailable',
+            'source': 'Claude Code CLI auth status',
+            'detail': detail,
+            'limits': [],
+        }
     payload = {
         'provider': 'claude',
         'authenticated': authenticated,
         'auth_method': auth_method,
         'checked_at': time.time(),
-        'quota': {
-            'status': 'unavailable',
-            'source': 'Claude Code CLI auth status',
-            'detail': detail,
-            'limits': [],
-        },
+        'quota': quota,
     }
     if email:
         payload['email'] = email
@@ -720,16 +878,24 @@ async def claude_models():
             data = {}
         if process.returncode != 0 or not (isinstance(data, dict) and data.get('loggedIn') is True):
             raise RuntimeError('Claude Code not authenticated')
-        return {
-            'models': [
-                {'id': 'sonnet', 'name': 'Claude Sonnet (Latest Alias)', 'is_default': True},
-                {'id': 'opus', 'name': 'Claude Opus (Latest Alias)', 'is_default': False},
-                {'id': 'haiku', 'name': 'Claude Haiku (Latest Alias)', 'is_default': False},
-            ],
-            'source': 'Claude Code CLI aliases',
-        }
     finally:
         await stop_model_process(process)
+    try:
+        init_resp, _ = await claude_control_query(include_usage=False)
+        catalog = parse_claude_models_from_init(init_resp)
+        if catalog:
+            return {'models': catalog, 'source': 'Claude Code CLI initialize'}
+    except (asyncio.TimeoutError, RuntimeError, ValueError, OSError):
+        pass
+    return {
+        'models': [
+            {'id': 'opus', 'name': 'Claude Opus (Latest Alias)', 'is_default': True},
+            {'id': 'sonnet', 'name': 'Claude Sonnet (Latest Alias)', 'is_default': False},
+            {'id': 'fable', 'name': 'Claude Fable (Latest Alias)', 'is_default': False},
+            {'id': 'haiku', 'name': 'Claude Haiku (Latest Alias)', 'is_default': False},
+        ],
+        'source': 'Claude Code CLI aliases',
+    }
 
 
 @app.get('/models')

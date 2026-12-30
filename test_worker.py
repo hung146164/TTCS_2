@@ -276,13 +276,39 @@ def test_claude_probe_and_account_and_models_mocked(monkeypatch):
         return FakeProc(0, json.dumps({'type': 'result', 'is_error': False, 'result': 'OK', 'session_id': 's-0001'}).encode())
 
     monkeypatch.setattr(worker.asyncio, 'create_subprocess_exec', fake_exec)
+    async def fake_ctrl(include_usage=False):
+        init = {
+            'models': [
+                {'value': 'default', 'resolvedModel': 'claude-opus-5-6', 'displayName': 'Default'},
+                {'value': 'opus', 'resolvedModel': 'claude-opus-5-6', 'displayName': 'Opus 5.6'},
+                {'value': 'sonnet', 'resolvedModel': 'claude-sonnet-5-6', 'displayName': 'Sonnet 5.6'},
+                {'value': 'fable', 'resolvedModel': 'claude-fable-5-2', 'displayName': 'Fable 5.2'},
+                {'value': 'claude-opus-4-6', 'resolvedModel': 'claude-opus-4-6', 'displayName': 'Opus 4.6'},
+            ]
+        }
+        usage = {
+            'subscription_type': 'pro',
+            'rate_limits': {
+                'five_hour': {'utilization_precise': 7.4, 'resets_at': '2026-12-30T06:10:00+00:00'},
+                'seven_day': {'utilization_precise': 19.2, 'resets_at': '2027-01-03T14:00:00+00:00'},
+            },
+        } if include_usage else None
+        return init, usage
+    monkeypatch.setattr(worker, 'claude_control_query', fake_ctrl)
+
     acc = asyncio.run(worker.account())
     assert acc['provider'] == 'claude'
     assert acc['authenticated'] is True
     assert acc['email'] == 'dev@example.com'
+    assert acc['quota']['status'] == 'ok'
+    assert len(acc['quota']['limits']) == 2
+    assert acc['quota']['limits'][0]['remaining_percent'] == 92.6
+    assert acc['quota']['limits'][1]['remaining_percent'] == 80.8
 
     mods = asyncio.run(worker.models())
-    assert [m['id'] for m in mods['models']] == ['sonnet', 'opus', 'haiku']
+    assert [m['id'] for m in mods['models']] == ['opus', 'sonnet', 'fable', 'claude-opus-4-6']
+    assert mods['models'][0]['is_default'] is True
+    assert 'claude-opus-5-6' in mods['models'][0]['name']
 
     res = asyncio.run(worker.probe(worker.Probe(model='sonnet')))
     assert res['status'] == 'ok'
