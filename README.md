@@ -10,16 +10,7 @@
 
 ![AI Orchestrator Workspace](web/docs_assets/01-workspace.png)
 
-```mermaid
-flowchart LR
-    A[GĐ 0-1: PM & BA] --> G1{Cổng 1}
-    G1 --> B[GĐ 2: Architect & Spec-Kit]
-    B --> G2{Cổng 2}
-    G2 --> C[GĐ 3: 2-3 Dev Song song<br/>Git Worktree & 17 Gates]
-    C --> D[GĐ 4: QA Độc lập<br/>Sandbox & Playwright]
-    D --> G3{Cổng 3}
-    G3 --> E[GĐ 5: Docker Preview<br/>CI APK & Handover ZIP]
-```
+![AI Orchestrator Workflow](web/docs_assets/00-workflow.png)
 
 ---
 
