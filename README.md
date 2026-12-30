@@ -38,7 +38,13 @@ bash scripts/setup.sh      # Khởi chạy 4 dịch vụ nền (postgres, docker
 bash scripts/stop-all.sh   # Dừng hệ thống (giữ nguyên dữ liệu trong Docker volume)
 ```
 
-> **Lưu ý trên Linux:** `scripts/setup.sh` tự tạo tệp `.env` từ `.env.example` và tự nhận diện môi trường Docker (Docker Engine, Snap Docker hoặc Docker Desktop) để hướng dẫn cấp quyền ngay nếu gặp lỗi `permission denied`. Nếu muốn chạy ngay không cần đổi nhóm user, có thể dùng `sudo bash scripts/setup.sh`.
+> [!TIP]
+> **Gặp lỗi `permission denied` với `/var/run/docker.sock` trên Linux?**
+> Chạy ngay bằng quyền quản trị:
+> ```bash
+> sudo bash scripts/setup.sh
+> ```
+> *(Hoặc làm theo lệnh cấp quyền nhóm `docker` mà `setup.sh` tự nhận diện cho Docker Engine / Snap Docker / Docker Desktop.)*
 
 - **Dựng thêm image Worker & Sandbox** *(chạy 1 lần đầu khi muốn dùng CLI Worker và chạy kiểm thử thật trong Sandbox; `start-windows.bat` chỉ dựng 4 dịch vụ nền cho nhẹ)*:
 

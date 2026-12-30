@@ -29,12 +29,11 @@ if ! docker info >/dev/null 2>&1; then
     echo "   • macOS: Hãy mở ứng dụng Docker Desktop và đợi biểu tượng sẵn sàng rồi chạy lại." >&2
   elif [[ "$DOCKER_BIN" == *"/snap/"* ]] || (command -v snap >/dev/null 2>&1 && snap list docker >/dev/null 2>&1); then
     echo "   • Phát hiện Docker cài qua Snap ($DOCKER_BIN)." >&2
-    echo "   • Chạy 4 lệnh sau để cấp quyền nhóm docker rồi chạy lại bash scripts/setup.sh:" >&2
-    echo "       sudo addgroup --system docker" >&2
-    echo "       sudo adduser \"\$USER\" docker" >&2
-    echo "       sudo snap disable docker && sudo snap enable docker" >&2
-    echo "       newgrp docker" >&2
-    echo "   • Hoặc chạy nhanh ngay bằng quyền root: sudo bash scripts/setup.sh" >&2
+    echo "   ▶ Chạy nhanh ngay lập tức:" >&2
+    echo "       sudo bash scripts/setup.sh" >&2
+    echo "   • Hoặc cấp quyền nhóm docker dùng lâu dài (không cần sudo):" >&2
+    echo "       sudo addgroup --system docker && sudo adduser \"\$USER\" docker" >&2
+    echo "       sudo snap disable docker && sudo snap enable docker && newgrp docker" >&2
   elif command -v systemctl >/dev/null 2>&1 && systemctl --user list-unit-files docker-desktop.service >/dev/null 2>&1; then
     echo "   • Phát hiện Docker Desktop for Linux chưa bật. Chạy:" >&2
     echo "       systemctl --user start docker-desktop" >&2
