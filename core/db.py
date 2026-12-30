@@ -832,19 +832,40 @@ class CoreStore:
             ).mappings().all()
             return [self._ser_row(r) for r in rows]
 
-    def recover_stale_jobs(self) -> int:
-        """Immediately recover any jobs stranded in `running` when the web process restarts."""
+    def recover_stale_jobs(
+        self,
+        *,
+        expired_only: bool = False,
+        exclude_job_ids: set[str] | None = None,
+    ) -> int:
+        """Recover stranded `running` jobs. On startup (`expired_only=False`), reclaim all running jobs;
+        during periodic sweeps (`expired_only=True`), ONLY reclaim jobs whose lease truly expired and aren't active in-process."""
         now = utc_now()
+        excluded = set(exclude_job_ids or ())
         recovered = 0
         with self.engine.begin() as conn:
-            rows = conn.execute(
-                select(execution_jobs).where(execution_jobs.c.status == "running")
-            ).mappings().all()
+            stmt = select(execution_jobs).where(execution_jobs.c.status == "running")
+            if expired_only:
+                stmt = stmt.where(
+                    execution_jobs.c.lease_expires_at.is_not(None),
+                    execution_jobs.c.lease_expires_at < now,
+                )
+            rows = conn.execute(stmt).mappings().all()
             for row in rows:
-                # Host/container restarts are infrastructure interruptions, NOT AI failures:
-                # refund the attempt counter so restarts never exhaust retry budget.
+                if row["id"] in excluded:
+                    continue
                 refunded_attempt = max(0, int(row["attempt"] or 1) - 1)
                 next_status = "pending"
+                last_err = (
+                    "Ticket hết hạn lease khi đang chạy — tự động xếp hàng lại."
+                    if expired_only
+                    else "Hệ thống vừa khởi động lại khi ticket đang chạy — tự động xếp hàng lại (không trừ lượt thử)."
+                )
+                ev_msg = (
+                    f"Tự động thu hồi ticket {row['task_id']} do hết hạn lease ({next_status})"
+                    if expired_only
+                    else f"Tự động thu hồi ticket {row['task_id']} sau khi khởi động lại ({next_status})"
+                )
                 conn.execute(
                     update(execution_jobs)
                     .where(execution_jobs.c.id == row["id"])
@@ -855,7 +876,7 @@ class CoreStore:
                         lease_expires_at=None,
                         started_at=None,
                         finished_at=None,
-                        last_error="Hệ thống vừa khởi động lại khi ticket đang chạy — tự động xếp hàng lại (không trừ lượt thử).",
+                        last_error=last_err,
                     )
                 )
                 self._append_event(
@@ -863,8 +884,8 @@ class CoreStore:
                     row["project_id"],
                     "System",
                     "job.recovered",
-                    f"Tự động thu hồi ticket {row['task_id']} sau khi khởi động lại ({next_status})",
-                    {"job_id": row["id"], "task_id": row["task_id"], "next_status": next_status},
+                    ev_msg,
+                    {"job_id": row["id"], "task_id": row["task_id"], "next_status": next_status, "expired_only": expired_only},
                 )
                 recovered += 1
         return recovered

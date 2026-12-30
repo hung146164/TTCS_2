@@ -3973,6 +3973,43 @@ def test_git_union_merge_requirements_txt_without_conflict(tmp_path):
     assert "httpx==0.27.0" in final_req and "openpyxl==3.1.5" in final_req and "fastapi==0.115.0" in final_req
 
 
+def test_periodic_stale_lease_sweep_never_reclaims_active_unexpired_jobs(tmp_path):
+    """Periodic expired_only sweep MUST NOT kill active/unexpired running jobs, while startup sweep still recovers all."""
+    from datetime import timedelta
+    from sqlalchemy import update as sa_update
+    from core.db import execution_jobs, utc_now
+
+    store = CoreStore(build_engine(tmp_path / "stale_sweep.db"))
+    proj = store.create_project(name="SweepApp", product_type="web_app", workspace_path="", verify_command="", description="Test")
+    pid = proj["id"]
+
+    j_active = store.enqueue_job(pid, task_id="BA-ACTIVE", role="BA", title="Active", payload={})
+    c_active = store.claim_next_job()
+    assert c_active and c_active["id"] == j_active["id"]
+
+    j_expired = store.enqueue_job(pid, task_id="BA-EXPIRED", role="BA", title="Expired", payload={})
+    c_expired = store.claim_next_job()
+    assert c_expired and c_expired["id"] == j_expired["id"]
+    with store.engine.begin() as conn:
+        conn.execute(
+            sa_update(execution_jobs)
+            .where(execution_jobs.c.id == j_expired["id"])
+            .values(lease_expires_at=utc_now() - timedelta(seconds=60))
+        )
+
+    # Periodic sweep skips unexpired & excluded active jobs, recovers ONLY truly expired lease
+    swept = store.recover_stale_jobs(expired_only=True, exclude_job_ids=set())
+    assert swept == 1
+    by_id = {j["id"]: j for j in store.list_jobs(pid)}
+    assert by_id[j_active["id"]]["status"] == "running"
+    assert by_id[j_expired["id"]]["status"] == "pending"
+
+    # Startup sweep (default expired_only=False) still recovers remaining running job
+    startup_swept = store.recover_stale_jobs()
+    assert startup_swept == 1
+    assert store.list_jobs(pid)[0]["status"] == "pending"
+
+
 
 
 

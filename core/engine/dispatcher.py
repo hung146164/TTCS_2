@@ -212,7 +212,11 @@ class OrchestrationEngine(
                 if (time.monotonic() - last_stale_sweep) >= 60.0:
                     last_stale_sweep = time.monotonic()
                     try:
-                        swept = await asyncio.to_thread(self.store.recover_stale_jobs)
+                        swept = await asyncio.to_thread(
+                            self.store.recover_stale_jobs,
+                            expired_only=True,
+                            exclude_job_ids=set(self._active_job_ids),
+                        )
                         if swept:
                             logger.info("Periodic stale-lease sweep recovered %d job(s)", swept)
                     except Exception as sweep_exc:
