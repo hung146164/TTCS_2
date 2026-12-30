@@ -120,7 +120,7 @@ class CodingStageMixin:
         self,
         *,
         user_prompt: str,
-        timeout_seconds: int = 240,
+        timeout_seconds: int = 900,
         seat: str | None = None,
         execution_id: str = "",
     ) -> tuple[CodingTaskResponseEnvelope, dict[str, Any]]:
@@ -478,7 +478,7 @@ class CodingStageMixin:
             project_id=project_id,
             workdir_rel=rel_workdir,
             commands=install_cmds,
-            timeout_seconds=120,
+            timeout_seconds=300,
             image=stack_image,
         )
         self.store.add_event(
@@ -1001,7 +1001,7 @@ class CodingStageMixin:
                     agentic_summary, meta = await _call_agentic(
                         prompt_txt=initial_agentic_prompt,
                         seat_name=active_seat,
-                        timeout_s=1800,
+                        timeout_s=3600,
                     )
                     agentic_mode = True
                     agentic_turns += int(meta.get("num_turns") or 1)
@@ -1024,7 +1024,7 @@ class CodingStageMixin:
                 try:
                     code_res, meta = await self._invoke_coding(
                         user_prompt=json.dumps(context, ensure_ascii=False, indent=2),
-                        timeout_seconds=240,
+                        timeout_seconds=900,
                         seat=active_seat,
                         execution_id=execution_id,
                     )
@@ -1105,7 +1105,7 @@ class CodingStageMixin:
                         f"⚡ Diff chỉ sửa mã Native ({len(changed_now)} tệp) — bỏ qua `flutter build web` thừa trong bước verify {task_id}!",
                         {"job_id": job["id"], "task_id": task_id, "changed_files": changed_now[:10]},
                     )
-            verify_timeout = 180 if stack_spec.supports_flutter else 90
+            verify_timeout = 600 if stack_spec.supports_flutter else 300
 
             async def _execute_verify(cmds: list[str], *, allow_mutation: bool = False) -> dict[str, Any]:
                 has_custom_override = (cmds != mandatory_verify_cmds) and not allow_mutation
@@ -1348,7 +1348,7 @@ class CodingStageMixin:
                         fix_summary, meta = await _call_agentic(
                             prompt_txt=_build_agentic_fix_mission(fix_note, cmds=verify_cmds, is_resume=False),
                             seat_name=active_seat,
-                            timeout_s=900,
+                            timeout_s=1800,
                         )
                         agentic_turns += int(meta.get("num_turns") or 1)
                         acc_usage = _merge_usage(acc_usage, meta.get("usage"))
@@ -1412,7 +1412,7 @@ class CodingStageMixin:
                     try:
                         fix_res, meta = await self._invoke_coding(
                             user_prompt=json.dumps(fix_context, ensure_ascii=False, indent=2),
-                            timeout_seconds=240,
+                            timeout_seconds=900,
                             seat=active_seat,
                             execution_id=execution_id,
                         )
@@ -1627,7 +1627,7 @@ class CodingStageMixin:
                         heal_out, heal_meta = await _call_agentic(
                             prompt_txt=_build_agentic_fix_mission(heal_note, cmds=verify_cmds),
                             seat_name=active_seat,
-                            timeout_s=300,
+                            timeout_s=1200,
                         )
                         acc_usage = _merge_usage(acc_usage, heal_meta.get("usage"))
                         llm_calls += int(heal_meta.get("llm_calls") or 1)
@@ -1649,7 +1649,7 @@ class CodingStageMixin:
                         }
                         heal_res, heal_meta = await self._invoke_coding(
                             user_prompt=json.dumps(heal_ctx, ensure_ascii=False, indent=2),
-                            timeout_seconds=240,
+                            timeout_seconds=900,
                             seat=active_seat,
                             execution_id=execution_id,
                         )
@@ -1844,7 +1844,7 @@ class CodingStageMixin:
                             system_prompt=PR_DIFF_REVIEW_PROMPT,
                             user_prompt=json.dumps(pr_ctx, ensure_ascii=False, indent=2),
                             output_type=PRReviewEnvelope,
-                            timeout_seconds=120,
+                            timeout_seconds=600,
                         )
                         if not isinstance(pr_res, PRReviewEnvelope):
                             pr_res = None
@@ -1919,7 +1919,7 @@ class CodingStageMixin:
                                         "system_prompt": PR_OWNER_DEFENSE_PROMPT,
                                         "user_prompt": json.dumps(defense_ctx, ensure_ascii=False, indent=2),
                                         "output_type": PRDefenseResponseEnvelope,
-                                        "timeout_seconds": 90,
+                                        "timeout_seconds": 600,
                                     }
                                     if "seat" in sig_def.parameters:
                                         def_kw["seat"] = active_seat
@@ -1961,7 +1961,7 @@ class CodingStageMixin:
                                             "system_prompt": PR_LEAD_TIEBREAKER_PROMPT,
                                             "user_prompt": json.dumps(tie_ctx, ensure_ascii=False, indent=2),
                                             "output_type": PRLeadRulingEnvelope,
-                                            "timeout_seconds": 90,
+                                            "timeout_seconds": 600,
                                         }
                                         if "seat" in sig_tie.parameters:
                                             tie_kw["seat"] = "lead"
@@ -2012,7 +2012,7 @@ class CodingStageMixin:
                                     fix_s, fix_m = await _call_agentic(
                                         prompt_txt=_build_agentic_fix_mission(pr_fix_note, cmds=verify_cmds, is_resume=False),
                                         seat_name=active_seat,
-                                        timeout_s=600,
+                                        timeout_s=1800,
                                     )
                                     agentic_turns += int(fix_m.get("num_turns") or 1)
                                     acc_usage = _merge_usage(acc_usage, fix_m.get("usage"))
@@ -2025,7 +2025,7 @@ class CodingStageMixin:
                                 try:
                                     fix_res, fix_m = await self._invoke_coding(
                                         user_prompt=json.dumps({**context, "pr_review_critical_fixes": pr_fix_note}, ensure_ascii=False, indent=2),
-                                        timeout_seconds=220,
+                                        timeout_seconds=900,
                                         seat=active_seat,
                                         execution_id=execution_id,
                                     )
@@ -2139,7 +2139,7 @@ class CodingStageMixin:
                         await _call_agentic(
                             prompt_txt=_build_agentic_fix_mission(conflict_note, cmds=verify_cmds),
                             seat_name="lead",
-                            timeout_s=300,
+                            timeout_s=1200,
                         )
                     else:
                         live_tree = await asyncio.to_thread(self.workspace_mgr.list_dir_files, wt_dir)
@@ -2148,7 +2148,7 @@ class CodingStageMixin:
                         )
                         c_res, _c_meta = await self._invoke_coding(
                             user_prompt=json.dumps({**context, "repo_snapshot": live_snapshot, "instruction": conflict_note}, ensure_ascii=False, indent=2),
-                            timeout_seconds=240,
+                            timeout_seconds=900,
                             seat="lead",
                             execution_id=execution_id,
                         )

@@ -199,7 +199,7 @@ class ArchitectStageMixin:
             system_prompt=ARCHITECT_SYSTEM_PROMPT,
             user_prompt=json.dumps(context, ensure_ascii=False, separators=(",", ":")),
             output_type=ArchitectResponseEnvelope,
-            timeout_seconds=540,
+            timeout_seconds=1800,
         )
         elapsed = round(time.monotonic() - started, 1)
 
@@ -233,7 +233,7 @@ class ArchitectStageMixin:
                     system_prompt=ARCHITECT_SYSTEM_PROMPT,
                     user_prompt=json.dumps(repair_ctx, ensure_ascii=False, separators=(",", ":")),
                     output_type=ArchitectResponseEnvelope,
-                    timeout_seconds=300,
+                    timeout_seconds=1200,
                 )
                 envelope = fixed_env
                 validation = validate_architect_bundle(envelope, req_art["data_json"], expected_stack=stack_spec.id)
@@ -304,7 +304,7 @@ class ArchitectStageMixin:
                     ),
                     user_prompt=json.dumps(repair_context, ensure_ascii=False, indent=2),
                     output_type=DiagramRepairBundle,
-                    timeout_seconds=120,
+                    timeout_seconds=600,
                 )
                 if repaired.diagrams:
                     envelope.adr.diagrams = repaired.diagrams
@@ -581,7 +581,7 @@ class ArchitectStageMixin:
                 "system_prompt": PRINCIPAL_TECH_REVIEW_PROMPT,
                 "user_prompt": json.dumps(tech_ctx, ensure_ascii=False, indent=2),
                 "output_type": TechReviewEnvelope,
-                "timeout_seconds": 120,
+                "timeout_seconds": 600,
             }
             if rev_seat and "seat" in sig_tr.parameters:
                 tr_kw["seat"] = rev_seat

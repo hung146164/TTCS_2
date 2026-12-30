@@ -125,7 +125,7 @@ class QAStageMixin:
                     project_id=project_id,
                     workdir_rel=safe_pid,
                     commands=["flutter pub get"],
-                    timeout_seconds=120,
+                    timeout_seconds=300,
                     image=stack_spec.sandbox_image,
                 )
             qa_cmds.extend([
@@ -150,7 +150,7 @@ class QAStageMixin:
                         project_id=project_id,
                         workdir_rel=safe_pid,
                         commands=qa_install_cmds,
-                        timeout_seconds=120,
+                        timeout_seconds=300,
                         image=stack_spec.sandbox_image,
                     )
             if has_py:
@@ -214,7 +214,7 @@ class QAStageMixin:
                 project_id=project_id,
                 workdir_rel=safe_pid,
                 commands=web_only_cmds,
-                timeout_seconds=180,
+                timeout_seconds=480,
                 image=stack_spec.sandbox_image,
             )
             if sandbox_res.get("ok"):
@@ -232,7 +232,7 @@ class QAStageMixin:
                 project_id=project_id,
                 workdir_rel=safe_pid,
                 commands=qa_cmds,
-                timeout_seconds=210 if is_flutter else 120,
+                timeout_seconds=600 if is_flutter else 300,
                 image=stack_spec.sandbox_image,
             )
 
@@ -298,7 +298,7 @@ class QAStageMixin:
                     system_prompt=QA_ADVERSARIAL_SYSTEM_PROMPT,
                     user_prompt=json.dumps(base_context, ensure_ascii=False, indent=2),
                     output_type=AdversarialQAPlanEnvelope,
-                    timeout_seconds=180,
+                    timeout_seconds=600,
                 )
                 acc_usage = _merge_usage(acc_usage, adv_meta.get("usage"))
                 qa_llm_calls += int(adv_meta.get("llm_calls") or 1)
@@ -328,7 +328,7 @@ class QAStageMixin:
                     project_id=project_id,
                     workdir_rel=qa_rel_workdir,
                     commands=["pytest -v tests_qa_adversarial/test_adversarial_qa.py"],
-                    timeout_seconds=90,
+                    timeout_seconds=300,
                     image=stack_spec.sandbox_image,
                 )
                 adversarial_run = {
@@ -407,7 +407,7 @@ class QAStageMixin:
                     "routes_to_audit": audit_routes,
                     "browser_checks": browser_checks,
                     "mobile_viewport": is_flutter,
-                    "timeout_seconds": 120,
+                    "timeout_seconds": 300,
                 }
                 if "login_credentials" in sig_bqa.parameters:
                     bqa_kw["login_credentials"] = seed_creds[:4]
@@ -603,7 +603,7 @@ class QAStageMixin:
                 "system_prompt": QA_SYSTEM_PROMPT,
                 "user_prompt": json.dumps(context, ensure_ascii=False, indent=2),
                 "output_type": QAResponseEnvelope,
-                "timeout_seconds": 200,
+                "timeout_seconds": 900,
             }
             sig_qa = inspect.signature(self.runner.invoke_json)
             if qa_abs_images and "image_paths" in sig_qa.parameters:

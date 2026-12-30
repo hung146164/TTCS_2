@@ -413,7 +413,7 @@ class PMBAStageMixin:
             "system_prompt": PM_REVIEW_BA_PROMPT if stage_role == "BA" else PM_REVIEW_ARCHITECT_PROMPT,
             "user_prompt": json.dumps(review_ctx, ensure_ascii=False, indent=2),
             "output_type": PMReviewEnvelope,
-            "timeout_seconds": 150,
+            "timeout_seconds": 600,
         }
         if use_pm_resume:
             invoke_kw["session_id"] = pm_sid
@@ -528,7 +528,7 @@ class PMBAStageMixin:
             system_prompt=BA_SYSTEM_PROMPT,
             user_prompt=json.dumps(context, ensure_ascii=False, indent=2),
             output_type=BAResponseEnvelope,
-            timeout_seconds=420,
+            timeout_seconds=1800,
         )
         elapsed = round(time.monotonic() - started, 1)
 
@@ -669,7 +669,7 @@ class PMBAStageMixin:
                     "system_prompt": BA_CHALLENGER_PROMPT,
                     "user_prompt": json.dumps(ch_ctx, ensure_ascii=False, indent=2),
                     "output_type": PMReviewEnvelope,
-                    "timeout_seconds": 120,
+                    "timeout_seconds": 600,
                 }
                 if "seat" in sig_ch.parameters:
                     ch_kw["seat"] = "challenger"

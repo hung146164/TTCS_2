@@ -69,7 +69,7 @@ class DeployStageMixin:
                 system_prompt=DEPLOY_SYSTEM_PROMPT,
                 user_prompt=json.dumps(context, ensure_ascii=False, indent=2),
                 output_type=DeployResponseEnvelope,
-                timeout_seconds=180,
+                timeout_seconds=600,
             )
         self._emit_progress(project_id, job, f"2/3 Đang commit hồ sơ đóng gói & khởi chạy container Docker Preview (`{dep_res.start_command}`)…")
 
@@ -158,7 +158,7 @@ class DeployStageMixin:
                             self.sandbox.build_flutter_web,
                             project_id=project_id,
                             allow_network=(policy.get("network_install") == "allow"),
-                            timeout_seconds=240,
+                            timeout_seconds=600,
                         )
                     except Exception as fb_exc:
                         flutter_build_res = {"ok": False, "exit_code": 1, "logs": str(fb_exc), "duration_s": 0.0}
@@ -179,7 +179,7 @@ class DeployStageMixin:
                             self.sandbox.build_flutter_outputs,
                             project_id=project_id,
                             allow_network=(policy.get("network_install") == "allow"),
-                            timeout_seconds=480,
+                            timeout_seconds=1200,
                         )
                     except Exception as fb_exc:
                         flutter_build_res = {"ok": False, "exit_code": 1, "logs": str(fb_exc), "duration_s": 0.0}
@@ -202,7 +202,7 @@ class DeployStageMixin:
                         project_id=project_id,
                         workdir_rel=safe_pid_dep,
                         commands=dep_cmds,
-                        timeout_seconds=120,
+                        timeout_seconds=300,
                         image=stack_spec.sandbox_image,
                     )
             except Exception:
@@ -500,7 +500,7 @@ class DeployStageMixin:
             project_id=project_id,
             allow_network=(policy.get("network_install") == "allow"),
             include_web=False,
-            timeout_seconds=480,
+            timeout_seconds=1200,
         )
         apk_info = await asyncio.to_thread(self.workspace_mgr.get_apk_info, project_id)
         self._update_latest_manifest_apk(project_id, apk_info=apk_info, build_res=res, build_key="flutter_build")

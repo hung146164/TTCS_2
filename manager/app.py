@@ -324,7 +324,7 @@ def create(body: Create):
 
 class WorkerRunRequest(BaseModel):
     prompt: str = Field(min_length=1, max_length=300000)
-    timeout_seconds: int = Field(default=150, ge=15, le=1800)
+    timeout_seconds: int = Field(default=900, ge=15, le=7200)
     execution_id: str = Field(default='', max_length=64)
     image_rels: list[str] = Field(default_factory=list, max_length=4)
     session_id: str = Field(default='', max_length=128)
@@ -335,7 +335,7 @@ class WorkerRunRequest(BaseModel):
 class WorkerAgenticRunRequest(BaseModel):
     prompt: str = Field(min_length=1, max_length=300000)
     workdir_rel: str = Field(min_length=1, max_length=300)
-    timeout_seconds: int = Field(default=1800, ge=30, le=2400)
+    timeout_seconds: int = Field(default=3600, ge=30, le=7200)
     execution_id: str = Field(default='', max_length=64)
     session_id: str = Field(default='', max_length=128)
     reasoning_effort: str = Field(default='', max_length=24)
