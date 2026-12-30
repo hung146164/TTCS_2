@@ -101,8 +101,7 @@ ai-orchestrator/
 ├── web/                     # Giao diện offline-first (7 tab, Dark/Light WCAG, Mermaid.js cục bộ & /docs)
 ├── scripts/                 # Kịch bản cài đặt, khởi chạy, kiểm tra sức khỏe và UI audit
 ├── tests/ & test_*.py       # Bộ kiểm thử phân hệ, bảo mật và tích hợp (pytest)
-├── benchmarks/              # Bộ nhiệm vụ pilot và hidden oracles
-└── docs/guides/             # Tài liệu Hướng dẫn Triển khai & Hướng dẫn Sử dụng (PDF)
+└── benchmarks/              # Bộ nhiệm vụ pilot và hidden oracles
 ```
 
 ---
@@ -126,8 +125,19 @@ bash scripts/ui_audit.sh
 
 ---
 
-## 7. Lưu ý bảo mật khi phát triển và đóng gói
+## 7. Khắc phục sự cố thường gặp
 
-- Không commit lên Git các tệp `.env`, `*.env`, `apikey.env`, thư mục `data/` (chứa `vault.key` và CSDL cục bộ) hay thư mục `play_exports/` (tất cả đã được chặn trong `.gitignore`).
+| Sự cố | Nguyên nhân phổ biến | Cách xử lý |
+|---|---|---|
+| `Cannot connect to Docker daemon` | Docker Desktop chưa bật hoặc dịch vụ `dockerd` chưa chạy. | Mở Docker Desktop (Windows/macOS) hoặc chạy `sudo systemctl start docker` (Linux). |
+| Trùng cổng `8040` hoặc `8060` | Ứng dụng khác đang chiếm cổng cục bộ. | Đặt `WEB_PORT=8041` trong `.env` rồi chạy lại `docker compose up -d`. |
+| Sandbox không chạy kiểm thử được | Chưa build các image trong profile `images`. | Chạy `docker compose --profile images build sandbox sandbox-qa`. |
+| Muốn đặt lại toàn bộ dữ liệu sạch | Cần khởi tạo lại PostgreSQL và workspace từ đầu. | Chạy `docker compose down -v` (lệnh này xóa dữ liệu dự án trong Docker volume). |
+
+---
+
+## 8. Lưu ý bảo mật
+
+- Không commit lên Git các tệp `.env`, `*.env`, `apikey.env`, thư mục `data/` (chứa `vault.key` và CSDL cục bộ) hay `play_exports/` (tất cả đã được chặn trong `.gitignore`).
 - Không mở cổng `0.0.0.0` ra mạng công cộng và không gắn `/var/run/docker.sock` trực tiếp vào container `web` hoặc `manager`.
-- Tham khảo thêm [DOCKER_GUIDE.md](DOCKER_GUIDE.md), [Tài liệu Hướng dẫn Triển khai](docs/guides/Huong_Dan_Trien_Khai_AI_Orchestrator.pdf), [Tài liệu Hướng dẫn Sử dụng](docs/guides/Huong_Dan_Su_Dung_AI_Orchestrator.pdf) hoặc mở cổng tài liệu tích hợp tại **`http://127.0.0.1:8040/docs`**.
+- Tham khảo thêm [DOCKER_GUIDE.md](DOCKER_GUIDE.md) hoặc mở cổng tài liệu tích hợp tại **`http://127.0.0.1:8040/docs`**.

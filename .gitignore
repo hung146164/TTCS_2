@@ -10,6 +10,8 @@ tools/
 play_keys/
 play_exports/
 Private/
+docs/bao-cao-ttcs/
+Description.md
 
 # Local Studio Asset Vault media (keep README & folder template only)
 studio_vault/*
