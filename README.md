@@ -38,6 +38,9 @@ bash scripts/setup.sh      # Khởi chạy 4 dịch vụ nền (postgres, docker
 bash scripts/stop-all.sh   # Dừng hệ thống (giữ nguyên dữ liệu trong Docker volume)
 ```
 
+> **Lưu ý trên Linux:** Nếu báo `permission denied` khi kết nối `/var/run/docker.sock`, cấp quyền 1 lần rồi chạy lại:
+> `sudo systemctl enable --now docker && sudo usermod -aG docker "$USER" && newgrp docker`
+
 - **Dựng thêm image Worker & Sandbox** *(chạy 1 lần đầu khi muốn dùng CLI Worker và chạy kiểm thử thật trong Sandbox; `start-windows.bat` chỉ dựng 4 dịch vụ nền cho nhẹ)*:
 
 ```bash

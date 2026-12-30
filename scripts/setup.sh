@@ -21,7 +21,11 @@ if ! docker compose version >/dev/null 2>&1; then
 fi
 
 if ! docker info >/dev/null 2>&1; then
-  echo "❌ Chưa kết nối được Docker Daemon. Hãy bật Docker Desktop hoặc kiểm tra quyền user trong group docker." >&2
+  echo "❌ Chưa kết nối được Docker Daemon." >&2
+  echo "   • Windows/macOS: hãy mở Docker Desktop." >&2
+  echo "   • Linux (lỗi permission denied với docker.sock): chạy 2 lệnh sau rồi chạy lại:" >&2
+  echo "       sudo systemctl enable --now docker && sudo usermod -aG docker \"\$USER\"" >&2
+  echo "       newgrp docker" >&2
   exit 1
 fi
 
