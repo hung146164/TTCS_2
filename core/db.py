@@ -749,26 +749,40 @@ class CoreStore:
             row = conn.execute(select(objections).where(objections.c.id == oid)).mappings().first()
             return self._ser_row(row)
 
-    def resolve_objection(self, project_id: str, objection_id: str, *, option_id: str, note: str = "") -> dict[str, Any] | None:
+    def resolve_objection(
+        self,
+        project_id: str,
+        objection_id: str,
+        *,
+        option_id: str,
+        note: str = "",
+        decided_by: str = "User",
+    ) -> dict[str, Any] | None:
         now = utc_now()
+        actor = (decided_by or "User").strip() or "User"
         with self.engine.begin() as conn:
             row = conn.execute(
                 select(objections).where(objections.c.id == objection_id, objections.c.project_id == project_id)
             ).mappings().first()
             if not row:
                 return None
-            resolution = {"option_id": option_id, "note": note.strip(), "decided_by": "User"}
+            resolution = {"option_id": option_id, "note": note.strip(), "decided_by": actor}
             conn.execute(
                 update(objections)
                 .where(objections.c.id == objection_id)
                 .values(status="resolved", resolution_json=resolution, resolved_at=now)
             )
+            summary = (
+                f"Autonomous tự chốt {row['code']} → Option {option_id}"
+                if actor == "Autonomous"
+                else f"Người dùng chốt {row['code']} → Option {option_id}"
+            )
             self._append_event(
                 conn,
                 project_id,
-                "User",
+                actor,
                 "objection.resolved",
-                f"Người dùng chốt {row['code']} → Option {option_id}",
+                summary,
                 {"code": row["code"], **resolution},
             )
             updated = conn.execute(select(objections).where(objections.c.id == objection_id)).mappings().first()

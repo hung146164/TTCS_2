@@ -75,15 +75,23 @@ class PMBAStageMixin:
             except Exception:
                 pass
 
+        oversight_mode = proj.get("oversight_mode", "steer")
         desc_text = str(proj.get("description") or "").strip()
         user_turns = sum(1 for m in history if m.get("sender") == "user")
-        brief_clarity_hint = (
-            "Đề bài ban đầu còn rất ngắn và chưa có Evidence hay câu trả lời làm rõ từ người dùng. "
-            "Nếu đây là game, app giọng nói/cảm biến, hoặc nghiệp vụ còn thiếu luật thắng-thua/điều khiển/nội dung: "
-            "BẮT BUỘC hỏi 2-4 câu ngắn kèm gợi ý mặc định hợp lý (`intent='clarify'`) thay vì tự bịa luật kỳ dị!"
-            if (proj["stage"] == 0 and not req_art and not evidences and len(desc_text) < 180 and user_turns <= 1)
-            else ""
-        )
+        if oversight_mode == "autonomous" and proj["stage"] == 0 and not req_art:
+            brief_clarity_hint = (
+                "Dự án đang ở chế độ `autonomous` (Tự lái 1 mạch). "
+                "KHÔNG chọn `intent='clarify'` để dừng hỏi người dùng: hãy tự chọn bộ mặc định hợp lý nhất theo chuẩn ngành, "
+                "tóm tắt ngắn gọn trong `reply_to_user`, và chọn ngay `intent='dispatch_ba'`."
+            )
+        elif proj["stage"] == 0 and not req_art and not evidences and len(desc_text) < 180 and user_turns <= 1:
+            brief_clarity_hint = (
+                "Đề bài ban đầu còn rất ngắn và chưa có Evidence hay câu trả lời làm rõ từ người dùng. "
+                "Nếu đây là game, app giọng nói/cảm biến, hoặc nghiệp vụ còn thiếu luật thắng-thua/điều khiển/nội dung: "
+                "BẮT BUỘC hỏi 2-4 câu ngắn kèm gợi ý mặc định hợp lý (`intent='clarify'`) thay vì tự bịa luật kỳ dị!"
+            )
+        else:
+            brief_clarity_hint = ""
 
         context = {
             "project": {
@@ -92,6 +100,7 @@ class PMBAStageMixin:
                 "workspace_path": proj["workspace_path"],
                 "description": proj["description"],
                 "stage": proj["stage"],
+                "oversight_mode": oversight_mode,
                 "tech_constraints": proj["tech_constraints"],
             },
             "brief_clarity_hint": brief_clarity_hint,
@@ -219,6 +228,15 @@ class PMBAStageMixin:
         actions = [f"{meta['connection_name']} · {meta['model']} · {elapsed}s", f"pm.intent={pm_result.intent}", f"job:{job['id']}"]
         if meta.get("resumed"):
             actions.append("pm.session_resumed")
+        if (
+            oversight_mode == "autonomous"
+            and pm_result.intent == "clarify"
+            and proj["stage"] == 0
+            and not req_art
+            and not self.store.has_active_job(project_id, "BA")
+        ):
+            pm_result.intent = "dispatch_ba"
+            actions.append("autonomous.auto_dispatch_ba")
         if pm_result.intent == "dispatch_ba":
             if self.store.has_active_job(project_id, "BA"):
                 actions.append("ba.already_running")
@@ -564,8 +582,10 @@ class PMBAStageMixin:
         self.store.update_project(project_id, stage=max(1, proj["stage"]))
 
         actions = [f"{meta['connection_name']} · {meta['model']} · {elapsed}s", f"artifact.created(requirement@v{saved['version']})"]
+        mode = proj.get("oversight_mode", "steer")
+        ba_obj: dict[str, Any] | None = None
         if envelope.objection:
-            obj = self.store.create_objection(
+            ba_obj = self.store.create_objection(
                 project_id,
                 raised_by="BA",
                 target_artifact="requirement",
@@ -575,11 +595,83 @@ class PMBAStageMixin:
                 options=[opt.model_dump(mode="json") for opt in envelope.objection.options],
                 debate_round=1,
             )
-            actions.append(f"objection.escalated({obj['code']})")
+            actions.append(f"objection.escalated({ba_obj['code']})")
 
         blocking_q = validation["blocking_questions"]
         has_blocking_obj = bool(envelope.objection and envelope.objection.severity == "blocking")
-        mode = proj.get("oversight_mode", "steer")
+        auto_resolved_q: list[tuple[str, str, str]] = []
+        auto_resolved_obj_notes: list[str] = []
+
+        if mode == "autonomous":
+            if blocking_q:
+                ev_lines: list[str] = []
+                for q in blocking_q:
+                    qid = str(q.get("id") or "Q")
+                    qtxt = str(q.get("question") or "").strip()
+                    chosen_default = (
+                        (q.get("suggested_default") or "").strip()
+                        or "Áp dụng phương án mặc định chuẩn công nghiệp, nhất quán với mô tả dự án."
+                    )
+                    auto_resolved_q.append((qid, qtxt, chosen_default))
+                    ev_lines.append(f"- [{qid}] {qtxt}\n  → Mặc định đã chốt: {chosen_default}")
+                self.store.add_evidence(
+                    project_id,
+                    kind="note",
+                    title=f"Autonomous · Tự động chốt mặc định Cổng #1 (Requirement v{saved['version']})",
+                    content="\n".join(ev_lines),
+                )
+                self.store.add_event(
+                    project_id,
+                    "Autonomous",
+                    "autonomous.defaults_applied",
+                    f"Autonomous tự động chốt {len(auto_resolved_q)} câu hỏi chặn theo gợi ý mặc định (Requirement v{saved['version']}).",
+                    {
+                        "job_id": job["id"],
+                        "version": saved["version"],
+                        "defaults": [
+                            {"id": qid, "question": qtxt, "chosen_default": qdef}
+                            for qid, qtxt, qdef in auto_resolved_q
+                        ],
+                    },
+                )
+                actions.append(f"autonomous.auto_defaults(count={len(auto_resolved_q)})")
+                blocking_q = []
+
+            if has_blocking_obj and ba_obj:
+                opts = ba_obj.get("options_json") or ba_obj.get("options") or []
+                chosen_opt = next((o for o in opts if o.get("recommended")), opts[0] if opts else None)
+                if chosen_opt:
+                    opt_id = str(chosen_opt.get("id") or "A")
+                    opt_title = str(chosen_opt.get("title") or "")
+                    self.store.resolve_objection(
+                        project_id,
+                        ba_obj["id"],
+                        option_id=opt_id,
+                        note=f"Chế độ autonomous tự động chọn phương án đề xuất: {opt_title}",
+                        decided_by="Autonomous",
+                    )
+                    auto_resolved_obj_notes.append(f"`{ba_obj['code']}` → Option **{opt_id}** ({opt_title})")
+                    actions.append(f"autonomous.resolve_objection({ba_obj['code']}={opt_id})")
+                has_blocking_obj = False
+
+            for o in self.store.list_objections(project_id):
+                if o.get("status") != "resolved" and o.get("target_artifact") == "requirement":
+                    if ba_obj and o.get("id") == ba_obj.get("id"):
+                        continue
+                    opts = o.get("options_json") or o.get("options") or []
+                    chosen_opt = next((x for x in opts if x.get("recommended")), opts[0] if opts else None)
+                    if chosen_opt:
+                        opt_id = str(chosen_opt.get("id") or "A")
+                        opt_title = str(chosen_opt.get("title") or "")
+                        self.store.resolve_objection(
+                            project_id,
+                            o["id"],
+                            option_id=opt_id,
+                            note=f"Chế độ autonomous tự động chọn phương án đề xuất: {opt_title}",
+                            decided_by="Autonomous",
+                        )
+                        auto_resolved_obj_notes.append(f"`{o['code']}` → Option **{opt_id}** ({opt_title})")
+                        actions.append(f"autonomous.resolve_objection({o['code']}={opt_id})")
 
         # Internal Parallel Review Gate: PM (Human alignment) + optional distinct BA:challenger (AC/contradiction audit)
         # Focused Re-check on `debate_round >= 1`: only re-run reviewer(s) that requested revision in prior round!
@@ -811,6 +903,17 @@ class PMBAStageMixin:
         ]
         if pm_review and pm_review.summary_for_human:
             summary_lines.extend(["", f"✅ **PM đã kiểm duyệt cùng BA ({debate_round} vòng chỉnh sửa):** {pm_review.summary_for_human}"])
+        if auto_resolved_q:
+            summary_lines.append("")
+            summary_lines.append("🤖 **Chế độ `autonomous` đã tự động chốt câu hỏi theo gợi ý mặc định:**")
+            for qid, qtxt, qdef in auto_resolved_q:
+                summary_lines.append(f"- `{qid}`: {qtxt} → *{qdef}*")
+        if auto_resolved_obj_notes:
+            summary_lines.append("")
+            summary_lines.append(
+                "🤖 **Chế độ `autonomous` đã tự động chọn phương án đề xuất cho phiếu phản biện:** "
+                + "; ".join(auto_resolved_obj_notes)
+            )
         if blocking_q:
             summary_lines.append("")
             summary_lines.append("Các câu hỏi cần bạn làm rõ trước khi chốt:")

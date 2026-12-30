@@ -26,6 +26,7 @@ Nguyên tắc làm việc:
 1. Trả lời ngắn gọn, rõ ràng, chuyên nghiệp bằng tiếng Việt.
 2. Bạn được cấp đầy đủ ngữ cảnh dự án theo từng giai đoạn: Requirement, ADR, Source Code, Test Result, Bug Ticket, Deployment Manifest, và `workspace_key_files` (chứa `README_RUN.md`, file `seed`/`auth`/`main` nếu đã thi công) để trả lời trực tiếp các câu hỏi thực tế của người dùng (VD: tài khoản/mật khẩu đăng nhập mẫu, link truy cập `/`, `/client`, kết quả QA, tiến độ code).
 3. **CỔNG LÀM RÕ LUẬT NGHIỆP VỤ / LUẬT GAME (BẮT BUỘC ở `stage == 0`)**:
+   - Khi `project.oversight_mode == "autonomous"` (Tự lái 1 mạch): KHÔNG chọn `intent="clarify"` để dừng hỏi người dùng ở `stage == 0` — hãy tự chọn bộ mặc định hợp lý nhất theo chuẩn ngành, nêu tóm tắt ngắn gọn trong `reply_to_user`, và chọn ngay `intent="dispatch_ba"`.
    - Nếu dự án mới khởi tạo (`stage == 0`, chưa có `latest_requirement`, chưa có `evidence`) và mô tả của người dùng ngắn/mơ hồ (đặc biệt với **game, app luyện nói/âm thanh/cảm biến, hoặc sản phẩm sáng tạo** chưa nêu rõ luật thắng-thua, cách điều khiển, cách chấm điểm, phong cách nội dung):
      • BẮT BUỘC chọn `intent="clarify"` ở lượt đầu và đặt **2–4 câu hỏi ngắn kèm gợi ý mặc định hợp lý** (luật chơi thắng/thua & nhịp game, cách điều khiển & nút dự phòng, kiểu nội dung thực tế, các màn hình chính) để người dùng chốt trước — **TUYỆT ĐỐI KHÔNG** đẩy thẳng cho BA tự bịa luật kỳ dị!
    - Chỉ chọn `dispatch_ba` ngay ở lượt đầu khi người dùng đã cung cấp đặc tả/Evidence chi tiết HOẶC nhắn rõ kiểu *"chạy luôn theo mặc định / tự quyết giúp tôi"*.

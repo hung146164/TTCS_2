@@ -437,8 +437,10 @@ class ArchitectStageMixin:
             f"spec_kit.analyze={spec_analysis['status']}({spec_analysis['score']}/100)",
         ]
 
-        # Handle optional Architect Objection (max 1 round -> escalate to user)
+        # Handle optional Architect Objection (max 1 round -> escalate to user; auto-resolve in autonomous mode)
+        mode = proj.get("oversight_mode", "steer")
         objection_note = ""
+        auto_resolved_arch_obj = False
         if envelope.objection:
             already_resolved = any(o["target_ref"] == envelope.objection.target_ref for o in resolved_objs)
             if not already_resolved:
@@ -453,16 +455,45 @@ class ArchitectStageMixin:
                     debate_round=1,
                 )
                 actions.append(f"objection.escalated({obj['code']})")
-                objection_note = f"\n\n⚠️ **Architect có gửi kèm phiếu phản biện `{obj['code']}` (`{obj['target_ref']}`)** — mời bạn chọn Option A/B ở thẻ bên dưới trước khi chốt Cổng #2."
+                if mode == "autonomous":
+                    opts = obj.get("options_json") or obj.get("options") or []
+                    chosen_opt = next((o for o in opts if o.get("recommended")), opts[0] if opts else None)
+                    if chosen_opt:
+                        opt_id = str(chosen_opt.get("id") or "A")
+                        opt_title = str(chosen_opt.get("title") or "")
+                        opt_summary = str(chosen_opt.get("summary") or "")
+                        self.store.resolve_objection(
+                            project_id,
+                            obj["id"],
+                            option_id=opt_id,
+                            note=f"Chế độ autonomous tự động chọn phương án đề xuất: {opt_title}",
+                            decided_by="Autonomous",
+                        )
+                        self.store.add_evidence(
+                            project_id,
+                            kind="note",
+                            title=f"Autonomous · Tự động chốt phản biện Kiến trúc ({obj['code']})",
+                            content=(
+                                f"Vấn đề ({obj['target_ref']}): {obj['reason']}\n"
+                                f"→ Tự động chọn Option {opt_id} ({opt_title}): {opt_summary}"
+                            ),
+                        )
+                        actions.append(f"autonomous.resolve_objection({obj['code']}={opt_id})")
+                        objection_note = (
+                            f"\n\n🤖 **Chế độ `autonomous` đã tự động chốt phiếu phản biện `{obj['code']}` "
+                            f"(`{obj['target_ref']}`)** → **Option {opt_id}: {opt_title}**."
+                        )
+                    auto_resolved_arch_obj = True
+                else:
+                    objection_note = f"\n\n⚠️ **Architect có gửi kèm phiếu phản biện `{obj['code']}` (`{obj['target_ref']}`)** — mời bạn chọn Option A/B ở thẻ bên dưới trước khi chốt Cổng #2."
 
-        has_new_blocking_obj = bool(
+        has_new_blocking_obj = False if auto_resolved_arch_obj else bool(
             envelope.objection
             and envelope.objection.severity == "blocking"
             and not any(o["target_ref"] == envelope.objection.target_ref for o in resolved_objs)
         )
         arch_payload = job.get("payload_json") or {}
         debate_round = int(arch_payload.get("debate_round") or 0)
-        mode = proj.get("oversight_mode", "steer")
 
         # Parallel Independent Reviews on ADR:
         # 1) Principal Tech Reviewer (`Architect:auditor` seat if explicitly assigned, else Cross-AI reviewer)
@@ -784,7 +815,10 @@ class ArchitectStageMixin:
             )
             actions.append(f"pm.review_architect=approved(rounds={debate_round})")
 
-        auto_gate2 = mode == "autonomous" and not has_new_blocking_obj and spec_analysis["status"] != "fail"
+        spec_ok_for_auto = (spec_analysis["status"] != "fail") or (
+            debate_round >= 1 and int(validation.get("task_count") or 0) > 0
+        )
+        auto_gate2 = mode == "autonomous" and not has_new_blocking_obj and spec_ok_for_auto
 
         if auto_gate2:
             for k in ("adr", "api_contract", "task_contract"):
@@ -805,10 +839,15 @@ class ArchitectStageMixin:
             first_code_job = self.enqueue_next_coding_task(project_id)
             if first_code_job:
                 actions.append(f"dispatch.coding({first_code_job['task_id']})")
+            spec_warn = (
+                " *(cảnh báo: Spec-Kit vẫn còn lỗi sau vòng phản biện — đã tự đi tiếp vì còn Task khả thi)*"
+                if spec_analysis["status"] == "fail"
+                else ""
+            )
             gate_line = (
-                f"Chế độ **`autonomous`**: Thiết kế đạt chuẩn → **Tự động chốt Cổng #2**, khởi tạo Git Workspace và giao gói đầu tiên **`{first_code_job['task_id']}`** cho phòng **Coding**."
+                f"Chế độ **`autonomous`**: Thiết kế đạt chuẩn → **Tự động chốt Cổng #2**, khởi tạo Git Workspace và giao gói đầu tiên **`{first_code_job['task_id']}`** cho phòng **Coding**.{spec_warn}"
                 if first_code_job
-                else "Chế độ **`autonomous`**: Đã tự động chốt Cổng #2 sang Giai đoạn 3."
+                else f"Chế độ **`autonomous`**: Đã tự động chốt Cổng #2 sang Giai đoạn 3.{spec_warn}"
             )
         else:
             actions.append("gate.opened(GATE-2)")
