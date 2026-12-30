@@ -76,24 +76,37 @@ for arg in "$@"; do
   esac
 done
 
-if [ "$BUILD_SANDBOXES" = "1" ]; then
-  echo "▶ [1/3] Build đầy đủ các ảnh CLI Worker & Sandbox (--profile images)..."
+if [ "$BUILD_SANDBOXES" = "1" ] || [ "$FORCE_REBUILD" = "1" ]; then
+  echo "▶ [1/3] Build đầy đủ các ảnh CLI Worker, Web & QA Sandbox (--profile images)..."
   docker compose --profile images build codex antigravity claude sandbox sandbox-node sandbox-qa
 else
   MISSING_CORE=()
-  for pair in "codex:ai-orchestrator-codex:latest" "antigravity:ai-orchestrator-antigravity:latest" "claude:ai-orchestrator-claude:latest" "sandbox:ai-orchestrator-sandbox:latest"; do
+  for pair in \
+    "codex:ai-orchestrator-codex:latest" \
+    "antigravity:ai-orchestrator-antigravity:latest" \
+    "claude:ai-orchestrator-claude:latest" \
+    "sandbox:ai-orchestrator-sandbox:latest" \
+    "sandbox-node:ai-orchestrator-sandbox-node:latest" \
+    "sandbox-qa:ai-orchestrator-sandbox-qa:latest"; do
     svc="${pair%%:*}"
     img="${pair#*:}"
-    if [ "$FORCE_REBUILD" = "1" ] || ! docker image inspect "$img" >/dev/null 2>&1; then
+    if ! docker image inspect "$img" >/dev/null 2>&1; then
       MISSING_CORE+=("$svc")
     fi
   done
   if [ "${#MISSING_CORE[@]}" -gt 0 ]; then
-    echo "▶ [1/3] Lần chạy đầu / Rebuild: đang build các ảnh cần thiết (${MISSING_CORE[*]})..."
+    echo "▶ [1/3] Lần chạy đầu: đang build các ảnh Worker, Web & QA Sandbox (${MISSING_CORE[*]})..."
     docker compose --profile images build "${MISSING_CORE[@]}"
   else
-    echo "▶ [1/3] Đã có sẵn các ảnh Worker & Sandbox cục bộ (bỏ qua bước tải/build)."
+    echo "▶ [1/3] Đã có sẵn các ảnh Worker, Web & QA Sandbox cục bộ (bỏ qua bước tải/build)."
   fi
+fi
+
+if [ "$BUILD_SANDBOXES" = "1" ] || [ "$FORCE_REBUILD" = "1" ] || ! docker image inspect "ai-orchestrator-sandbox-flutter:latest" >/dev/null 2>&1; then
+  echo "▶ [1b/3] Lần chạy đầu / Rebuild: đang build ảnh Sandbox Mobile/App (Flutter + Android SDK)..."
+  docker compose --profile mobile build sandbox-flutter
+else
+  echo "▶ [1b/3] Đã có sẵn ảnh Sandbox Mobile/App (sandbox-flutter) cục bộ (bỏ qua bước tải/build)."
 fi
 
 NEED_SVC_BUILD="$FORCE_REBUILD"

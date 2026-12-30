@@ -49,26 +49,49 @@ if "%WEB_PORT%"=="" set WEB_PORT=8040
 
 set MISSING_CORE=
 if "!FORCE_REBUILD!"=="1" (
-    set MISSING_CORE=codex antigravity claude sandbox
+    set MISSING_CORE=codex antigravity claude sandbox sandbox-node sandbox-qa
 ) else (
     docker image inspect ai-orchestrator-codex:latest >nul 2>&1 || set MISSING_CORE=!MISSING_CORE! codex
     docker image inspect ai-orchestrator-antigravity:latest >nul 2>&1 || set MISSING_CORE=!MISSING_CORE! antigravity
     docker image inspect ai-orchestrator-claude:latest >nul 2>&1 || set MISSING_CORE=!MISSING_CORE! claude
     docker image inspect ai-orchestrator-sandbox:latest >nul 2>&1 || set MISSING_CORE=!MISSING_CORE! sandbox
+    docker image inspect ai-orchestrator-sandbox-node:latest >nul 2>&1 || set MISSING_CORE=!MISSING_CORE! sandbox-node
+    docker image inspect ai-orchestrator-sandbox-qa:latest >nul 2>&1 || set MISSING_CORE=!MISSING_CORE! sandbox-qa
 )
 
 if defined MISSING_CORE (
-    echo [0/3] Lan chay dau / Rebuild: dang build anh CLI Worker va Sandbox loi:!MISSING_CORE!...
+    echo [0/3] Lan chay dau / Rebuild: dang build anh CLI Worker, Web ^& QA Sandbox:!MISSING_CORE!...
     docker compose --profile images build !MISSING_CORE!
     if errorlevel 1 (
         echo.
-        echo [LOI] Khong the build anh Worker/Sandbox. Kiem tra ket noi mang va chay lai.
+        echo [LOI] Khong the build anh Worker/Web/QA Sandbox. Kiem tra ket noi mang va chay lai.
         echo Cua so nay KHONG tu dong tat. Nhan phim bat ky hoac nut X de dong.
         pause
         exit /b 1
     )
 ) else (
-    echo [0/3] Da co san anh Worker va Sandbox da luu cuc bo ^(bo qua buoc tai/build^).
+    echo [0/3] Da co san anh Worker, Web ^& QA Sandbox cuc bo ^(bo qua buoc tai/build^).
+)
+
+set MISSING_MOBILE=
+if "!FORCE_REBUILD!"=="1" (
+    set MISSING_MOBILE=sandbox-flutter
+) else (
+    docker image inspect ai-orchestrator-sandbox-flutter:latest >nul 2>&1 || set MISSING_MOBILE=sandbox-flutter
+)
+
+if defined MISSING_MOBILE (
+    echo [0b/3] Lan chay dau / Rebuild: dang build anh Sandbox Mobile/App ^(Flutter + Android SDK^)...
+    docker compose --profile mobile build !MISSING_MOBILE!
+    if errorlevel 1 (
+        echo.
+        echo [LOI] Khong the build anh Sandbox Mobile/App ^(sandbox-flutter^). Kiem tra ket noi mang va chay lai.
+        echo Cua so nay KHONG tu dong tat. Nhan phim bat ky hoac nut X de dong.
+        pause
+        exit /b 1
+    )
+) else (
+    echo [0b/3] Da co san anh Sandbox Mobile/App ^(sandbox-flutter^) cuc bo ^(bo qua buoc tai/build^).
 )
 
 set NEED_SVC_BUILD=!FORCE_REBUILD!
