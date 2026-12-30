@@ -310,9 +310,12 @@ def _ensure_flutter_sdk_volume_seeded() -> bool:
                 except docker.errors.APIError:
                     pass
         sid = uuid.uuid4().hex
+        # Native Docker named-volume initialization: mounting an EMPTY volume at `/sdks/flutter`
+        # causes Docker Engine itself to copy `/sdks/flutter` (with uid=1000 ownership!) from
+        # `ai-orchestrator-sandbox-flutter:latest` into the volume — completely unprivileged!
         seed_cmd = (
-            'if [ ! -x /dst-sdk/bin/flutter ]; then cp -a /sdks/flutter/. /dst-sdk/; fi; '
-            'if [ ! -d /dst-cache/pub-cache ]; then cp -an /opt/flutter_seed_cache/. /dst-cache/ 2>/dev/null || true; fi'
+            'test -x /sdks/flutter/bin/flutter && '
+            '( [ -d /flutter-cache/pub-cache ] || cp -an /opt/flutter_seed_cache/. /flutter-cache/ 2>/dev/null || true )'
         )
         seeder = None
         try:
@@ -324,8 +327,8 @@ def _ensure_flutter_sdk_volume_seeded() -> bool:
                 command=['/bin/sh', '-lc', seed_cmd],
                 labels={'ai-orchestrator.sandbox': sid, 'ai-orchestrator.sandbox.mode': 'seed_sdk'},
                 volumes={
-                    FLUTTER_SDK_VOLUME: {'bind': '/dst-sdk', 'mode': 'rw'},
-                    FLUTTER_CACHE_VOLUME: {'bind': '/dst-cache', 'mode': 'rw'},
+                    FLUTTER_SDK_VOLUME: {'bind': '/sdks/flutter', 'mode': 'rw'},
+                    FLUTTER_CACHE_VOLUME: {'bind': '/flutter-cache', 'mode': 'rw'},
                 },
                 network_mode='none',
                 cap_drop=['ALL'],

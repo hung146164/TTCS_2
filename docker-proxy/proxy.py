@@ -85,7 +85,7 @@ def allowed(method, target, body):
                     and not body.get('Entrypoint')
                     and isinstance(cmd, list) and len(cmd) == 3 and cmd[0] == '/bin/sh' and cmd[1] == '-lc' and isinstance(cmd[2], str)
                     and workdir in ('/workspaces', '/sdks/flutter', '/')
-                    and len(binds) == 2 and set(binds) == {'ai-orchestrator-flutter-sdk:/dst-sdk:rw', 'ai-orchestrator-flutter-cache:/dst-cache:rw'}
+                    and len(binds) == 2 and set(binds) == {'ai-orchestrator-flutter-sdk:/sdks/flutter:rw', 'ai-orchestrator-flutter-cache:/flutter-cache:rw'}
                     and not host.get('Mounts')
                     and not host.get('Privileged') and not host.get('Devices') and not host.get('VolumesFrom')
                     and not host.get('CapAdd') and host.get('CapDrop') == ['ALL']

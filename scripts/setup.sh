@@ -110,10 +110,10 @@ if docker image inspect ai-orchestrator-sandbox-flutter:latest >/dev/null 2>&1; 
   docker volume create ai-orchestrator-flutter-sdk >/dev/null 2>&1 || true
   docker volume create ai-orchestrator-flutter-cache >/dev/null 2>&1 || true
   docker run --rm --network none --user 1000 \
-    -v ai-orchestrator-flutter-sdk:/dst-sdk \
-    -v ai-orchestrator-flutter-cache:/dst-cache \
+    -v ai-orchestrator-flutter-sdk:/sdks/flutter \
+    -v ai-orchestrator-flutter-cache:/flutter-cache \
     ai-orchestrator-sandbox-flutter:latest \
-    /bin/sh -lc 'if [ ! -x /dst-sdk/bin/flutter ]; then cp -a /sdks/flutter/. /dst-sdk/; fi; if [ ! -d /dst-cache/pub-cache ]; then cp -an /opt/flutter_seed_cache/. /dst-cache/ 2>/dev/null || true; fi'
+    /bin/sh -lc 'test -x /sdks/flutter/bin/flutter && ( [ -d /flutter-cache/pub-cache ] || cp -an /opt/flutter_seed_cache/. /flutter-cache/ 2>/dev/null || true )'
 fi
 
 NEED_SVC_BUILD="$FORCE_REBUILD"

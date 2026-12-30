@@ -95,7 +95,7 @@ if not errorlevel 1 (
     echo [0b/3] Dong bo Flutter SDK volume dung chung cho tat ca Worker ^(nhanh, chi seed 1 lan^)...
     docker volume create ai-orchestrator-flutter-sdk >nul 2>&1
     docker volume create ai-orchestrator-flutter-cache >nul 2>&1
-    docker run --rm --network none --user 1000 -v ai-orchestrator-flutter-sdk:/dst-sdk -v ai-orchestrator-flutter-cache:/dst-cache ai-orchestrator-sandbox-flutter:latest /bin/sh -lc "if [ ! -x /dst-sdk/bin/flutter ]; then cp -a /sdks/flutter/. /dst-sdk/; fi; if [ ! -d /dst-cache/pub-cache ]; then cp -an /opt/flutter_seed_cache/. /dst-cache/ 2>/dev/null || true; fi"
+    docker run --rm --network none --user 1000 -v ai-orchestrator-flutter-sdk:/sdks/flutter -v ai-orchestrator-flutter-cache:/flutter-cache ai-orchestrator-sandbox-flutter:latest /bin/sh -lc "test -x /sdks/flutter/bin/flutter && ( [ -d /flutter-cache/pub-cache ] || cp -an /opt/flutter_seed_cache/. /flutter-cache/ 2>/dev/null || true )"
 )
 
 set NEED_SVC_BUILD=!FORCE_REBUILD!
