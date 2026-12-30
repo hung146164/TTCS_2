@@ -81,7 +81,6 @@ services:
     security_opt:
       - no-new-privileges:true
     cap_drop: [ALL]
-    init: true
     healthcheck:
       test: [CMD, /opt/worker/bin/python, -c, "import urllib.request; urllib.request.urlopen('http://localhost:8090/health')"]
       interval: 10s
@@ -101,7 +100,6 @@ services:
     security_opt:
       - no-new-privileges:true
     cap_drop: [ALL]
-    init: true
     healthcheck:
       test: [CMD, /opt/worker/bin/python, -c, "import urllib.request; urllib.request.urlopen('http://localhost:8090/health')"]
       interval: 10s
@@ -123,7 +121,6 @@ services:
     security_opt:
       - no-new-privileges:true
     cap_drop: [ALL]
-    init: true
     healthcheck:
       test: [CMD, /opt/worker/bin/python, -c, "import urllib.request; urllib.request.urlopen('http://localhost:8090/health')"]
       interval: 10s

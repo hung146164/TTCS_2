@@ -236,7 +236,7 @@ def create(body: Create):
                     'ai-orchestrator-workspaces':{'bind':'/workspaces','mode':'rw'},
                 },
                 network=NETWORK,
-                init=True, cap_drop=['ALL'], security_opt=['no-new-privileges:true'],
+                cap_drop=['ALL'], security_opt=['no-new-privileges:true'],
                 mem_limit='2g', pids_limit=256, restart_policy={'Name':'unless-stopped'},
                 log_config=docker.types.LogConfig(type='json-file',config={'max-size':'5m','max-file':'2'}))
             obj.start()

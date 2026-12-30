@@ -239,3 +239,20 @@ def test_claude_template_and_osc8_oauth_url_extraction(manager):
     resp = client.get(f'/api/workers/{wid}/terminal').json()
     assert resp['auth_url'] == url
     assert 'Paste code here if prompted' in resp['output']
+
+
+def test_create_worker_omits_docker_init_for_snap_docker_compat(manager):
+    """Snap Docker raises `exec /sbin/docker-init: operation not permitted` when init=True with cap_drop ALL."""
+    client, _, daemon, _ = manager
+    created = MagicMock()
+    created.id = 'new-container-id'
+    created.name = 'ai-worker-new'
+    created.status = 'running'
+    daemon.containers.create.return_value = created
+    daemon.containers.get.return_value = created
+    resp = client.post('/api/workers', json={'name': 'SnapWorker', 'provider': 'antigravity'})
+    assert resp.status_code == 201
+    _, kwargs = daemon.containers.create.call_args
+    assert 'init' not in kwargs
+    assert kwargs['cap_drop'] == ['ALL']
+    assert kwargs['security_opt'] == ['no-new-privileges:true']
