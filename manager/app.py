@@ -256,6 +256,7 @@ class WorkerRunRequest(BaseModel):
     image_rels: list[str] = Field(default_factory=list, max_length=4)
     session_id: str = Field(default='', max_length=128)
     reasoning_effort: str = Field(default='', max_length=24)
+    allow_network: bool = False
 
 
 class WorkerAgenticRunRequest(BaseModel):

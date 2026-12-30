@@ -78,10 +78,10 @@ done
 
 if [ "$BUILD_SANDBOXES" = "1" ]; then
   echo "▶ [1/3] Build đầy đủ các ảnh CLI Worker & Sandbox (--profile images)..."
-  docker compose --profile images build codex antigravity sandbox sandbox-node sandbox-qa
+  docker compose --profile images build codex antigravity claude sandbox sandbox-node sandbox-qa
 else
   MISSING_CORE=()
-  for pair in "codex:ai-orchestrator-codex:latest" "antigravity:ai-orchestrator-antigravity:latest" "sandbox:ai-orchestrator-sandbox:latest"; do
+  for pair in "codex:ai-orchestrator-codex:latest" "antigravity:ai-orchestrator-antigravity:latest" "claude:ai-orchestrator-claude:latest" "sandbox:ai-orchestrator-sandbox:latest"; do
     svc="${pair%%:*}"
     img="${pair#*:}"
     if [ "$FORCE_REBUILD" = "1" ] || ! docker image inspect "$img" >/dev/null 2>&1; then

@@ -128,6 +128,10 @@ def test_manager_agentic_request_accepts_allow_network():
     assert req_default.allow_network is False
     req_allow = mod.WorkerAgenticRunRequest(prompt="hi", workdir_rel="proj/wt", allow_network=True)
     assert req_allow.allow_network is True
+    run_default = mod.WorkerRunRequest(prompt="hi")
+    assert run_default.allow_network is False
+    run_allow = mod.WorkerRunRequest(prompt="hi", allow_network=True)
+    assert run_allow.allow_network is True
 
 
 def test_worker_codex_allow_network_flag_in_source():

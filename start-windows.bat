@@ -13,7 +13,7 @@ echo.
 
 where docker >nul 2>&1
 if errorlevel 1 (
-    echo [LOI] May chua cai Docker Desktop!
+    echo [LOI] May chua cai Docker Desktop^^!
     echo Hay tai va cai Docker Desktop tai: https://www.docker.com/products/docker-desktop/
     echo.
     echo Cua so nay KHONG tu dong tat. Nhan phim bat ky hoac nut X de dong.
@@ -23,7 +23,7 @@ if errorlevel 1 (
 
 docker info >nul 2>&1
 if errorlevel 1 (
-    echo [LOI] Docker Desktop chua duoc mo!
+    echo [LOI] Docker Desktop chua duoc mo^^!
     echo Hay mo ung dung Docker Desktop, doi bieu tuong ca voi xanh len roi chay lai file nay.
     echo.
     echo Cua so nay KHONG tu dong tat. Nhan phim bat ky hoac nut X de dong.
@@ -49,10 +49,11 @@ if "%WEB_PORT%"=="" set WEB_PORT=8040
 
 set MISSING_CORE=
 if "!FORCE_REBUILD!"=="1" (
-    set MISSING_CORE=codex antigravity sandbox
+    set MISSING_CORE=codex antigravity claude sandbox
 ) else (
     docker image inspect ai-orchestrator-codex:latest >nul 2>&1 || set MISSING_CORE=!MISSING_CORE! codex
     docker image inspect ai-orchestrator-antigravity:latest >nul 2>&1 || set MISSING_CORE=!MISSING_CORE! antigravity
+    docker image inspect ai-orchestrator-claude:latest >nul 2>&1 || set MISSING_CORE=!MISSING_CORE! claude
     docker image inspect ai-orchestrator-sandbox:latest >nul 2>&1 || set MISSING_CORE=!MISSING_CORE! sandbox
 )
 
@@ -67,7 +68,7 @@ if defined MISSING_CORE (
         exit /b 1
     )
 ) else (
-    echo [0/3] Da co san anh Worker va Sandbox da luu cuc bo (bo qua buoc tai/build).
+    echo [0/3] Da co san anh Worker va Sandbox da luu cuc bo ^(bo qua buoc tai/build^).
 )
 
 set NEED_SVC_BUILD=!FORCE_REBUILD!
@@ -87,7 +88,7 @@ if "!NEED_SVC_BUILD!"=="1" (
     echo [1/3] Lan chay dau / Rebuild: dang build va khoi dong cac dich vu nen tang...
     docker compose up -d --build
 ) else (
-    echo [1/3] Da co san image da luu cuc bo -> khoi dong nhanh (khong tai/build lai)...
+    echo [1/3] Da co san image da luu cuc bo -^> khoi dong nhanh ^(khong tai/build lai^)...
     docker compose up -d
 )
 
@@ -114,13 +115,13 @@ for /L %%i in (1,1,45) do (
 echo.
 if "%READY%"=="1" (
     echo ============================================================
-    echo   BUILD SUCCESS! AI ORCHESTRATOR DA SAN SANG!
+    echo   BUILD SUCCESS^^! AI ORCHESTRATOR DA SAN SANG^^!
     echo ============================================================
     echo   - AI Orchestrator : http://127.0.0.1:%WEB_PORT%
     echo   - Worker Manager  : http://127.0.0.1:8060
-    echo   - Tai lieu (/docs): http://127.0.0.1:%WEB_PORT%/docs
-    echo   - Lan sau bat lai : nhap dup start-windows.bat (~3 giay, khong tai lai)
-    echo   - Khi muon tat    : nhap dup stop-windows.bat (giu nguyen du lieu)
+    echo   - Tai lieu ^(/docs^): http://127.0.0.1:%WEB_PORT%/docs
+    echo   - Lan sau bat lai : nhap dup start-windows.bat ^(~3 giay, khong tai lai^)
+    echo   - Khi muon tat    : nhap dup stop-windows.bat ^(giu nguyen du lieu^)
     echo   - Khi cap nhat git: chay start-windows.bat --rebuild
     echo.
     echo Dang tu dong mo trinh duyet...
