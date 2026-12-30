@@ -49,6 +49,8 @@ def allowed(method, target, body):
             return True
         wid = (body.get('Labels') or {}).get(LABEL, '')
         return bool(re.fullmatch('[a-f0-9]{32}', wid)) and vol_name == f'ai-worker-{wid}-auth'
+    if method == 'GET' and path in ('/volumes/ai-orchestrator-flutter-sdk', '/volumes/ai-orchestrator-flutter-cache'):
+        return True
     m = re.fullmatch(r'/volumes/(ai-worker-[a-f0-9]{32}-auth)', path)
     if m and method in ('GET','DELETE'):
         return owned('volumes', m[1])
