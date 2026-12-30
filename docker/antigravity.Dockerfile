@@ -8,7 +8,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     sqlite3 \
     nodejs \
     npm \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && git config --system --add safe.directory '*'
 COPY docker/antigravity-release.json docker/install-antigravity.py /tmp/
 RUN python /tmp/install-antigravity.py && rm /tmp/install-antigravity.py /tmp/antigravity-release.json
 RUN python -m venv /opt/worker && /opt/worker/bin/pip install --no-cache-dir fastapi uvicorn

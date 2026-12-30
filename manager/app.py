@@ -27,6 +27,11 @@ TEMPLATES = {
     'antigravity': ('ai-orchestrator-antigravity:latest', '/home/node', ['agy']),
     'claude': ('ai-orchestrator-claude:latest', '/home/node', ['claude', 'auth', 'login']),
 }
+FLUTTER_SDK_VOLUME = 'ai-orchestrator-flutter-sdk'
+FLUTTER_CACHE_VOLUME = 'ai-orchestrator-flutter-cache'
+FLUTTER_SANDBOX_IMAGE = 'ai-orchestrator-sandbox-flutter:latest'
+WORKER_BASE_PATH = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
+_flutter_seed_lock = threading.Lock()
 client = docker.from_env()
 app = FastAPI(title='AI Worker Manager')
 lock = threading.RLock()
@@ -79,8 +84,12 @@ with db() as c:
 
 
 async def _startup_refresh_worker_accounts():
-    """After Manager starts/restarts, gently re-sync /account for running workers so UI never falsely shows stale auth."""
+    """After Manager starts/restarts, seed shared Flutter SDK volume (if image present) and re-sync /account."""
     await asyncio.sleep(3.0)
+    try:
+        await asyncio.to_thread(_ensure_flutter_sdk_volume_seeded)
+    except Exception:
+        pass
     try:
         with db() as c:
             rows = [dict(r) for r in c.execute('SELECT * FROM workers')]
@@ -283,10 +292,111 @@ def workers():
 class Create(BaseModel):
     name: str = Field(min_length=1, max_length=100)
     provider: str
+def _ensure_flutter_sdk_volume_seeded() -> bool:
+    """Idempotently seed shared Flutter SDK + Pub cache volumes from `ai-orchestrator-sandbox-flutter:latest`."""
+    with _flutter_seed_lock:
+        try:
+            client.images.get(FLUTTER_SANDBOX_IMAGE)
+        except docker.errors.ImageNotFound:
+            return False
+        except Exception:
+            return False
+        for vol_name in (FLUTTER_SDK_VOLUME, FLUTTER_CACHE_VOLUME):
+            try:
+                client.volumes.get(vol_name)
+            except docker.errors.NotFound:
+                try:
+                    client.volumes.create(vol_name, driver='local')
+                except docker.errors.APIError:
+                    pass
+        sid = uuid.uuid4().hex
+        seed_cmd = (
+            'if [ ! -x /dst-sdk/bin/flutter ]; then cp -a /sdks/flutter/. /dst-sdk/; fi; '
+            'if [ ! -d /dst-cache/pub-cache ]; then cp -an /opt/flutter_seed_cache/. /dst-cache/ 2>/dev/null || true; fi'
+        )
+        seeder = None
+        try:
+            seeder = client.containers.create(
+                FLUTTER_SANDBOX_IMAGE,
+                name=f'ai-sdk-seed-{sid[:12]}',
+                user='1000',
+                working_dir='/workspaces',
+                command=['/bin/sh', '-lc', seed_cmd],
+                labels={'ai-orchestrator.sandbox': sid, 'ai-orchestrator.sandbox.mode': 'seed_sdk'},
+                volumes={
+                    FLUTTER_SDK_VOLUME: {'bind': '/dst-sdk', 'mode': 'rw'},
+                    FLUTTER_CACHE_VOLUME: {'bind': '/dst-cache', 'mode': 'rw'},
+                },
+                network_mode='none',
+                cap_drop=['ALL'],
+                security_opt=['no-new-privileges:true'],
+                mem_limit='1g',
+                pids_limit=128,
+            )
+            seeder.start()
+            res = seeder.wait(timeout=180)
+            return int((res or {}).get('StatusCode', 1)) == 0
+        except Exception:
+            return False
+        finally:
+            if seeder is not None:
+                try:
+                    seeder.remove(force=True)
+                except Exception:
+                    pass
+
+
+def _build_worker_create_kwargs(
+    wid: str,
+    provider: str,
+    image: str,
+    volume_name: str,
+    directory: str,
+    *,
+    include_flutter: bool,
+) -> dict:
+    env = {
+        'CLI_PROVIDER': provider,
+        'NO_BROWSER': 'true',
+        'GIT_CONFIG_COUNT': '1',
+        'GIT_CONFIG_KEY_0': 'safe.directory',
+        'GIT_CONFIG_VALUE_0': '*',
+        **({'SSH_CONNECTION': '127.0.0.1 1 127.0.0.1 22'} if provider == 'antigravity' else {}),
+    }
+    volumes = {
+        volume_name: {'bind': directory, 'mode': 'rw'},
+        'ai-orchestrator-workspaces': {'bind': '/workspaces', 'mode': 'rw'},
+    }
+    if include_flutter:
+        volumes[FLUTTER_SDK_VOLUME] = {'bind': '/sdks/flutter', 'mode': 'rw'}
+        volumes[FLUTTER_CACHE_VOLUME] = {'bind': '/flutter-cache', 'mode': 'rw'}
+        env.update({
+            'FLUTTER_HOME': '/sdks/flutter',
+            'PUB_CACHE': '/flutter-cache/pub-cache',
+            'FLUTTER_SUPPRESS_ANALYTICS': 'true',
+            'CI': 'true',
+            'PATH': f'/sdks/flutter/bin:/sdks/flutter/bin/cache/dart-sdk/bin:{WORKER_BASE_PATH}',
+        })
+    return {
+        'name': 'ai-worker-' + wid,
+        'labels': {LABEL: wid},
+        'environment': env,
+        'volumes': volumes,
+        'network': NETWORK,
+        'cap_drop': ['ALL'],
+        'security_opt': ['no-new-privileges:true'],
+        'mem_limit': '3g',
+        'pids_limit': 384,
+        'restart_policy': {'Name': 'unless-stopped'},
+        'log_config': docker.types.LogConfig(type='json-file', config={'max-size': '5m', 'max-file': '2'}),
+    }
+
+
 @app.post('/api/workers', status_code=201)
 def create(body: Create):
     if body.provider not in TEMPLATES:
         raise HTTPException(422, 'Chỉ hỗ trợ Codex, Antigravity hoặc Claude Code')
+    include_flutter = _ensure_flutter_sdk_volume_seeded()
     with lock:
         wid = uuid.uuid4().hex
         image, directory, _ = TEMPLATES[body.provider]
@@ -302,16 +412,10 @@ def create(body: Create):
         volume = client.volumes.create(volume_name, labels={LABEL: wid})
         obj = None
         try:
-            obj = client.containers.create(image, name='ai-worker-'+wid, labels={LABEL: wid},
-                environment={'CLI_PROVIDER':body.provider, 'NO_BROWSER':'true', **({'SSH_CONNECTION':'127.0.0.1 1 127.0.0.1 22'} if body.provider == 'antigravity' else {})},
-                volumes={
-                    volume_name:{'bind':directory,'mode':'rw'},
-                    'ai-orchestrator-workspaces':{'bind':'/workspaces','mode':'rw'},
-                },
-                network=NETWORK,
-                cap_drop=['ALL'], security_opt=['no-new-privileges:true'],
-                mem_limit='2g', pids_limit=256, restart_policy={'Name':'unless-stopped'},
-                log_config=docker.types.LogConfig(type='json-file',config={'max-size':'5m','max-file':'2'}))
+            kw = _build_worker_create_kwargs(
+                wid, body.provider, image, volume_name, directory, include_flutter=include_flutter
+            )
+            obj = client.containers.create(image, **kw)
             obj.start()
             with db() as c:
                 c.execute('INSERT INTO workers VALUES (?,?,?,?,?,?,?,?)',(wid,body.name.strip(),body.provider,obj.id,volume_name,'untested','Chưa kiểm tra',None))
@@ -321,6 +425,55 @@ def create(body: Create):
             volume.remove()
             raise
     return worker(wid)
+
+
+@app.post('/api/workers/recreate-all')
+def recreate_all_workers():
+    """Recreate all managed CLI workers to attach the shared Flutter SDK volume while preserving 100% of auth volumes."""
+    include_flutter = _ensure_flutter_sdk_volume_seeded()
+    recreated: list[str] = []
+    skipped: list[dict] = []
+    with lock:
+        with db() as c:
+            rows = [dict(r) for r in c.execute('SELECT * FROM workers ORDER BY name')]
+        for r in rows:
+            wid = r['id']
+            if sessions.get(wid, {}).get('active'):
+                skipped.append({'id': wid, 'name': r['name'], 'reason': 'interactive_login_active'})
+                continue
+            image, directory, _ = TEMPLATES[r['provider']]
+            try:
+                client.images.get(image)
+            except docker.errors.ImageNotFound:
+                skipped.append({'id': wid, 'name': r['name'], 'reason': f'missing_image:{image}'})
+                continue
+            old_name = 'ai-worker-' + wid
+            for ref in (r.get('container_id'), old_name):
+                if not ref:
+                    continue
+                try:
+                    old_obj = client.containers.get(ref)
+                    old_obj.remove(force=True)
+                except docker.errors.NotFound:
+                    pass
+                except Exception:
+                    pass
+            # Wait briefly until Docker releases container name
+            for _ in range(15):
+                try:
+                    client.containers.get(old_name)
+                    time.sleep(0.2)
+                except docker.errors.NotFound:
+                    break
+            kw = _build_worker_create_kwargs(
+                wid, r['provider'], image, r['volume'], directory, include_flutter=include_flutter
+            )
+            new_obj = client.containers.create(image, **kw)
+            new_obj.start()
+            with db() as c:
+                c.execute('UPDATE workers SET container_id=? WHERE id=?', (new_obj.id, wid))
+            recreated.append(r['name'])
+    return {'ok': True, 'flutter_mounted': include_flutter, 'recreated': recreated, 'skipped': skipped}
 
 class WorkerRunRequest(BaseModel):
     prompt: str = Field(min_length=1, max_length=300000)

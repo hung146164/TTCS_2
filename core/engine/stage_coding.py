@@ -875,7 +875,10 @@ class CodingStageMixin:
                 "Dự án đang dùng stack `flutter-mobile` (Flutter 3 + Material 3, Android APK + Web Preview). "
                 "Khung `android/`, `web/`, `pubspec.yaml` đã được scaffold sẵn — hãy tập trung viết mã Dart sạch đẹp trong `lib/` và widget test trong `test/`, "
                 "KHÔNG xóa thư mục `android/` hoặc `web/`, ưu tiên thư viện chuẩn Material 3 / Cupertino (không đòi tải gói mạng nếu `network_install=block`). "
-                "Lệnh `flutter analyze` và `flutter test` sẽ được Orchestrator chạy tự động ngay sau đó trong container `sandbox-flutter` chuyên biệt."
+                "Flutter SDK ĐÃ ĐƯỢC MOUNT SẴN trong `PATH` (`flutter`, `dart`, `PUB_CACHE=/flutter-cache/pub-cache`) — **TUYỆT ĐỐI KHÔNG** tải lại Flutter SDK vào `/tmp`! "
+                "Hãy chủ động chạy `flutter analyze --no-pub --no-fatal-infos` và `flutter test --reporter expanded --no-pub <các_file_test_liên_quan>` "
+                "ngay trong shell của worktree và sửa sạch 100% lỗi biên dịch/analyze/widget test trước khi hoàn tất! "
+                "Sau khi bạn nộp, Orchestrator vẫn sẽ kiểm định độc lập lại trong `sandbox-flutter` (`--network none`)."
             )
 
         def _build_agentic_mission(extra_note: str = "") -> str:

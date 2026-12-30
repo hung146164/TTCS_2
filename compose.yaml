@@ -178,6 +178,8 @@ volumes:
   app-data:
   workspaces-data:
     name: ai-orchestrator-workspaces
+  flutter-sdk:
+    name: ai-orchestrator-flutter-sdk
   flutter-cache:
     name: ai-orchestrator-flutter-cache
   adb-keys:

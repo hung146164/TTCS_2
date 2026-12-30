@@ -105,6 +105,17 @@ else
   fi
 fi
 
+if docker image inspect ai-orchestrator-sandbox-flutter:latest >/dev/null 2>&1; then
+  echo "▶ [1b/3] Đồng bộ Flutter SDK volume dùng chung cho tất cả Worker (nhanh, chỉ seed 1 lần)..."
+  docker volume create ai-orchestrator-flutter-sdk >/dev/null 2>&1 || true
+  docker volume create ai-orchestrator-flutter-cache >/dev/null 2>&1 || true
+  docker run --rm --network none --user 1000 \
+    -v ai-orchestrator-flutter-sdk:/dst-sdk \
+    -v ai-orchestrator-flutter-cache:/dst-cache \
+    ai-orchestrator-sandbox-flutter:latest \
+    /bin/sh -lc 'if [ ! -x /dst-sdk/bin/flutter ]; then cp -a /sdks/flutter/. /dst-sdk/; fi; if [ ! -d /dst-cache/pub-cache ]; then cp -an /opt/flutter_seed_cache/. /dst-cache/ 2>/dev/null || true; fi'
+fi
+
 NEED_SVC_BUILD="$FORCE_REBUILD"
 if [ "$NEED_SVC_BUILD" = "0" ]; then
   for svc in web manager docker-proxy; do

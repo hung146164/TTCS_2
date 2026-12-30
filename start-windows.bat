@@ -90,6 +90,14 @@ if defined MISSING_ALL (
     echo [0/3] Da co san du 7 anh Worker, Web, QA ^& Mobile Sandbox cuc bo ^(bo qua buoc tai/build^).
 )
 
+docker image inspect ai-orchestrator-sandbox-flutter:latest >nul 2>&1
+if not errorlevel 1 (
+    echo [0b/3] Dong bo Flutter SDK volume dung chung cho tat ca Worker ^(nhanh, chi seed 1 lan^)...
+    docker volume create ai-orchestrator-flutter-sdk >nul 2>&1
+    docker volume create ai-orchestrator-flutter-cache >nul 2>&1
+    docker run --rm --network none --user 1000 -v ai-orchestrator-flutter-sdk:/dst-sdk -v ai-orchestrator-flutter-cache:/dst-cache ai-orchestrator-sandbox-flutter:latest /bin/sh -lc "if [ ! -x /dst-sdk/bin/flutter ]; then cp -a /sdks/flutter/. /dst-sdk/; fi; if [ ! -d /dst-cache/pub-cache ]; then cp -an /opt/flutter_seed_cache/. /dst-cache/ 2>/dev/null || true; fi"
+)
+
 set NEED_SVC_BUILD=!FORCE_REBUILD!
 if "!NEED_SVC_BUILD!"=="0" (
     set HAS_WEB=

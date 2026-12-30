@@ -42,8 +42,13 @@ def allowed(method, target, body):
         img_name = path[len('/images/'):-len('/json')]
         return img_name in IMAGES or img_name in sandbox_images
     if method == 'POST' and path == '/volumes/create':
-        wid = (body.get('Labels') or {}).get(LABEL,'')
-        return bool(re.fullmatch('[a-f0-9]{32}',wid)) and body.get('Name') == f'ai-worker-{wid}-auth' and not body.get('DriverOpts') and body.get('Driver','local') in ('','local')
+        vol_name = body.get('Name', '')
+        if body.get('DriverOpts') or body.get('Driver', 'local') not in ('', 'local'):
+            return False
+        if vol_name in ('ai-orchestrator-flutter-sdk', 'ai-orchestrator-flutter-cache'):
+            return True
+        wid = (body.get('Labels') or {}).get(LABEL, '')
+        return bool(re.fullmatch('[a-f0-9]{32}', wid)) and vol_name == f'ai-worker-{wid}-auth'
     m = re.fullmatch(r'/volumes/(ai-worker-[a-f0-9]{32}-auth)', path)
     if m and method in ('GET','DELETE'):
         return owned('volumes', m[1])
@@ -69,6 +74,24 @@ def allowed(method, target, body):
                     and set(binds) == {'ai-orchestrator-workspaces:/workspaces:rw', 'ai-orchestrator-flutter-cache:/flutter-cache:rw'}
                 )
             )
+            if mode == 'seed_sdk':
+                return (
+                    image == 'ai-orchestrator-sandbox-flutter:latest'
+                    and bool(re.fullmatch('[a-f0-9]{32}', sid))
+                    and not labels.get(LABEL)
+                    and body.get('User', '') in ('sandbox', '1000')
+                    and not body.get('Entrypoint')
+                    and isinstance(cmd, list) and len(cmd) == 3 and cmd[0] == '/bin/sh' and cmd[1] == '-lc' and isinstance(cmd[2], str)
+                    and workdir in ('/workspaces', '/sdks/flutter', '/')
+                    and len(binds) == 2 and set(binds) == {'ai-orchestrator-flutter-sdk:/dst-sdk:rw', 'ai-orchestrator-flutter-cache:/dst-cache:rw'}
+                    and not host.get('Mounts')
+                    and not host.get('Privileged') and not host.get('Devices') and not host.get('VolumesFrom')
+                    and not host.get('CapAdd') and host.get('CapDrop') == ['ALL']
+                    and host.get('SecurityOpt') == ['no-new-privileges:true']
+                    and not host.get('PidMode') and not host.get('IpcMode')
+                    and 0 < host.get('Memory', 0) <= max_mem and 0 < host.get('PidsLimit', 0) <= max_pids
+                    and host.get('NetworkMode') == 'none' and not host.get('PortBindings')
+                )
             base_ok = (
                 bool(re.fullmatch('[a-f0-9]{32}', sid))
                 and not labels.get(LABEL)
@@ -113,9 +136,15 @@ def allowed(method, target, body):
         binds = host.get('Binds') or []
         destination = '/home/node/.codex' if image == 'ai-orchestrator-codex:latest' else '/home/node'
         auth_bind = f'ai-worker-{wid}-auth:{destination}:rw'
+        optional_worker_binds = {
+            'ai-orchestrator-workspaces:/workspaces:rw',
+            'ai-orchestrator-flutter-sdk:/sdks/flutter:rw',
+            'ai-orchestrator-flutter-cache:/flutter-cache:rw',
+        }
         allowed_binds = (
-            binds == [auth_bind]
-            or set(binds) == {auth_bind, 'ai-orchestrator-workspaces:/workspaces:rw'} and len(binds) == 2
+            auth_bind in binds
+            and len(binds) == len(set(binds))
+            and (set(binds) - {auth_bind}).issubset(optional_worker_binds)
         )
         return (bool(re.fullmatch('[a-f0-9]{32}',wid)) and image in IMAGES
             and body.get('User','') in ('','node','1000') and not body.get('Entrypoint') and not body.get('Cmd')
@@ -125,7 +154,7 @@ def allowed(method, target, body):
             and host.get('SecurityOpt') == ['no-new-privileges:true']
             and not host.get('PortBindings') and not host.get('PidMode') and not host.get('IpcMode')
             and host.get('NetworkMode') == NETWORK and set(network).issubset({NETWORK})
-            and host.get('Memory',0) <= 2147483648 and host.get('PidsLimit',0) <= 256)
+            and host.get('Memory',0) <= 3221225472 and host.get('PidsLimit',0) <= 512)
     m = re.fullmatch(r'/containers/([a-zA-Z0-9_-]+)(?:/(json|start|stop|restart|wait|logs|exec))?',path)
     if m and owned('containers',m[1]):
         action = m[2]
