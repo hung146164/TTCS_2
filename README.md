@@ -46,10 +46,10 @@ bash scripts/stop-all.sh   # Dừng hệ thống (giữ nguyên dữ liệu tron
 > ```
 > *(Hoặc làm theo lệnh cấp quyền nhóm `docker` mà `setup.sh` tự nhận diện cho Docker Engine / Snap Docker / Docker Desktop.)*
 
-- **Dựng thêm image Worker & Sandbox** *(chạy 1 lần đầu khi muốn dùng CLI Worker và chạy kiểm thử thật trong Sandbox; `start-windows.bat` chỉ dựng 4 dịch vụ nền cho nhẹ)*:
+- **Dựng thêm ảnh Worker & Sandbox nâng cao** *(lần chạy đầu `setup.sh` và `start-windows.bat` đã tự động build sẵn `codex`, `antigravity` và `sandbox` Python; chạy thêm lệnh sau nếu cần thêm `claude`, Node.js, Playwright QA hoặc Flutter)*:
 
 ```bash
-# Cho dự án Web (Python/Node) & CLI Worker (Codex, Antigravity, Claude Code):
+# Đủ toàn bộ CLI Worker (thêm Claude Code) & Sandbox Web/Node/Playwright QA:
 docker compose --profile images build
 
 # Thêm cho dự án Mobile Flutter:
