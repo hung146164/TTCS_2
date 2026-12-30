@@ -149,8 +149,8 @@ def health():
         'ready': True,
         'provider': provider,
         'worker_version': WORKER_PROTOCOL_VERSION,
-        'supports_usage': provider in ('antigravity', 'claude_code', 'codex'),
-        'supports_sessions': provider in ('antigravity', 'codex'),
+        'supports_usage': provider in ('antigravity', 'claude', 'claude_code', 'codex'),
+        'supports_sessions': provider in ('antigravity', 'claude', 'codex'),
         'agentic_workspace': os.path.isdir('/workspaces'),
     }
 
@@ -212,6 +212,76 @@ def parse_codex_jsonl(stdout_text: str) -> tuple[str, str, dict[str, int]]:
     )
     return thread_id, last_msg, usage
 
+
+def parse_claude_json(stdout_text: str) -> tuple[dict | None, str, str, dict[str, int], int]:
+    """Parse `claude -p --output-format json` payload into `(obj, result_text, session_id, usage, num_turns)`."""
+    raw = (stdout_text or '').strip()
+    if not raw:
+        return None, '', '', {}, 1
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return None, '', '', {}, 1
+    obj = None
+    if isinstance(parsed, dict):
+        obj = parsed
+    elif isinstance(parsed, list):
+        for item in reversed(parsed):
+            if isinstance(item, dict) and item.get('type') == 'result':
+                obj = item
+                break
+        if obj is None:
+            for item in reversed(parsed):
+                if isinstance(item, dict) and 'result' in item:
+                    obj = item
+                    break
+    if not isinstance(obj, dict):
+        return None, '', '', {}, 1
+    result_text = str(obj.get('result') or '')
+    session_id = str(obj.get('session_id') or '').strip()
+    num_turns = int(obj.get('num_turns') or 1)
+    raw_u = obj.get('usage') if isinstance(obj.get('usage'), dict) else {}
+    in_tok = int(raw_u.get('input_tokens') or 0)
+    out_tok = int(raw_u.get('output_tokens') or 0)
+    cache_read = int(raw_u.get('cache_read_input_tokens') or raw_u.get('cache_read_tokens') or 0)
+    cache_create = int(raw_u.get('cache_creation_input_tokens') or 0)
+    total = in_tok + out_tok + cache_read + cache_create
+    usage = (
+        {
+            'input_tokens': in_tok + cache_create,
+            'output_tokens': out_tok,
+            'thinking_tokens': 0,
+            'cache_read_tokens': cache_read,
+            'total_tokens': total,
+        }
+        if total > 0
+        else {}
+    )
+    return obj, result_text, session_id, usage, num_turns
+
+
+def claude_probe_result(returncode: int, stdout: bytes, stderr: bytes) -> dict:
+    raw = stdout.decode(errors='replace')
+    obj, result_text, _, _, _ = parse_claude_json(raw)
+    if obj is None:
+        text = (stderr + stdout).decode(errors='replace')
+        low = text.lower()
+        if any(tok in low for tok in ('not logged in', 'please run /login', 'authentication', 'sign in', 'unauthorized')):
+            detail = 'Chưa đăng nhập Claude Code. Nhấn Đăng nhập và hoàn tất xác thực tài khoản Anthropic.'
+        else:
+            detail = 'Claude Code không trả kết quả JSON hợp lệ. ' + safe_cli_text(text)
+        return {'status': 'error', 'detail': detail}
+    is_err = bool(obj.get('is_error'))
+    success = returncode == 0 and not is_err and result_text.strip() == 'OK'
+    return {
+        'status': 'ok' if success else 'error',
+        'detail': (
+            'Worker đã gọi model thành công'
+            if success
+            else safe_cli_text(str(result_text or obj.get('error') or stderr.decode(errors='replace') or 'Claude Code chưa hoàn tất phản hồi.'))
+        ),
+    }
+
 @asynccontextmanager
 async def _acquire_gate_briefly(timeout_s: float = 20.0):
     """Wait briefly for concurrent quick control calls (/account, /models, /probe) instead of failing immediately with 409."""
@@ -239,11 +309,34 @@ async def probe(body: Probe):
                 return {'status': 'error', 'detail': 'Không đọc được phiên Codex; hãy kiểm tra worker.'}
             if login.returncode:
                 return {'status': 'error', 'detail': 'Chưa đăng nhập Codex. Mở Worker Manager → Đăng nhập trên worker này, hoàn tất xác thực rồi Kiểm tra lại.'}
+        elif provider == 'claude':
+            login = await asyncio.create_subprocess_exec('claude', 'auth', 'status', cwd='/opt', stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, start_new_session=True)
+            try:
+                l_out, _ = await asyncio.wait_for(login.communicate(), 12)
+            except asyncio.TimeoutError:
+                await stop_model_process(login)
+                return {'status': 'error', 'detail': 'Không đọc được phiên Claude Code; hãy kiểm tra worker.'}
+            try:
+                l_data = json.loads(l_out.decode(errors='replace'))
+            except ValueError:
+                l_data = {}
+            if login.returncode != 0 or not (isinstance(l_data, dict) and l_data.get('loggedIn') is True):
+                return {'status': 'error', 'detail': 'Chưa đăng nhập Claude Code. Mở Worker Manager → Đăng nhập trên worker này, hoàn tất xác thực Anthropic rồi Kiểm tra lại.'}
         if body.model and not MODEL_ID.fullmatch(body.model):
             raise HTTPException(422, 'Model ID không hợp lệ')
         prompt = 'Reply with only OK. Do not use tools.'
         if provider == 'codex':
             args = ['codex', 'exec', '--ignore-user-config', '--ephemeral', '--skip-git-repo-check', '--sandbox', 'read-only']
+            if body.model:
+                args.extend(['--model', body.model])
+            args.append(prompt)
+        elif provider == 'claude':
+            args = [
+                'claude', '-p', '--output-format', 'json',
+                '--safe-mode', '--strict-mcp-config', '--disable-slash-commands',
+                '--no-session-persistence', '--tools', '',
+                '--permission-mode', 'plan', '--permission-prompts', 'none',
+            ]
             if body.model:
                 args.extend(['--model', body.model])
             args.append(prompt)
@@ -253,7 +346,7 @@ async def probe(body: Probe):
             if body.model:
                 args.extend(['--model', body.model])
             args.extend(['-p', prompt])
-        process = await asyncio.create_subprocess_exec(*args, cwd='/opt' if provider == 'antigravity' else '/workspace', stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, start_new_session=True)
+        process = await asyncio.create_subprocess_exec(*args, cwd='/opt' if provider in ('antigravity', 'claude') else '/workspace', stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, start_new_session=True)
         try:
             stdout, stderr = await asyncio.wait_for(process.communicate(), 60)
         except asyncio.TimeoutError:
@@ -262,6 +355,8 @@ async def probe(body: Probe):
             return {'status': 'error', 'detail': 'CLI quá 60 giây. Hãy đăng nhập trong worker và kiểm tra quota.'}
         if provider == 'antigravity':
             return antigravity_probe_result(process.returncode, stdout, stderr)
+        if provider == 'claude':
+            return claude_probe_result(process.returncode, stdout, stderr)
         success = process.returncode == 0 and 'OK' in stdout.decode(errors='replace')
         return {'status': 'ok' if success else 'error', 'detail': 'Worker đã gọi model thành công' if success else (stderr or stdout).decode(errors='replace')[-700:] or 'CLI không trả lời OK'}
 
@@ -386,7 +481,66 @@ async def account():
         provider = os.environ['CLI_PROVIDER']
         if provider == 'codex':
             return await codex_account()
+        if provider == 'claude':
+            return await claude_account()
         return await antigravity_account()
+
+
+async def claude_account():
+    process = await asyncio.create_subprocess_exec(
+        'claude', 'auth', 'status',
+        cwd='/opt',
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        start_new_session=True,
+    )
+    authenticated = None
+    auth_method = None
+    email = None
+    plan = None
+    detail = 'Chưa đọc được trạng thái đăng nhập Claude Code.'
+    try:
+        stdout, _stderr = await asyncio.wait_for(process.communicate(), 15)
+        raw = stdout.decode(errors='replace').strip()
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            data = {}
+        if isinstance(data, dict) and 'loggedIn' in data:
+            authenticated = bool(data.get('loggedIn'))
+            if authenticated:
+                auth_method = str(data.get('authMethod') or 'claudeai')
+                email = data.get('email') or None
+                plan = data.get('subscriptionType') or data.get('plan') or None
+                who = f' ({email})' if email else ''
+                plan_str = f' · gói {plan}' if plan else ''
+                detail = f'Đã đăng nhập Claude Code{who}{plan_str}. CLI chưa cung cấp quota dạng số.'
+            else:
+                detail = 'Chưa đăng nhập Claude Code. Nhấn Đăng nhập để xác thực tài khoản Anthropic.'
+        else:
+            authenticated = False if process.returncode != 0 else None
+            detail = 'Không đọc được JSON trạng thái từ claude auth status.'
+    except asyncio.TimeoutError:
+        await stop_model_process(process)
+        detail = 'Đọc trạng thái đăng nhập Claude Code quá thời gian; thử lại sau.'
+    payload = {
+        'provider': 'claude',
+        'authenticated': authenticated,
+        'auth_method': auth_method,
+        'checked_at': time.time(),
+        'quota': {
+            'status': 'unavailable',
+            'source': 'Claude Code CLI auth status',
+            'detail': detail,
+            'limits': [],
+        },
+    }
+    if email:
+        payload['email'] = email
+    if plan:
+        payload['plan'] = plan
+    return payload
 
 async def antigravity_account():
     # /usage is a native CLI quota command, not a model-generation prompt.
@@ -549,14 +703,46 @@ async def antigravity_models():
         await stop_model_process(process)
 
 
+async def claude_models():
+    process = await asyncio.create_subprocess_exec(
+        'claude', 'auth', 'status',
+        cwd='/opt',
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        start_new_session=True,
+    )
+    try:
+        stdout, _ = await asyncio.wait_for(process.communicate(), 15)
+        try:
+            data = json.loads(stdout.decode(errors='replace'))
+        except ValueError:
+            data = {}
+        if process.returncode != 0 or not (isinstance(data, dict) and data.get('loggedIn') is True):
+            raise RuntimeError('Claude Code not authenticated')
+        return {
+            'models': [
+                {'id': 'sonnet', 'name': 'Claude Sonnet (Latest Alias)', 'is_default': True},
+                {'id': 'opus', 'name': 'Claude Opus (Latest Alias)', 'is_default': False},
+                {'id': 'haiku', 'name': 'Claude Haiku (Latest Alias)', 'is_default': False},
+            ],
+            'source': 'Claude Code CLI aliases',
+        }
+    finally:
+        await stop_model_process(process)
+
+
 @app.get('/models')
 async def models():
     async with _acquire_gate_briefly(20.0):
         try:
-            if os.environ['CLI_PROVIDER'] == 'codex':
+            provider = os.environ['CLI_PROVIDER']
+            if provider == 'codex':
                 return await codex_models()
-            if os.environ['CLI_PROVIDER'] == 'antigravity':
+            if provider == 'antigravity':
                 return await antigravity_models()
+            if provider == 'claude':
+                return await claude_models()
             raise HTTPException(422, 'CLI này chưa hỗ trợ danh sách model')
         except (asyncio.TimeoutError, RuntimeError, ValueError, OSError):
             raise HTTPException(503, 'Chưa đọc được danh sách model từ CLI. Kiểm tra đăng nhập và thử tải lại.')
@@ -588,12 +774,13 @@ async def run_prompt(body: RunTask):
                     resolved_images.append(cand)
 
         eff_prompt = body.prompt
-        run_cwd = '/opt' if provider == 'antigravity' else '/workspace'
-        if provider == 'antigravity' and resolved_images:
+        run_cwd = '/opt' if provider in ('antigravity', 'claude') else '/workspace'
+        if provider in ('antigravity', 'claude') and resolved_images:
             run_cwd = str(resolved_images[0].parent.parent)
             img_list = ', '.join(str(p) for p in resolved_images)
+            read_hint = 'Read' if provider == 'claude' else 'read_file'
             eff_prompt = (
-                f"[VISUAL QA ATTACHMENT] Trước khi chấm điểm và trả về JSON, hãy dùng công cụ đọc ảnh (read_file) "
+                f"[VISUAL QA ATTACHMENT] Trước khi chấm điểm và trả về JSON, hãy dùng công cụ đọc ảnh ({read_hint}) "
                 f"để quan sát trực tiếp ảnh chụp màn hình thật của ứng dụng tại: {img_list}\n\n"
                 + eff_prompt
             )
@@ -641,6 +828,21 @@ async def run_prompt(body: RunTask):
                     args.extend(['--resume', use_sid])
                 if resolved_images:
                     args.append('--dangerously-skip-permissions')
+                if body.model:
+                    args.extend(['--model', body.model])
+            elif provider == 'claude':
+                args = [
+                    'claude', '-p', '--output-format', 'json',
+                    '--safe-mode', '--strict-mcp-config', '--disable-slash-commands',
+                ]
+                if resolved_images:
+                    args.extend(['--tools', 'Read', '--permission-mode', 'bypassPermissions'])
+                else:
+                    args.extend(['--tools', '', '--permission-mode', 'plan', '--permission-prompts', 'none'])
+                claude_effort = eff_effort or 'medium'
+                args.extend(['--effort', claude_effort])
+                if use_sid:
+                    args.extend(['--resume', use_sid])
                 if body.model:
                     args.extend(['--model', body.model])
             else:
@@ -722,6 +924,25 @@ async def run_prompt(body: RunTask):
                 'duration_s': elapsed,
                 'usage': usage,
                 'session_id': conv_id,
+                'resumed': bool(used_sid),
+            }
+
+        if provider == 'claude':
+            raw = stdout.decode(errors='replace')
+            obj, result_text, sid, usage, _ = parse_claude_json(raw)
+            if obj is None:
+                raise HTTPException(502, 'Claude Code không trả JSON hợp lệ: ' + safe_cli_text((stderr + stdout).decode(errors='replace')))
+            if rc != 0 or obj.get('is_error'):
+                err_msg = str(result_text or obj.get('error') or stderr.decode(errors='replace'))
+                raise HTTPException(502, 'Claude Code lỗi thực thi: ' + safe_cli_text(err_msg))
+            return {
+                'status': 'ok',
+                'text': result_text,
+                'model': body.model,
+                'provider': provider,
+                'duration_s': elapsed,
+                'usage': usage,
+                'session_id': sid or used_sid,
                 'resumed': bool(used_sid),
             }
 
@@ -815,6 +1036,18 @@ async def run_agentic_task(body: RunAgenticTask):
                     args.extend(['--resume', use_sid])
                 if body.model:
                     args.extend(['--model', body.model])
+            elif provider == 'claude':
+                args = [
+                    'claude', '-p', '--output-format', 'json',
+                    '--safe-mode', '--strict-mcp-config', '--disable-slash-commands',
+                    '--permission-mode', 'bypassPermissions',
+                ]
+                if eff_effort:
+                    args.extend(['--effort', eff_effort])
+                if use_sid:
+                    args.extend(['--resume', use_sid])
+                if body.model:
+                    args.extend(['--model', body.model])
             else:
                 raise HTTPException(422, f'CLI provider không hỗ trợ Agentic mode: {provider}')
 
@@ -897,6 +1130,27 @@ async def run_agentic_task(body: RunAgenticTask):
                 'num_turns': int(parsed.get('num_turns') or 1),
                 'mode': 'agentic_workspace',
                 'session_id': conv_id,
+                'resumed': bool(used_sid),
+            }
+
+        if provider == 'claude':
+            raw = stdout.decode(errors='replace')
+            obj, result_text, sid, usage, num_turns = parse_claude_json(raw)
+            if obj is None:
+                raise HTTPException(502, 'Claude Code Agentic không trả JSON hợp lệ: ' + safe_cli_text((stderr + stdout).decode(errors='replace')))
+            if rc != 0 or obj.get('is_error'):
+                err_msg = str(result_text or obj.get('error') or stderr.decode(errors='replace'))
+                raise HTTPException(502, 'Claude Code Agentic lỗi thực thi: ' + safe_cli_text(err_msg))
+            return {
+                'status': 'ok',
+                'text': result_text.strip() or 'Claude Code Agentic hoàn tất cập nhật mã nguồn trong worktree.',
+                'model': body.model,
+                'provider': provider,
+                'duration_s': elapsed,
+                'usage': usage,
+                'num_turns': num_turns,
+                'mode': 'agentic_workspace',
+                'session_id': sid or used_sid,
                 'resumed': bool(used_sid),
             }
 

@@ -41,7 +41,7 @@ bash scripts/stop-all.sh   # Dừng hệ thống (giữ nguyên dữ liệu tron
 - **Dựng thêm image Worker & Sandbox** *(chạy 1 lần đầu khi muốn dùng CLI Worker và chạy kiểm thử thật trong Sandbox; `start-windows.bat` chỉ dựng 4 dịch vụ nền cho nhẹ)*:
 
 ```bash
-# Cho dự án Web (Python/Node) & CLI Worker (Codex, Antigravity):
+# Cho dự án Web (Python/Node) & CLI Worker (Codex, Antigravity, Claude Code):
 docker compose --profile images build
 
 # Thêm cho dự án Mobile Flutter:
@@ -65,7 +65,7 @@ docker compose --profile mobile build sandbox-flutter
 2. Mở lần lượt các tab **Hồ sơ & Sơ đồ**, **Bảng việc**, **Sự kiện** và **Bộ nhớ Công ty** để xem trọn bộ dữ liệu mẫu 5 giai đoạn.
 
 ### Bước 2: Kết nối tài khoản AI & Phân công 6 vai trò
-1. Mở **`http://127.0.0.1:8060`**, tạo CLI Worker (`Codex` hoặc `Antigravity`), đăng nhập OAuth và chọn mô hình.
+1. Mở **`http://127.0.0.1:8060`**, tạo CLI Worker (`Codex`, `Antigravity` hoặc `Claude Code`), đăng nhập OAuth và chọn mô hình.
 2. Tại **`http://127.0.0.1:8040`** → tab **Đội ngũ AI**, bấm **Đồng bộ Worker** (hoặc thêm API Key, tự mã hóa Fernet) rồi gán cho 6 vai trò (`PM`, `BA`, `Architect`, `Coding`, `QA`, `Deploy`).
 3. Ghép 2 họ mô hình khác nhau giữa tác giả và người phản biện để bật **Cross-AI Review**, đồng thời có thể bật 2 đến 3 ghế Coding song song (`dev_1..dev_3`) và chuỗi dự phòng failover.
 

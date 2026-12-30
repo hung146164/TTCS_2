@@ -207,7 +207,7 @@ class ClaudeCodeCLIAdapter(BaseCLIAdapter):
     supports_usage = True
     supports_json_output = True
     installed_worker_image = "ai-orchestrator-claude:latest"
-    status = "experimental"
+    status = "ready"
 
     def build_run_args(
         self,

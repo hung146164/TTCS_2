@@ -227,3 +227,68 @@ def test_probe_rejects_flag_shaped_model_id_and_orders_model_before_prompt(monke
     assert res['status'] == 'ok'
     assert '--model' in captured[0]
     assert captured[0].index('--model') < captured[0].index('-p')
+
+
+def test_claude_json_parser_and_probe_result():
+    payload = {
+        'type': 'result',
+        'is_error': False,
+        'result': 'OK',
+        'session_id': 'sess-123456',
+        'num_turns': 2,
+        'usage': {
+            'input_tokens': 120,
+            'output_tokens': 15,
+            'cache_read_input_tokens': 800,
+            'cache_creation_input_tokens': 50,
+        },
+    }
+    obj, text, sid, usage, turns = worker.parse_claude_json(json.dumps(payload))
+    assert obj is not None and text == 'OK' and sid == 'sess-123456' and turns == 2
+    assert usage['input_tokens'] == 170
+    assert usage['output_tokens'] == 15
+    assert usage['cache_read_tokens'] == 800
+    assert usage['total_tokens'] == 985
+    assert worker.claude_probe_result(0, json.dumps(payload).encode(), b'')['status'] == 'ok'
+    err_payload = {**payload, 'is_error': True, 'result': 'Not logged in'}
+    assert worker.claude_probe_result(0, json.dumps(err_payload).encode(), b'')['status'] == 'error'
+    assert worker.claude_probe_result(1, b'not json', b'Please sign in https://claude.ai/oauth?secret=abc')['status'] == 'error'
+
+
+def test_claude_probe_and_account_and_models_mocked(monkeypatch):
+    import asyncio
+    monkeypatch.setenv('CLI_PROVIDER', 'claude')
+    calls = []
+
+    class FakeProc:
+        def __init__(self, rc, out, err=b''):
+            self.returncode = rc
+            self.pid = 77777
+            self._out = out
+            self._err = err
+        async def communicate(self, input=None):
+            return self._out, self._err
+
+    async def fake_exec(*args, **kwargs):
+        calls.append(args)
+        if args[:3] == ('claude', 'auth', 'status'):
+            return FakeProc(0, json.dumps({'loggedIn': True, 'authMethod': 'claudeai', 'email': 'dev@example.com'}).encode())
+        return FakeProc(0, json.dumps({'type': 'result', 'is_error': False, 'result': 'OK', 'session_id': 's-0001'}).encode())
+
+    monkeypatch.setattr(worker.asyncio, 'create_subprocess_exec', fake_exec)
+    acc = asyncio.run(worker.account())
+    assert acc['provider'] == 'claude'
+    assert acc['authenticated'] is True
+    assert acc['email'] == 'dev@example.com'
+
+    mods = asyncio.run(worker.models())
+    assert [m['id'] for m in mods['models']] == ['sonnet', 'opus', 'haiku']
+
+    res = asyncio.run(worker.probe(worker.Probe(model='sonnet')))
+    assert res['status'] == 'ok'
+    probe_cmd = calls[-1]
+    assert '--safe-mode' in probe_cmd
+    assert '--strict-mcp-config' in probe_cmd
+    assert '--no-session-persistence' in probe_cmd
+    assert '--tools' in probe_cmd and probe_cmd[probe_cmd.index('--tools') + 1] == ''
+    assert '--model' in probe_cmd and probe_cmd[probe_cmd.index('--model') + 1] == 'sonnet'

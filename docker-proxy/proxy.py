@@ -9,7 +9,7 @@ from urllib.parse import unquote, urlsplit
 import httpx
 
 LABEL = 'ai-orchestrator.managed'
-IMAGES = {'ai-orchestrator-codex:latest', 'ai-orchestrator-antigravity:latest'}
+IMAGES = {'ai-orchestrator-codex:latest', 'ai-orchestrator-antigravity:latest', 'ai-orchestrator-claude:latest'}
 NETWORK = 'ai-orchestrator-workers'
 executions = set()
 http = httpx.Client(transport=httpx.HTTPTransport(uds='/var/run/docker.sock'), base_url='http://docker', timeout=15)
@@ -136,7 +136,7 @@ def allowed(method, target, body):
         if method == 'POST' and action in ('start','stop','restart','wait'):
             return True
         if method == 'POST' and action == 'exec':
-            return body.get('Cmd') in (['codex','login','--device-auth'],['agy']) and body.get('User','') in ('','node','1000') and not body.get('Privileged')
+            return body.get('Cmd') in (['codex','login','--device-auth'],['agy'],['claude','auth','login'],['claude']) and body.get('User','') in ('','node','1000') and not body.get('Privileged')
     m = re.fullmatch(r'/exec/([a-f0-9]+)/(start|json|resize)',path)
     return bool(m and m[1] in executions and ((method=='POST' and m[2] in ('start','resize')) or (method=='GET' and m[2]=='json')))
 

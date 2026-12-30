@@ -54,7 +54,7 @@ CATALOG = [
     dict(id='compatible', name='OpenAI-compatible / Local', mode='api', model='', url='http://127.0.0.1:11434/v1', guide='Nhập endpoint /v1 và model của Ollama, vLLM, NVIDIA hoặc provider tương thích. Local có thể không cần key.', link='https://docs.ollama.com/openai'),
     dict(id='codex', name='Codex · tài khoản', mode='cli', model='', url='', guide='Cài Codex CLI trên máy chạy server, chạy codex login rồi đăng nhập tài khoản của bạn. Kết nối dùng phiên CLI của tài khoản hệ điều hành đang chạy ứng dụng.', link='https://docs.google.com/document/d/1OZkuLyHWd8iY9Q8gg9DH7-Yzw9l25w0sfQIwuMgOUV0/edit?usp=sharing'),
     dict(id='antigravity', name='Antigravity · tài khoản Google', mode='cli', model='', url='', guide='Khuyến nghị tạo worker Antigravity trong Worker Manager, đăng nhập Google rồi dùng loại Worker được quản lý. Chế độ host: cài Antigravity CLI chính thức và chạy agy một lần để đăng nhập.', link='https://antigravity.google/docs/install?tab=cli'),
-    dict(id='claude', name='Claude Code · tài khoản', mode='cli', model='', url='', guide='Cài Claude Code, chạy claude trên máy server và đăng nhập. Kết nối dùng phiên đăng nhập CLI hiện tại.', link='https://docs.google.com/document/d/1OZkuLyHWd8iY9Q8gg9DH7-Yzw9l25w0sfQIwuMgOUV0/edit?usp=sharing'),
+    dict(id='claude', name='Claude Code · tài khoản Anthropic', mode='cli', model='', url='', guide='Khuyến nghị tạo worker Claude Code trong Worker Manager (:8060), đăng nhập tài khoản Anthropic rồi đồng bộ sang Đội ngũ AI. Chế độ host: cài Claude Code và đăng nhập bằng lệnh claude auth login.', link='https://code.claude.com/docs/en/overview'),
 ]
 with sqlite3.connect(DATA / 'workspace.db') as db:
     db.execute('CREATE TABLE IF NOT EXISTS connections (id TEXT PRIMARY KEY, name TEXT, provider TEXT, model TEXT, endpoint TEXT, secret TEXT, status TEXT, detail TEXT, checked REAL)')
@@ -215,7 +215,7 @@ def state():
             elif item['id'] == 'antigravity':
                 item['guide'] = 'Mở Worker Manager → tạo Antigravity → Đăng nhập Google → Hoàn tất & kiểm tra. Sau đó chọn Worker được quản lý trong Orchestrator để gắn worker vào role. Phiên Gemini CLI cũ không được chuyển tự động.'
             elif item['id'] == 'claude':
-                item['guide'] = 'Chưa có worker Claude trong bộ Docker hiện tại. Hãy dùng Anthropic API hoặc cấu hình worker Claude riêng.'
+                item['guide'] = 'Mở Worker Manager (:8060) → tạo worker Claude Code → Đăng nhập Anthropic → Hoàn tất & kiểm tra, sau đó đồng bộ sang Đội ngũ AI.'
     with connect() as db:
         assignments = dict(db.execute('SELECT role,connection_id FROM roles').fetchall())
         active_limits = {

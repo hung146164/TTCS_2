@@ -148,3 +148,15 @@ def test_sandbox_verify_and_preview_policy(policy):
     bad_fl_mem = deepcopy(verify_req)
     bad_fl_mem['HostConfig']['Memory'] = 4294967296
     assert not policy('POST', '/containers/create', bad_fl_mem)
+
+
+def test_claude_worker_image_auth_home_and_login_exec_allowed(policy):
+    req = deepcopy(body())
+    req['Image'] = 'ai-orchestrator-claude:latest'
+    req['HostConfig']['Binds'].append('ai-orchestrator-workspaces:/workspaces:rw')
+    assert policy('POST', '/containers/create', req)
+    assert policy('GET', '/images/ai-orchestrator-claude:latest/json', {})
+    assert policy('POST', '/containers/owned/exec', {'Cmd': ['claude', 'auth', 'login']})
+    assert policy('POST', '/containers/owned/exec', {'Cmd': ['claude']})
+    assert not policy('POST', '/containers/owned/exec', {'Cmd': ['claude', '-p', 'evil']})
+    assert not policy('POST', '/containers/owned/exec', {'Cmd': ['claude', 'auth', 'login'], 'Privileged': True})

@@ -229,3 +229,13 @@ def test_models_blocked_during_active_login(manager):
     client, module, _, wid = manager
     module.sessions[wid] = {'active': True, 'output': ''}
     assert client.get(f'/api/workers/{wid}/models').status_code == 409
+
+
+def test_claude_template_and_osc8_oauth_url_extraction(manager):
+    client, module, _, wid = manager
+    assert module.TEMPLATES['claude'] == ('ai-orchestrator-claude:latest', '/home/node', ['claude', 'auth', 'login'])
+    url = 'https://claude.ai/oauth/authorize?code=test_token_123'
+    module.sessions[wid] = {'active': True, 'output': f'\x1b]8;;{url}\x07{url}\x1b]8;;\x07\r\nPaste code here if prompted > '}
+    resp = client.get(f'/api/workers/{wid}/terminal').json()
+    assert resp['auth_url'] == url
+    assert 'Paste code here if prompted' in resp['output']

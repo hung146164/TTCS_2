@@ -25,6 +25,7 @@ ORCHESTRATOR_URL = os.environ.get('ORCHESTRATOR_INTERNAL_URL', 'http://web:8040'
 TEMPLATES = {
     'codex': ('ai-orchestrator-codex:latest', '/home/node/.codex', ['codex', 'login', '--device-auth']),
     'antigravity': ('ai-orchestrator-antigravity:latest', '/home/node', ['agy']),
+    'claude': ('ai-orchestrator-claude:latest', '/home/node', ['claude', 'auth', 'login']),
 }
 client = docker.from_env()
 app = FastAPI(title='AI Worker Manager')
@@ -212,7 +213,7 @@ class Create(BaseModel):
 @app.post('/api/workers', status_code=201)
 def create(body: Create):
     if body.provider not in TEMPLATES:
-        raise HTTPException(422, 'Chỉ hỗ trợ Codex/Antigravity')
+        raise HTTPException(422, 'Chỉ hỗ trợ Codex, Antigravity hoặc Claude Code')
     with lock:
         wid = uuid.uuid4().hex
         image, directory, _ = TEMPLATES[body.provider]
@@ -470,7 +471,7 @@ def terminal(wid: str):
     auth_url = None
     for link in reversed(links):
         parsed = urlsplit(link)
-        if parsed.hostname in ('accounts.google.com','auth.openai.com','antigravity.google','antigravity.google.com') and parsed.scheme == 'https' and not parsed.username and not parsed.password:
+        if parsed.hostname in ('accounts.google.com','auth.openai.com','antigravity.google','antigravity.google.com','claude.ai','console.anthropic.com','platform.claude.com') and parsed.scheme == 'https' and not parsed.username and not parsed.password:
             auth_url = link
             break
     return {'active':s['active'],'output':output,'auth_url':auth_url}

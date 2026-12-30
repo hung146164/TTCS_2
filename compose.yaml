@@ -108,6 +108,28 @@ services:
       timeout: 3s
       retries: 12
     restart: unless-stopped
+  claude:
+    profiles: [images]
+    image: ai-orchestrator-claude:latest
+    build:
+      context: .
+      dockerfile: docker/claude.Dockerfile
+      args:
+        CLI_PACKAGE: "@anthropic-ai/claude-code@2.1.358"
+    environment:
+      CLI_PROVIDER: claude
+    volumes:
+      - claude-auth:/home/node
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    init: true
+    healthcheck:
+      test: [CMD, /opt/worker/bin/python, -c, "import urllib.request; urllib.request.urlopen('http://localhost:8090/health')"]
+      interval: 10s
+      timeout: 3s
+      retries: 12
+    restart: unless-stopped
 
   sandbox:
     profiles: [images]
@@ -164,6 +186,7 @@ volumes:
   adb-keys:
   codex-auth:
   antigravity-auth:
+  claude-auth:
 networks:
   default:
     name: ai-orchestrator-workers
