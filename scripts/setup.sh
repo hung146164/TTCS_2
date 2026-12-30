@@ -67,7 +67,16 @@ fi
 
 mkdir -p studio_vault/00_INBOX_THA_VAO_DAY
 
-if [ "$BUILD_SANDBOXES" = "1" ] || [ "${1:-}" = "--with-sandboxes" ]; then
+FORCE_REBUILD=0
+BUILD_SANDBOXES="${BUILD_SANDBOXES:-0}"
+for arg in "$@"; do
+  case "$arg" in
+    --rebuild) FORCE_REBUILD=1 ;;
+    --with-sandboxes) BUILD_SANDBOXES=1 ;;
+  esac
+done
+
+if [ "$BUILD_SANDBOXES" = "1" ]; then
   echo "▶ [1/3] Build đầy đủ các ảnh CLI Worker & Sandbox (--profile images)..."
   docker compose --profile images build codex antigravity sandbox sandbox-node sandbox-qa
 else
@@ -75,20 +84,35 @@ else
   for pair in "codex:ai-orchestrator-codex:latest" "antigravity:ai-orchestrator-antigravity:latest" "sandbox:ai-orchestrator-sandbox:latest"; do
     svc="${pair%%:*}"
     img="${pair#*:}"
-    if ! docker image inspect "$img" >/dev/null 2>&1; then
+    if [ "$FORCE_REBUILD" = "1" ] || ! docker image inspect "$img" >/dev/null 2>&1; then
       MISSING_CORE+=("$svc")
     fi
   done
   if [ "${#MISSING_CORE[@]}" -gt 0 ]; then
-    echo "▶ [1/3] Lần chạy đầu: đang tự động build các ảnh cần thiết (${MISSING_CORE[*]})..."
+    echo "▶ [1/3] Lần chạy đầu / Rebuild: đang build các ảnh cần thiết (${MISSING_CORE[*]})..."
     docker compose --profile images build "${MISSING_CORE[@]}"
   else
-    echo "▶ [1/3] Đã có sẵn các ảnh Worker & Sandbox lõi (thêm --with-sandboxes để build thêm Node/Playwright QA)."
+    echo "▶ [1/3] Đã có sẵn các ảnh Worker & Sandbox cục bộ (bỏ qua bước tải/build)."
   fi
 fi
 
-echo "▶ [2/3] Khởi động cụm dịch vụ chính (Postgres 17, Orchestrator :${WEB_PORT}, Worker Manager :8060)..."
-docker compose up -d --build
+NEED_SVC_BUILD="$FORCE_REBUILD"
+if [ "$NEED_SVC_BUILD" = "0" ]; then
+  for svc in web manager docker-proxy; do
+    if [ -z "$(docker compose images -q "$svc" 2>/dev/null || true)" ]; then
+      NEED_SVC_BUILD=1
+      break
+    fi
+  done
+fi
+
+if [ "$NEED_SVC_BUILD" = "1" ]; then
+  echo "▶ [2/3] Lần chạy đầu / Rebuild: đang build và khởi động cụm dịch vụ chính..."
+  docker compose up -d --build
+else
+  echo "▶ [2/3] Đã có sẵn image cục bộ -> khởi động nhanh (không tải/build lại)..."
+  docker compose up -d
+fi
 
 echo "▶ [3/3] Đang chờ Web Dashboard sẵn sàng tại http://127.0.0.1:${WEB_PORT} ..."
 READY=0
@@ -102,10 +126,15 @@ done
 
 echo ""
 if [ "$READY" = "1" ]; then
-  echo "✅ AI ORCHESTRATOR ĐÃ SẴN SÀNG!"
+  echo "============================================================"
+  echo "✅ BUILD SUCCESS! AI ORCHESTRATOR ĐÃ SẴN SÀNG!"
+  echo "============================================================"
   echo "   • Giao diện chính : http://127.0.0.1:${WEB_PORT}"
   echo "   • Worker Manager  : http://127.0.0.1:8060"
   echo "   • Tài liệu (/docs): http://127.0.0.1:${WEB_PORT}/docs"
+  echo "   • Bật lại lần sau : bash scripts/setup.sh (~3 giây, không tải lại)"
+  echo "   • Khi muốn tắt    : bash scripts/stop-all.sh (giữ nguyên dữ liệu)"
+  echo "   • Cập nhật git mới: bash scripts/setup.sh --rebuild"
   echo ""
   echo "👉 3 bước bắt đầu nhanh (hoặc bấm 'Nạp Dự án Mẫu' ngay trên Web để xem demo 0 cần API Key):"
   echo "   1. Mở Worker Manager (:8060) để tạo/đăng nhập CLI Worker (Codex / Antigravity) hoặc nhập API Key."

@@ -58,6 +58,18 @@ bash scripts/setup.sh
 > ```
 > *(Khi muốn dừng hệ thống: `bash scripts/stop-all.sh` hoặc `sudo bash scripts/stop-all.sh`.)*
 
+### Bật / Tắt nhanh cho các lần dùng sau (chỉ ~3 giây, KHÔNG tải lại)
+Sau lần chạy đầu, **Docker tự lưu toàn bộ image (cache)** cùng **toàn bộ dữ liệu dự án, PostgreSQL và tài khoản AI (Docker volumes)** ngay trên máy. Các lần dùng sau không cần tải hay build lại từ đầu:
+
+| Thao tác | Windows | Linux / macOS |
+|---|---|---|
+| **Bật lại nhanh (không tải, không build)** | Nhấp đúp **`start-windows.bat`** *(hoặc `docker compose up -d`)* | `bash scripts/setup.sh` *(hoặc `docker compose up -d`)* |
+| **Tắt hệ thống (giữ nguyên dữ liệu & image)** | Nhấp đúp **`stop-windows.bat`** | `bash scripts/stop-all.sh` *(hoặc `docker compose stop`)* |
+| **Cập nhật sau khi `git pull` mã nguồn mới** | `start-windows.bat --rebuild` *(hoặc `docker compose up -d --build`)* | `bash scripts/setup.sh --rebuild` |
+
+> [!WARNING]
+> **KHÔNG chạy `docker compose down -v`** hoặc xóa các Docker volume (`pg-data`, `ai-orchestrator-workspaces`, `ai-worker-*-auth`) nếu bạn muốn giữ nguyên dữ liệu dự án, lịch sử kiểm thử và phiên đăng nhập AI.
+
 ### Bước 3: Kiểm tra hệ thống đã chạy thành công
 Mở trình duyệt truy cập các địa chỉ cục bộ (chỉ mở trên `127.0.0.1`, không mở ra mạng ngoài):
 
