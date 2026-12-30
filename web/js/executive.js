@@ -151,7 +151,7 @@ function renderExecutiveOverview() {
                   </td>
                   <td>
                     <div style="display:flex;gap:6px;flex-wrap:wrap">
-                      <a class="btn sm primary" href="${esc(p.handover_url)}" download>📦 Handover ZIP</a>
+                      <a class="btn sm btn-preview-cta" href="${esc(p.handover_url)}" download>📦 Handover ZIP</a>
                       ${p.preview_url ? `<a class="btn sm ghost" href="${esc(p.preview_url)}" target="_blank" rel="noopener">Preview ↗</a>` : ''}
                       ${p.apk_available ? `<a class="btn sm ghost" href="/api/projects/${esc(p.id)}/artifacts/apk/download" download>APK (${esc(p.apk_size_mb)}MB)</a>` : ''}
                     </div>

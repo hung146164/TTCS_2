@@ -60,7 +60,7 @@ function renderCompanyLessons() {
           </div>
           <div style="display:flex;gap:6px;flex-shrink:0">
             <button class="btn sm ghost" type="button" data-lesson-toggle="${esc(l.id)}" data-active="${l.active === false ? '0' : '1'}">${l.active === false ? 'Bật lại' : 'Tạm tắt'}</button>
-            <button class="btn sm danger" type="button" data-lesson-del="${esc(l.id)}">Xóa</button>
+            <button class="btn sm ghost-danger" type="button" data-lesson-del="${esc(l.id)}">Xóa</button>
           </div>
         </div>
       </article>

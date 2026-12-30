@@ -35,6 +35,9 @@ if not exist "studio_vault\00_INBOX_THA_VAO_DAY" (
     mkdir "studio_vault\00_INBOX_THA_VAO_DAY" >nul 2>&1
 )
 
+if "%WEB_PORT%"=="" if exist ".env" (
+    for /f "usebackq tokens=1,* delims==" %%A in (".env") do if /i "%%A"=="WEB_PORT" set WEB_PORT=%%B
+)
 if "%WEB_PORT%"=="" set WEB_PORT=8040
 
 set NEED_BUILD=0
@@ -62,7 +65,7 @@ if errorlevel 1 (
 echo [2/3] Dang cho Web Dashboard san sang tai http://127.0.0.1:%WEB_PORT% ...
 set READY=0
 for /L %%i in (1,1,45) do (
-    curl -fsS "http://127.0.0.1:%WEB_PORT%/api/health" >nul 2>&1
+    curl.exe -fsS "http://127.0.0.1:%WEB_PORT%/api/health" >nul 2>&1
     if not errorlevel 1 (
         set READY=1
         goto :ready

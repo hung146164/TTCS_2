@@ -243,7 +243,8 @@ function renderTaskContractView(data) {
       ${(data.uncovered_frs || []).length ? `<span class="tag warn">Chưa phủ: ${esc(data.uncovered_frs.join(', '))}</span>` : ''}
     </div>
     ${warnings.length ? `<div class="card-surface" style="padding:12px;margin-bottom:14px;font-size:12px;color:var(--warn)">${warnings.map((w) => `<div>• ${esc(w)}</div>`).join('')}</div>` : ''}
-    <table class="clean-table">
+    <div class="section-block" style="margin-top:0">
+    <table class="clean-table task-dag-table">
       <thead><tr><th>Task</th><th>Wave</th><th>Mục tiêu &amp; Phụ thuộc</th><th>Phạm vi file (allowed_files)</th><th>Lệnh Verify</th></tr></thead>
       <tbody>${tasks.map((t) => {
         const w = t.wave || 1;
@@ -263,6 +264,7 @@ function renderTaskContractView(data) {
       }).join('')}
       </tbody>
     </table>
+    </div>
   `;
 }
 

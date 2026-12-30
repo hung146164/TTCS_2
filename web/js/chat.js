@@ -898,11 +898,51 @@ $('#dispatchArchBtn').onclick = async () => {
 };
 
 /* Evidence Dialog */
+const EV_MAX_CHARS = 38000;
 function openEvidenceDialog() {
   if (!snapshot) { toast('Tạo hoặc chọn dự án trước'); return; }
   $('#evidenceForm').reset();
+  if ($('#evFileInput')) $('#evFileInput').value = '';
+  if ($('#evFileStatus')) $('#evFileStatus').textContent = 'Hỗ trợ .md, .txt, .csv, .json, .yaml, mã nguồn (tối đa 38.000 ký tự)';
   $('#evidenceDialog').showModal();
 }
+$('#evPickFileBtn')?.addEventListener('click', () => $('#evFileInput')?.click());
+$('#evFileInput')?.addEventListener('change', async (e) => {
+  const file = e.target.files?.[0];
+  if (!file) return;
+  try {
+    const raw = await file.text();
+    if (raw.slice(0, 2048).includes('\u0000')) {
+      toast('Tệp nhị phân không đọc được dạng văn bản; hãy chọn tệp .md, .txt, .csv, .json hoặc tệp mã nguồn.');
+      e.target.value = '';
+      if ($('#evFileStatus')) $('#evFileStatus').textContent = 'Tệp nhị phân không được hỗ trợ. Vui lòng chọn tệp văn bản.';
+      return;
+    }
+    const truncated = raw.length > EV_MAX_CHARS;
+    const text = truncated ? raw.slice(0, EV_MAX_CHARS) : raw;
+    if ($('#evContent')) $('#evContent').value = text;
+    if ($('#evTitle') && !$('#evTitle').value.trim()) {
+      $('#evTitle').value = file.name.slice(0, 240);
+    }
+    const ext = (file.name.split('.').pop() || '').toLowerCase();
+    if ($('#evKind')) {
+      if (['csv', 'json', 'sql', 'xml'].includes(ext)) {
+        $('#evKind').value = 'Mẫu dữ liệu / CSV';
+      } else if (['py', 'js', 'ts', 'tsx', 'jsx', 'dart', 'html', 'css', 'yaml', 'yml'].includes(ext)) {
+        $('#evKind').value = 'Repo cục bộ';
+      } else {
+        $('#evKind').value = 'Spec / Tài liệu';
+      }
+    }
+    if ($('#evFileStatus')) {
+      $('#evFileStatus').textContent = truncated
+        ? `Đã nạp ${file.name} (rút gọn ${EV_MAX_CHARS.toLocaleString('vi-VN')}/${raw.length.toLocaleString('vi-VN')} ký tự)`
+        : `Đã nạp ${file.name} (${raw.length.toLocaleString('vi-VN')} ký tự)`;
+    }
+  } catch (err) {
+    toast('Không đọc được tệp: ' + err.message);
+  }
+});
 $('#addEvidenceBtn').onclick = openEvidenceDialog;
 $('#addEvidenceSideBtn').onclick = openEvidenceDialog;
 $('#cancelEvBtn').onclick = () => $('#evidenceDialog').close();
