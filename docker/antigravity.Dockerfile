@@ -8,8 +8,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     sqlite3 \
     nodejs \
     npm \
-    && rm -rf /var/lib/apt/lists/* \
-    && git config --system --add safe.directory '*'
+    && rm -rf /var/lib/apt/lists/*
 COPY docker/antigravity-release.json docker/install-antigravity.py /tmp/
 RUN python /tmp/install-antigravity.py && rm /tmp/install-antigravity.py /tmp/antigravity-release.json
 RUN python -m venv /opt/worker && /opt/worker/bin/pip install --no-cache-dir fastapi uvicorn
@@ -34,6 +33,7 @@ RUN pip install --no-cache-dir \
 RUN useradd --create-home --uid 1000 --shell /bin/bash node \
     && mkdir -p /workspace /workspaces /home/node/.gemini \
     && chown -R node:node /workspace /workspaces /home/node
+RUN git config --system --add safe.directory '*'
 COPY docker/worker.py /opt/worker.py
 WORKDIR /workspace
 USER node
