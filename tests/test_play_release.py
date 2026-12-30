@@ -225,3 +225,91 @@ def test_publish_store_pack_to_google_play_uploads_text_graphics_and_aab(tmp_pat
     assert any(m == "POST" and "/bundles" in u for m, u in calls)
     assert any(m == "PUT" and "/tracks/alpha" in u for m, u in calls)
     assert calls[-1][0] == "POST" and calls[-1][1].endswith(":commit")
+
+
+def test_get_google_play_app_status_and_promote_track(tmp_path: Path):
+    from core.play_release import get_google_play_app_status, promote_google_play_track
+
+    calls: list[tuple[str, str, bytes | None]] = []
+
+    def fake_http(*, method: str, url: str, body=None, content_type: str = ""):
+        calls.append((method, url, body))
+        if url.endswith("/edits"):
+            return {"id": "edit-99"}
+        if url.endswith("/tracks"):
+            return {
+                "tracks": [
+                    {"track": "alpha", "releases": [{"name": "2.3.2", "status": "completed", "versionCodes": ["7"]}]},
+                    {"track": "production", "releases": [{"name": "2.3.2", "status": "completed", "versionCodes": ["7"]}]},
+                ]
+            }
+        if url.endswith("/tracks/alpha"):
+            return {"track": "alpha", "releases": [{"name": "2.4.0", "status": "completed", "versionCodes": ["8"], "releaseNotes": [{"language": "vi", "text": "Bản mới"}]}]}
+        if url.endswith("/listings"):
+            return {"listings": [{"language": "vi", "title": "Game Test", "shortDescription": "Short", "fullDescription": "Full desc"}]}
+        if url.endswith("/featureGraphic"):
+            return {"images": [{"id": "fg1"}]}
+        if url.endswith("/phoneScreenshots"):
+            return {"images": [{"id": f"s{i}"} for i in range(7)]}
+        return {}
+
+    st = get_google_play_app_status(
+        service_account_json=tmp_path / "unused.json",
+        package_name="com.hung.testapp",
+        _http_client=fake_http,
+    )
+    assert st["ok"] is True
+    assert st["tracks"]["production"][0]["versionCodes"] == ["7"]
+    assert st["listings"][0]["phoneScreenshotsCount"] == 7
+    assert any(m == "DELETE" and u.endswith("/edits/edit-99") for m, u, _ in calls)
+
+    calls.clear()
+    pr = promote_google_play_track(
+        service_account_json=tmp_path / "unused.json",
+        package_name="com.hung.testapp",
+        from_track="alpha",
+        to_track="production",
+        release_status="inProgress",
+        user_fraction=0.25,
+        _http_client=fake_http,
+    )
+    assert pr["ok"] is True
+    assert pr["version_codes"] == ["8"]
+    assert pr["user_fraction"] == 0.25
+    assert any(m == "PUT" and u.endswith("/tracks/production") for m, u, _ in calls)
+    assert calls[-1][0] == "POST" and calls[-1][1].endswith(":commit")
+
+
+def test_publish_pack_preserve_live_full_desc(tmp_path: Path):
+    import json
+    from core.play_release import publish_store_pack_to_google_play
+
+    pack = tmp_path / "pack"
+    pack.mkdir()
+    (pack / "play_spec.json").write_text(
+        json.dumps({"application_id": "com.hung.keepdesc", "vi": {"title": "App Mới", "short_description": "Mô tả ngắn mới", "full_description": ""}}),
+        encoding="utf-8",
+    )
+    sent_listing: dict = {}
+
+    def fake_http(*, method: str, url: str, body=None, content_type: str = ""):
+        if url.endswith("/edits"):
+            return {"id": "edit-55"}
+        if method == "GET" and url.endswith("/listings/vi"):
+            return {"language": "vi", "fullDescription": "Mô tả đầy đủ v2.3.2 giữ nguyên trên chợ!"}
+        if method == "PUT" and url.endswith("/listings/vi"):
+            sent_listing.update(json.loads(body.decode("utf-8")))
+            return {}
+        return {}
+
+    res = publish_store_pack_to_google_play(
+        service_account_json=tmp_path / "unused.json",
+        pack_dir=pack,
+        upload_aab=False,
+        upload_graphics=False,
+        preserve_live_full_desc=True,
+        _http_client=fake_http,
+    )
+    assert res["ok"] is True
+    assert sent_listing["title"] == "App Mới"
+    assert sent_listing["fullDescription"] == "Mô tả đầy đủ v2.3.2 giữ nguyên trên chợ!"

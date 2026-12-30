@@ -1,8 +1,10 @@
 """
-Domain: Google Play Release Automation Toolkit (Preflight, Keystore, Store Pack, Signed AAB CI, Play API v3 Upload).
+Domain: Google Play Release Automation Toolkit (Preflight, Keystore, Store Pack, Signed AAB CI, Play API v3 Upload/Promote/Status).
 Public: run_play_preflight, generate_upload_keystore, build_store_listing_pack,
         build_play_aab_workflow_yaml, patch_android_for_play_release,
-        upload_aab_to_google_play, build_privacy_policy_html, validate_store_listing_spec
+        upload_aab_to_google_play, publish_store_pack_to_google_play,
+        get_google_play_app_status, promote_google_play_track,
+        build_privacy_policy_html, validate_store_listing_spec
 Depends: stdlib (base64, json, os, re, shutil, subprocess, time, urllib), optional PIL & cryptography
 CalledBy: tools/play_release.py, tests/test_play_release.py
 """
@@ -1075,6 +1077,7 @@ def publish_store_pack_to_google_play(
     default_language: str = "vi",
     upload_aab: bool = True,
     upload_graphics: bool = True,
+    preserve_live_full_desc: bool = False,
     aab_path: Path | None = None,
     _http_client: Any = None,
 ) -> dict[str, Any]:
@@ -1175,11 +1178,20 @@ def publish_store_pack_to_google_play(
         blk = spec.get(spec_key)
         if not blk:
             continue
+        full_desc = str(blk.get("full_description") or "")
+        if preserve_live_full_desc or not full_desc.strip():
+            try:
+                live_l = _call("GET", f"{base_api}/edits/{edit_id}/listings/{play_lang}")
+                live_fd = str(live_l.get("fullDescription") or "").strip()
+                if live_fd:
+                    full_desc = live_fd
+            except RuntimeError:
+                pass
         listing_payload = {
             "language": play_lang,
             "title": str(blk["title"])[:PLAY_TITLE_MAX],
             "shortDescription": str(blk["short_description"])[:PLAY_SHORT_DESC_MAX],
-            "fullDescription": str(blk["full_description"])[:PLAY_FULL_DESC_MAX],
+            "fullDescription": full_desc[:PLAY_FULL_DESC_MAX],
         }
         _log(f"[3/5] Cập nhật chữ Store Listing ({play_lang}) ...")
         _call(
@@ -1269,3 +1281,164 @@ def publish_store_pack_to_google_play(
     _call("POST", f"{base_api}/edits/{edit_id}:commit", b"{}", "application/json")
     _log("      -> COMMIT THÀNH CÔNG!")
     return summary
+
+
+def get_google_play_app_status(
+    *,
+    service_account_json: Path,
+    package_name: str,
+    _http_client: Any = None,
+) -> dict[str, Any]:
+    """Read live track releases and store listings (text + image counts) via Play Developer API v3."""
+    pkg = (package_name or "").strip()
+    if not pkg:
+        raise ValueError("Thiếu package_name.")
+    token = "mock-token" if _http_client is not None else _get_google_oauth_token(service_account_json)
+    base_api = f"https://androidpublisher.googleapis.com/androidpublisher/v3/applications/{pkg}"
+    auth_headers = {"Authorization": f"Bearer {token}"}
+
+    def _call(method: str, url: str, body: bytes | None = None, content_type: str = "") -> dict[str, Any]:
+        if _http_client is not None:
+            return _http_client(method=method, url=url, body=body, content_type=content_type)
+        hdrs = dict(auth_headers)
+        if content_type:
+            hdrs["Content-Type"] = content_type
+        req = urllib.request.Request(url, data=body, headers=hdrs, method=method)
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            raw = resp.read().decode("utf-8")
+            return json.loads(raw) if raw else {}
+
+    edit_id = _call("POST", f"{base_api}/edits", b"{}", "application/json")["id"]
+    try:
+        tracks_res = _call("GET", f"{base_api}/edits/{edit_id}/tracks")
+        listings_res = _call("GET", f"{base_api}/edits/{edit_id}/listings")
+        tracks_out: dict[str, Any] = {}
+        for t in tracks_res.get("tracks", []):
+            tracks_out[t["track"]] = [
+                {
+                    "name": r.get("name", ""),
+                    "status": r.get("status", ""),
+                    "versionCodes": r.get("versionCodes", []),
+                    "userFraction": r.get("userFraction"),
+                }
+                for r in t.get("releases", [])
+            ]
+        listings_out: list[dict[str, Any]] = []
+        for l in listings_res.get("listings", []):
+            lang = l["language"]
+            fg_cnt = 0
+            ss_cnt = 0
+            try:
+                fg_cnt = len(_call("GET", f"{base_api}/edits/{edit_id}/listings/{lang}/featureGraphic").get("images", []))
+            except Exception:
+                pass
+            try:
+                ss_cnt = len(_call("GET", f"{base_api}/edits/{edit_id}/listings/{lang}/phoneScreenshots").get("images", []))
+            except Exception:
+                pass
+            listings_out.append({
+                "language": lang,
+                "title": l.get("title", ""),
+                "shortDescription": l.get("shortDescription", ""),
+                "fullDescriptionLen": len(l.get("fullDescription", "")),
+                "featureGraphicCount": fg_cnt,
+                "phoneScreenshotsCount": ss_cnt,
+            })
+        return {
+            "ok": True,
+            "package_name": pkg,
+            "tracks": tracks_out,
+            "listings": listings_out,
+        }
+    finally:
+        try:
+            _call("DELETE", f"{base_api}/edits/{edit_id}")
+        except Exception:
+            pass
+
+
+def promote_google_play_track(
+    *,
+    service_account_json: Path,
+    package_name: str,
+    from_track: str = "alpha",
+    to_track: str = "production",
+    release_status: str = "completed",
+    user_fraction: float | None = None,
+    release_notes_vi: str = "",
+    release_notes_en: str = "",
+    _http_client: Any = None,
+) -> dict[str, Any]:
+    """Promote the latest release from one track (e.g. internal/alpha) to another (e.g. production) via Play API v3."""
+    if from_track not in VALID_PLAY_TRACKS or to_track not in VALID_PLAY_TRACKS:
+        raise ValueError(f"Track không hợp lệ: {from_track} -> {to_track}")
+    if from_track == to_track:
+        raise ValueError("from_track và to_track phải khác nhau.")
+    if release_status not in ("draft", "completed", "halted", "inProgress"):
+        raise ValueError(f"release_status không hợp lệ: {release_status}")
+    if release_status == "inProgress":
+        if user_fraction is None or not (0.0 < user_fraction < 1.0):
+            raise ValueError("Khi status=inProgress, cần truyền user_fraction trong khoảng (0, 1), vd: 0.2.")
+
+    pkg = (package_name or "").strip()
+    token = "mock-token" if _http_client is not None else _get_google_oauth_token(service_account_json)
+    base_api = f"https://androidpublisher.googleapis.com/androidpublisher/v3/applications/{pkg}"
+    auth_headers = {"Authorization": f"Bearer {token}"}
+
+    def _call(method: str, url: str, body: bytes | None = None, content_type: str = "") -> dict[str, Any]:
+        if _http_client is not None:
+            return _http_client(method=method, url=url, body=body, content_type=content_type)
+        hdrs = dict(auth_headers)
+        if content_type:
+            hdrs["Content-Type"] = content_type
+        req = urllib.request.Request(url, data=body, headers=hdrs, method=method)
+        with urllib.request.urlopen(req, timeout=45) as resp:
+            raw = resp.read().decode("utf-8")
+            return json.loads(raw) if raw else {}
+
+    edit_id = _call("POST", f"{base_api}/edits", b"{}", "application/json")["id"]
+    src_track = _call("GET", f"{base_api}/edits/{edit_id}/tracks/{from_track}")
+    releases = src_track.get("releases") or []
+    if not releases:
+        raise RuntimeError(f"Kênh nguồn `{from_track}` không có bản phát hành nào để nâng cấp.")
+    latest = releases[0]
+    version_codes = [str(v) for v in (latest.get("versionCodes") or [])]
+    if not version_codes:
+        raise RuntimeError(f"Bản phát hành trên `{from_track}` không có versionCodes.")
+
+    notes = list(latest.get("releaseNotes") or [])
+    if release_notes_vi or release_notes_en:
+        notes = []
+        if release_notes_vi:
+            notes.append({"language": "vi", "text": release_notes_vi[:500]})
+        if release_notes_en:
+            notes.append({"language": "en-US", "text": release_notes_en[:500]})
+
+    new_rel: dict[str, Any] = {
+        "versionCodes": version_codes,
+        "status": release_status,
+    }
+    if latest.get("name"):
+        new_rel["name"] = latest["name"]
+    if release_status == "inProgress" and user_fraction is not None:
+        new_rel["userFraction"] = round(float(user_fraction), 4)
+    if notes:
+        new_rel["releaseNotes"] = notes
+
+    _call(
+        "PUT",
+        f"{base_api}/edits/{edit_id}/tracks/{to_track}",
+        json.dumps({"track": to_track, "releases": [new_rel]}, ensure_ascii=False).encode("utf-8"),
+        "application/json",
+    )
+    _call("POST", f"{base_api}/edits/{edit_id}:commit", b"{}", "application/json")
+    return {
+        "ok": True,
+        "package_name": pkg,
+        "edit_id": edit_id,
+        "from_track": from_track,
+        "to_track": to_track,
+        "version_codes": version_codes,
+        "status": release_status,
+        "user_fraction": new_rel.get("userFraction"),
+    }

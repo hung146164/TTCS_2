@@ -1,152 +1,133 @@
 # AI Orchestrator
 
-Nền tảng mã nguồn mở chạy cục bộ (**self-hosted, offline-first**) mô phỏng một **Công ty Outsource Phần mềm AI** gồm **6 vai trò** (`PM`, `BA`, `Architect`, `Coding`, `QA`, `Deploy`), kết nối linh hoạt nhiều tài khoản CLI (`Codex`, `Antigravity`) và API Key, hỗ trợ cả **tạo mới (Greenfield)** lẫn **tiếp nhận repo có sẵn (Brownfield)**, đi trọn quy trình **5 giai đoạn** có **Cross-AI Review chéo họ**, **Bộ nhớ Công ty tự học**, kiểm thử độc lập trong Docker Sandbox (`--network none`), đóng gói **Client Handover ZIP** và build **Android Release APK** cài song song (`.v<N>`).
+Nền tảng mã nguồn mở chạy cục bộ (**self-hosted, offline-first**) giúp điều phối đội ngũ đa tác tử AI theo quy trình phát triển phần mềm **5 giai đoạn** (`PM`, `BA`, `Architect`, `Coding`, `QA`, `Deploy`). Hệ thống hỗ trợ kết nối linh hoạt nhiều tài khoản CLI (`OpenAI Codex`, `Google Antigravity`) và API Key, hỗ trợ tạo dự án mới (**Greenfield**) lẫn nhập kho Git có sẵn (**Brownfield**), kiểm duyệt chéo khác họ AI (**Cross-AI Review**), thực thi kiểm thử trong Docker Sandbox khóa mạng (`--network none`), đóng gói **Handover ZIP** và biên dịch **Android Release APK** trên GitHub Actions CI.
 
 ---
 
-## 1. Tính năng nổi bật (Outsource v4 · Ratchet OS · Live Flight Tracker)
+## 1. Tính năng cốt lõi
 
-- **Điều phối đa AI theo vai trò & Squad Seats**: Gắn bất kỳ tài khoản CLI (`Codex`, `Antigravity` qua Worker Manager `:8060`) hoặc API Key (`Gemini`, `OpenAI`, `Anthropic`, `Groq`, `OpenAI-compatible / Ollama`) vào 6 vai trò và các ghế cứu hộ (`Coding:dev_1`, `Coding:lead`, `QA:triage`).
-- **Live Flight Tracker (Xóa hộp đen) & Trải nghiệm Ngày đầu tiên (Day-0 UX)**:
-  - Thanh tiến độ cố định hiển thị trực tiếp **5 chặng chạy thật** của ticket (`Nhận lệnh → Sửa mã nguồn → 17 Gate 0-token → Sandbox Test → Merge main`), danh sách file đang chỉnh sửa trong `.worktrees/` và đồng hồ chạy trực tiếp.
-  - Tự động hiện **Checklist 3 bước khởi động** cho người mới, form **Tạo dự án mới** rút gọn chỉ còn 3 bước (kèm 4 thẻ mẫu 1-click), và nút **✨ Xem Dự án Mẫu (0 cần API Key)** để giảng viên / sinh viên xem trọn quy trình 5 giai đoạn ngay trong 10 giây.
-- **Ratchet OS (Hệ điều hành tự tiến hóa — 17 Gate 0-token + Lessons Ledger)**:
-  - **17 Mechanical Micro-Gates 0-token** (`core/harness_gates.py`) tự động chặn lỗi kinh điển trước khi merge (kiến trúc 1 chiều `shared/ → features/`, cấm stub, chống OOM giải nén cloud, chống crash ONNX input ngắn, kiểm tra AdMob Banner/Rewarded timeout, chống giật parallax).
-  - **Bộ nhớ Công ty tự học (`company_lessons`)**: Tự lưu bài học thực chiến, tự tiêm vào Spec-Kit Constitution của mọi dự án cùng stack và tự gắn cờ leo thang thành Gate khi lỗi lặp lại ≥2 lần.
-- **Studio Asset Vault (`core/asset_broker.py`)**: Kho tài nguyên âm thanh / đồ họa dùng chung (`./studio_vault`, tùy chỉnh qua `STUDIO_VAULT_HOST_DIR` trong `.env`), tự phân loại, quét alpha/màu chủ đạo và tìm kiếm nhanh qua `/api/vault/search`.
-- **Cross-AI Principal Tech Review & PR Diff Review**: Khi cấu hình ≥2 họ AI (VD: `Codex` + `Antigravity`), hệ thống tự động chọn AI **khác họ** để phản biện Kiến trúc (ADR/Task Contract) và soi `git diff` thực tế trước khi merge.
-- **Vận hành Agency trọn gói**:
-  - **Brownfield Existing Repo Import & 0-Token Profiler**: Nhập repo Git có sẵn (có SSRF URL Guard), tự lập hồ sơ cấu trúc mã nguồn 0-token thành `Evidence`.
-  - **5 Multi-Industry Domain Playbooks**: `SaaS / CRM`, `E-Commerce`, `Realtime Media / Mobile`, `AI / RAG Automation`, `Landing / Agency`.
-  - **1-Click Client Handover ZIP**: Đóng gói trọn bộ mã nguồn sạch + `README_HANDOVER.md` + tài liệu kỹ thuật + kết quả QA.
-  - **Tổng quan Công ty (Executive Dashboard · Tab mới)**: Theo dõi toàn tổ chức về dự án, Token mới vs **KV-Cache tiết kiệm**, số **0-Token Gates** và chất lượng các phòng ban.
-- **Lõi bền vững chuẩn sự kiện**: PostgreSQL 17 + hàng đợi `execution_jobs` (`FOR UPDATE SKIP LOCKED`) + tự thu hồi job treo (`Stale Job Recovery`) + đồng bộ thời gian thực qua **SSE**.
-- **Harness v3 & An toàn Docker tuyệt đối**:
-  - CLI worker và Sandbox chạy non-root (`uid=1000`, `CapDrop: ALL`, `no-new-privileges:true`), chỉ giao tiếp qua `docker-proxy` whitelist.
-  - Mỗi Task Coding chạy trên **Git Worktree cô lập** (`exec_uuid`), qua **0-Token Micro-Gates**, **PreMergeGate** (chống sửa protected paths / dotfile `.github/*`, chống xóa test, net-diff theo `base_sha`, cấm `-X theirs`) và kiểm thử air-gapped **`--network none`**.
-  - **QA Cấp 2 phản biện độc lập** + **Interactive Multi-Screen Playwright QA** (tự bật Flutter Semantics, bấm luồng nhiều màn hình, chụp ảnh bằng chứng) + **Visual/UX Critique**.
-- **Mobile Flutter 3, On-Device AI & GitHub Actions APK Build Farm**:
-  - Hỗ trợ build 2 pha (`flutter pub get` có mạng vào `/flutter-cache` → khóa `--network none` cho `analyze / test / build web`), tự nhúng font Roboto cục bộ cho Web Preview offline.
-  - Hỗ trợ nhúng **On-Device AI Models** (như `sherpa-onnx` Zipformer-vi) qua `tool/fetch_models.sh` (tự tải trên GitHub CI, không làm phình Git).
-  - **GitHub Actions CI Release APK (arm64)** tự động tăng **suffix cài song song (`.v1`, `.v2`, `.v3`… + nhãn `(vN)` trên launcher)** để cài cùng lúc nhiều bản thử nghiệm trên 1 điện thoại, kèm công cụ **Audio-in-the-Loop QA** (`scripts/audio_qa_benchmark.py`).
+- **Điều phối 6 vai trò & Ghế song song:** Phân công linh hoạt tài khoản CLI (qua Worker Manager `:8060`) hoặc API Key (`OpenAI`, `Gemini`, `Anthropic`, `Groq`, `Ollama / OpenAI-compatible`) cho 6 phòng ban, bật 2 đến 3 ghế Coding chạy song song (`dev_1..dev_3`) và thiết lập chuỗi dự phòng tự động chuyển đổi (failover).
+- **Quy trình 5 giai đoạn & 3 cổng kiểm duyệt:** Lưu trữ bất biến theo phiên bản cho 10 loại hồ sơ chuẩn hóa (`Evidence`, `Requirement`, `ADR`, `API Contract`, `Task Contract`, `Spec-Kit Analysis`, `Source Code`, `Test Result`, `Bug Ticket`, `Deployment Manifest`) với 3 chế độ tự chủ (`Steer`, `Semi-Auto`, `Autonomous`).
+- **Thi công song song Wave Kim Cương & Phản biện chéo Cross-AI:** Phân tách công việc theo đồ thị Wave DAG, mỗi tác tử lập trình trên nhánh **Git Worktree** cô lập theo danh sách tệp không giao nhau (`allowed_files`), kết hợp phản biện chéo khác họ mô hình (`OpenAI Codex <-> Google Antigravity`) và tái sử dụng phiên CLI (`KV-Cache`).
+- **Phòng thủ đa lớp trên Docker:** Mọi dịch vụ chỉ lắng nghe trên `127.0.0.1`; khóa API và GitHub PAT được mã hóa bằng Fernet (`AES-128-CBC + HMAC-SHA256`); chỉ duy nhất cổng lọc mặc định từ chối `docker-proxy` gắn `/var/run/docker.sock`; mọi Sandbox chạy tài khoản thường (`uid=1000`, `CapDrop: ALL`, `no-new-privileges`) và ngắt mạng (`--network none`) ở pha kiểm thử.
+- **17 bộ lọc tĩnh 0-token & Bộ nhớ bài học:** Tự động quét lỗi cú pháp, mã giả, tệp quá dài, phạm vi tệp và các mẫu mã nguồn có nguy cơ gây lỗi trong dưới 0,1 giây trước khi hợp nhất; tích lũy quy tắc phòng tránh lỗi trong bảng `company_lessons` để tái sử dụng cho các dự án kế tiếp.
+- **Giám sát minh bạch & Kiểm định giao diện thật:** Thanh **Live Flight Tracker** cập nhật thời gian thực qua SSE, cửa sổ **Git Commit Diff** tô màu 1 chạm ngay trên trình duyệt, đồng bộ chủ đề Sáng/Tối đạt ngưỡng tương phản chữ WCAG 2.1 mức AA và kiểm thử trình duyệt tự động bằng Playwright (4 kích thước màn hình `360x640`, `390x844`, `768x1024`, `1440x900`).
+- **Đóng gói & Bàn giao đa nền tảng:** Chạy thử cục bộ tại **Docker Local Preview** (`127.0.0.1:8100-8199`), xuất gói **Handover ZIP** sạch 1 chạm và kích hoạt biên dịch **Android Release APK** trên GitHub Actions CI.
 
 ---
 
-## 2. Yêu cầu hệ thống (khi mang sang máy mới)
+## 2. Yêu cầu hệ thống
 
-- **Hệ điều hành**: Linux, macOS, hoặc Windows (WSL2).
-- **Docker Engine / Docker Desktop** + **Docker Compose v2** (`docker compose version`).
-- **RAM khuyến nghị**: tối thiểu 8 GB (để chạy đồng thời PostgreSQL, Orchestrator, Manager, 2–4 CLI workers và Sandbox).
-- **Cổng cục bộ sử dụng** (đều chỉ bind trên `127.0.0.1`):
-  - `8040` — **AI Orchestrator** (đổi bằng `WEB_PORT=8050`, tài liệu hướng dẫn tích hợp tại `http://127.0.0.1:8040/docs`)
-  - `8060` — **AI Worker Manager** (quản lý & đăng nhập CLI workers, API Vault, GitHub CI Build Farm)
-  - `8100–8199` — **Docker Local Preview** cho các ứng dụng được tạo ở Giai đoạn 5
+- **Hệ điều hành:** Windows 10/11 (WSL2), Linux (Ubuntu/Debian 20.04+) hoặc macOS 12+.
+- **Docker:** Docker Engine 24+ / Docker Desktop kèm Docker Compose v2 (`docker compose version`).
+- **Phần cứng:** Tối thiểu 8 GB RAM (khuyến nghị 16 GB RAM khi chạy đồng thời nhiều CLI Worker và Playwright QA); ổ cứng trống tối thiểu 6 GB (15 đến 20 GB nếu dựng thêm image Sandbox Playwright và Flutter).
+- **Cổng cục bộ sử dụng** (đều ràng buộc `127.0.0.1`):
+  - `8040`: Web Dashboard (tùy chỉnh bằng biến `WEB_PORT` trong `.env`, cổng tài liệu offline tại `http://127.0.0.1:8040/docs`).
+  - `8060`: AI Worker Manager (quản lý container CLI Worker, đăng nhập OAuth và cấu hình GitHub CI).
+  - `8100-8199`: Docker Local Preview cho các ứng dụng Web được xây dựng ở Giai đoạn 5.
 
 ---
 
-## 3. Khởi chạy nhanh 1-Click (Windows · Linux · macOS)
+## 3. Hướng dẫn triển khai nhanh
 
-### Trên Windows (Khuyên dùng cho sinh viên)
-1. Cài và mở **Docker Desktop**.
-2. Giải nén hoặc `git clone` thư mục dự án, sau đó **nháy đúp file `start-windows.bat`** (tự kiểm tra Docker, khởi chạy hệ thống và tự mở trình duyệt tới `http://127.0.0.1:8040`).
-3. Khi muốn tắt sạch toàn bộ container: nháy đúp **`stop-windows.bat`**.
-
-### Trên Linux / macOS
+### Bước 1: Chuẩn bị mã nguồn và biến môi trường
 ```bash
-# Cài đặt & khởi chạy 1 lệnh (tự kiểm tra Docker, RAM, cổng và mở trình duyệt)
-bash scripts/setup.sh
-
-# (Tùy chọn) Kiểm tra sức khỏe môi trường & dịch vụ
-bash scripts/doctor.sh
-
-# (Tùy chọn) Build sẵn ảnh Sandbox Web/Node/Playwright QA & Mobile Flutter
-docker compose --profile images --profile mobile build
+git clone <repo-url>
+cd ai-orchestrator
+cp .env.example .env      # Trên Windows dùng: copy .env.example .env
 ```
 
-Sau khi trình duyệt mở ra tại **`http://127.0.0.1:8040`**:
-- **Muốn xem ngay không cần API Key**: Bấm **`✨ Nạp Dự án Mẫu (0 cần API)`** trên thanh hướng dẫn (hoặc trong menu **`⋯ Khác`**) để xem trọn 1 dự án hoàn chỉnh 5 giai đoạn + sơ đồ Mermaid + bảng việc + kết quả QA.
-- **Muốn chạy thật với AI**:
-  1. Mở **Worker Manager** (`http://127.0.0.1:8060`) để tạo & đăng nhập CLI Worker (`Codex`, `Antigravity`) hoặc nhập API Key.
-  2. Vào tab **Đội ngũ AI** trên Web (`:8040`) để phân công 6 vai trò.
-  3. Bấm nút **`+`** tạo dự án mới (chỉ cần nhập tên, chọn 1 trong 4 mẫu công nghệ và mô tả 2–3 câu ý tưởng).
-- Xem hướng dẫn chi tiết có tìm kiếm nhanh `Ctrl+K` tại **`http://127.0.0.1:8040/docs`**.
+### Bước 2: Khởi chạy 1 chạm
+- **Trên Windows:** Mở **Docker Desktop** (chờ trạng thái Running), sau đó nhấp đúp tệp **`start-windows.bat`**. Khi muốn tắt hệ thống (giữ nguyên dữ liệu), nhấp đúp **`stop-windows.bat`**.
+- **Trên Linux / macOS:**
+```bash
+chmod +x scripts/*.sh cli-login.sh
+bash scripts/setup.sh          # Cài đặt và khởi chạy 4 dịch vụ nền
+bash scripts/doctor.sh         # (Tùy chọn) Kiểm tra sức khỏe Docker, RAM và cổng
+bash scripts/stop-all.sh       # Dừng sạch toàn bộ container khi không dùng
+```
+
+### Bước 3: Dựng sẵn ảnh Worker và Sandbox (khi chạy sinh mã & kiểm thử thật)
+```bash
+docker compose --profile images build codex antigravity sandbox sandbox-node sandbox-qa
+# Tùy chọn thêm nếu phát triển ứng dụng Flutter Mobile:
+docker compose --profile images build sandbox-flutter
+```
 
 ---
 
-## 4. Cấu trúc thư mục & Kiến trúc
+## 4. Hướng dẫn sử dụng
+
+### 4.1. Khám phá nhanh trong 10 giây với Dự án Mẫu (không cần API Key)
+1. Mở trình duyệt tại **`http://127.0.0.1:8040`**.
+2. Nhấn **Tạo dự án mới** (hoặc thanh hướng dẫn khởi động) rồi chọn **Nạp Dự án Mẫu 5 giai đoạn (0 cần API Key)**.
+3. Hệ thống nạp sẵn một dự án hoàn chỉnh có đủ 10 loại hồ sơ, sơ đồ Mermaid dựng cục bộ, bảng việc Kanban và kết quả QA để bạn trải nghiệm ngay giao diện mà chưa cần cấu hình tài khoản AI.
+
+### 4.2. Cấu hình CLI Worker và phân công Đội ngũ AI
+1. Mở **AI Worker Manager** tại **`http://127.0.0.1:8060`**, bấm **Tạo Worker**, chọn nhà cung cấp (`Codex` hoặc `Antigravity`), hoàn tất đăng nhập OAuth trong cửa sổ terminal tích hợp và chọn mô hình mong muốn.
+2. Quay lại **Web Dashboard** (`:8040`) -> tab **Đội ngũ AI**, bấm **Đồng bộ Worker** (hoặc thêm API Key; mọi API Key được mã hóa Fernet trước khi lưu).
+3. Gán tài khoản vào 6 phòng ban (`PM`, `BA`, `Architect`, `Coding`, `QA`, `Deploy`). Để kích hoạt phản biện chéo khác họ (**Cross-AI**), hãy ghép hai nhà cung cấp khác nhau giữa vai trò viết và vai trò thẩm định/QA; đồng thời có thể bật 2 đến 3 ghế Coding song song (`dev_1..dev_3`) và kéo thả thứ tự dự phòng failover.
+
+### 4.3. Vận hành dự án qua 5 giai đoạn
+1. **Khởi tạo (Giai đoạn 0):** Bấm **Tạo dự án mới**, chọn 1 trong 4 mẫu công nghệ (`Python FastAPI`, `Node React/Vite`, `Fullstack Web`, `Flutter Mobile`) hoặc chọn **Nhập kho Git có sẵn** (hệ thống chạy bộ phân tích cấu trúc 0-token tạo bằng chứng `EV-01..EV-N`). Chọn mức tự chủ phù hợp (`Steer`, `Semi-Auto` hoặc `Autonomous`).
+2. **Phân tích nghiệp vụ & Duyệt Cổng 1 (Giai đoạn 1):** Trao đổi chốt phạm vi tại tab **PM & Điều phối**. Sau khi `BA` và `BA:challenger` hoàn tất `Requirement`, xem đặc tả tại tab **Hồ sơ & Sơ đồ**, nhập góp ý để sinh bản mới (v2, v3...) hoặc nhấn **Phê duyệt** để mở khóa Giai đoạn 2.
+3. **Thiết kế kiến trúc & Duyệt Cổng 2 (Giai đoạn 2):** Xem `ADR`, `API Contract`, `Task Contract (Wave DAG)` và điểm độ phủ `Spec-Kit Analyze` (0-100). Nhấn **Phê duyệt** để bắt đầu thi công song song.
+4. **Thi công song song & Kiểm duyệt Git Diff (Giai đoạn 3):** Theo dõi tiến độ trực tiếp trên thanh **Live Flight Tracker** và tab **Bảng việc (Kanban)**. Bấm trực tiếp vào mã commit trong hồ sơ `Source Code` để xem **Git Commit Diff** tô màu xanh/đỏ ngay trên trình duyệt. Có thể bấm tạm dừng hàng đợi an toàn hoặc thử lại từng gói việc bất cứ lúc nào.
+5. **Kiểm thử đa tầng & Duyệt Cổng 3 (Giai đoạn 4):** Xem hồ sơ `Test Result` gồm kết quả unit test trong Sandbox khóa mạng, kiểm thử phản biện Cấp 2, ảnh chụp Playwright trên 4 kích thước màn hình và danh mục Phiếu nghiệm thu Tầng 3 (cho tính năng phần cứng di động).
+6. **Xem trước & Bàn giao (Giai đoạn 5):**
+   - Bấm **Khởi chạy Preview** để mở ứng dụng Web trực tiếp tại `http://127.0.0.1:81xx`.
+   - Với ứng dụng Flutter, cấu hình GitHub PAT tại `:8060` rồi bấm **Build APK CI** để biên dịch bản Android Release APK trên GitHub Actions.
+   - Bấm **Tải gói bàn giao (Handover ZIP)** để xuất toàn bộ mã nguồn sạch (đã loại `.worktrees`), hồ sơ kỹ thuật và kết quả QA.
+7. **Quản trị Bộ nhớ Công ty:** Mở tab **Bộ nhớ Công ty** để bật/tắt, chỉnh sửa hoặc thêm mới các quy tắc phòng tránh lỗi (`company_lessons`) áp dụng cho các dự án sau.
+
+---
+
+## 5. Cấu trúc thư mục & Bản đồ mã nguồn
+
+Xem chi tiết kiến trúc và danh mục module tại [PROJECT_MAP.md](PROJECT_MAP.md) và quy tắc tổ chức mã nguồn tại [AGENTS.md](AGENTS.md).
 
 ```text
 ai-orchestrator/
-├── app.py                   # FastAPI entrypoint (cổng 8040), Fernet vault, quản lý kết nối AI & /docs
-├── compose.yaml             # 4 service chính (postgres, web, manager, docker-proxy) + profiles images/mobile/android-qa
-├── Dockerfile               # Image web Orchestrator (Python 3.12 + git + adb)
+├── app.py                   # FastAPI entrypoint (:8040), Fernet vault, quản lý kết nối AI & /docs
+├── compose.yaml             # 4 dịch vụ nền (postgres, docker-proxy, manager, web) + profiles images
+├── routers/                 # REST API tách theo miền (projects, gates, delivery, plugins, workspace) & SSE
 ├── core/
-│   ├── db.py                # PostgreSQL/SQLite schema (kèm company_lessons), SKIP LOCKED queue & Telemetry
-│   ├── engine/              # Orchestrator tách module sạch (base, prompts, stage_pm_ba, stage_architect, stage_coding, stage_qa, stage_deploy)
-│   ├── harness_gates.py     # PreMergeGate, 0-token Micro-Gates, protected paths, anti-test-weakening
-│   ├── company_memory.py    # Bộ nhớ Công ty tự học (CRUD & auto-inject theo stack)
-│   ├── repo_profiler.py     # Brownfield Git Import (SSRF Guard) & 0-token Repo Profiler
-│   ├── handover.py          # 1-Click Client Handover ZIP generator
-│   ├── github_ci.py         # GitHub Actions Flutter Release APK Build Farm + auto `.v<N>` suffix + retry
-│   ├── android_qa.py        # ADB Device & Docker Emulator QA runner (install, launch, UI tap, screencap, logcat)
-│   ├── skills/              # Stack skills (python_fastapi, node_react, flutter_mobile) + 5 Domain Playbooks
-│   ├── cli_adapters.py      # Lớp CLI Adapter chuẩn hóa (Antigravity, Codex, Claude Code, Ollama)
-│   ├── runtime_stacks.py    # Multi-Stack Runtime Presets (Python FastAPI, Node/Vite, Fullstack, Flutter 3)
-│   ├── contracts.py         # Pydantic schemas cho 5 giai đoạn + Cross-AI Tech/PR Review
-│   ├── diagram_standards.py # Company Diagram Standard v1, Mermaid sanitizer & quality gate
-│   ├── llm_runner.py        # Gọi CLI Worker & API Providers, Cross-AI reviewer pairing, KV-Cache usage tracking
-│   ├── workspace_git.py     # Isolated Git repo, Task Worktree, net-diff vs base_sha, ZIP export
-│   └── docker_sandbox.py    # Verify (--network none), 2-Phase Install, Playwright BrowserEnv & Preview
-├── routers/                 # REST API tách theo miền (projects, gates, delivery, jobs, workspace) + SSE
-├── web/                     # Giao diện offline 100% (7 Tab: index.html, js/*, docs.html, vendor/mermaid.min.js)
-├── manager/                 # AI Worker Manager độc lập (cổng 8060)
-├── docker-proxy/            # Cổng kiểm soát Docker socket theo whitelist bảo mật nghiêm ngặt
-├── docker/
-│   ├── worker.py            # HTTP server bên trong mỗi CLI worker (login, quota, models, /run, /run-agentic)
-│   ├── qa_browser_audit.py  # Playwright headless đa màn hình (auto Flutter semantics, click flows, screenshots)
-│   ├── sandbox*.Dockerfile  # Ảnh Sandbox Python / Node / QA Playwright / Flutter 3
-│   └── android-emulator.*   # (Tuỳ chọn profile `android-qa`) Headless KVM Android 13 Emulator + ADB
-├── scripts/
-│   ├── start.sh / stop-all.sh
-│   └── audio_qa_benchmark.py # Audio-in-the-Loop QA (16kHz Vietnamese TTS + Sherpa-ONNX 250ms streaming)
-└── tests/ & test_*.py       # Bộ kiểm thử tự động (94+ pytest tests)
+│   ├── engine/              # Lõi điều phối 5 giai đoạn (dispatcher, stage_pm_ba, stage_architect, stage_coding, stage_qa, stage_deploy)
+│   ├── skills/              # Sổ tay công nghệ (python_fastapi, node_react, flutter_mobile) & Domain Playbooks
+│   └── *.py                 # Guardrails 17 gates, Spec-Kit, Coding Squad, Company Memory, Sandbox, Git Worktree, CI
+├── manager/                 # AI Worker Manager độc lập (:8060) quản lý CLI Worker & OAuth
+├── docker-proxy/            # Cổng lọc Docker API mặc định từ chối (default-deny)
+├── docker/                  # Tiến trình worker.py, robot qa_browser_audit.py và các Dockerfile Sandbox/Worker
+├── web/                     # Giao diện offline-first (7 tab, Dark/Light WCAG, Mermaid.js cục bộ & /docs)
+├── scripts/                 # Kịch bản cài đặt, khởi chạy, kiểm tra sức khỏe và UI audit
+├── tests/ & test_*.py       # Bộ kiểm thử phân hệ, bảo mật và tích hợp (pytest)
+├── benchmarks/              # Bộ nhiệm vụ pilot và hidden oracles
+└── docs/guides/             # Tài liệu Hướng dẫn Triển khai & Hướng dẫn Sử dụng (PDF)
 ```
 
 ---
 
-## 5. Lưu ý quan trọng khi làm việc nhóm & mang sang máy khác
-
-### Những gì ĐƯỢC commit lên Git
-- Toàn bộ mã nguồn (`app.py`, `core/`, `routers/`, `web/`, `manager/`, `docker/`, `docker-proxy/`, `scripts/`, `compose.yaml`, `Dockerfile`, `tests/`, `test_*.py`, `README.md`, `DOCKER_GUIDE.md`).
-
-### Những gì TUYỆT ĐỐI KHÔNG commit (đã chặn trong `.gitignore`)
-- `*.env`, `.env`, `apikey.env` (chứa API key cá nhân).
-- `data/` (chứa khóa mã hóa `vault.key` và dữ liệu cục bộ).
-- Các Docker volume chứa phiên đăng nhập OAuth (`ai-worker-*-auth`).
-- Khi sang máy mới, chỉ cần chạy `docker compose up -d --build` rồi đăng nhập lại CLI worker ở `:8060`.
-
----
-
-## 6. Lệnh vận hành & kiểm thử nhanh
+## 6. Lệnh vận hành & Kiểm thử
 
 ```bash
-# Bật lại toàn bộ hệ thống
-docker compose up -d
-
-# Rebuild nhanh container web sau khi sửa code Python / Frontend / Docs
+# Khởi động / dựng lại container web sau khi chỉnh sửa mã nguồn
 docker compose up -d --build web
 
-# Tắt sạch toàn bộ (gồm cả CLI worker và container Preview đang chạy)
-bash scripts/stop-all.sh
+# Kiểm tra trạng thái dịch vụ và sức khỏe API
+docker compose ps
+curl http://127.0.0.1:8040/api/health
 
-# Chạy toàn bộ bộ Unit Test tự động (70+ test cases)
-.venv/bin/python -m pytest -q
+# Chạy bộ kiểm thử phân hệ và bảo mật (131 ca: 129 passed, 2 skipped)
+.venv/bin/python -m pytest -q tests/ test_proxy.py test_manager.py test_worker.py test_connections.py
 
-# Chạy Bot kiểm tra giao diện Web 0-token (Playwright trong Docker — quét 40 màn hình, modal & Mermaid)
+# Chạy bộ kiểm định giao diện tự động Playwright (quét 48 trạng thái khung hình Sáng/Tối)
 bash scripts/ui_audit.sh
-
-# Chạy Audio-in-the-Loop QA trên file Android APK nhúng Sherpa-ONNX
-python3 scripts/audio_qa_benchmark.py --apk /path/to/app-release.apk
 ```
 
-Chi tiết về đăng nhập CLI, volumes và bảo mật Docker: xem thêm [DOCKER_GUIDE.md](DOCKER_GUIDE.md) hoặc mở **`http://127.0.0.1:8040/docs`**.
+---
+
+## 7. Lưu ý bảo mật khi phát triển và đóng gói
+
+- Không commit lên Git các tệp `.env`, `*.env`, `apikey.env`, thư mục `data/` (chứa `vault.key` và CSDL cục bộ) hay thư mục `play_exports/` (tất cả đã được chặn trong `.gitignore`).
+- Không mở cổng `0.0.0.0` ra mạng công cộng và không gắn `/var/run/docker.sock` trực tiếp vào container `web` hoặc `manager`.
+- Tham khảo thêm [DOCKER_GUIDE.md](DOCKER_GUIDE.md), [Tài liệu Hướng dẫn Triển khai](docs/guides/Huong_Dan_Trien_Khai_AI_Orchestrator.pdf), [Tài liệu Hướng dẫn Sử dụng](docs/guides/Huong_Dan_Su_Dung_AI_Orchestrator.pdf) hoặc mở cổng tài liệu tích hợp tại **`http://127.0.0.1:8040/docs`**.
