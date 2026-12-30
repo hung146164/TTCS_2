@@ -160,8 +160,18 @@ def register_project_routes(
         }
 
     @router.delete("/projects/{project_id}")
-    def delete_project(project_id: str):
+    async def delete_project(project_id: str):
         require_project(project_id)
+        for j in store.list_jobs(project_id):
+            if j.get("status") in ("pending", "running"):
+                try:
+                    await engine.cancel_running_job(
+                        j["id"],
+                        role=str(j.get("role") or ""),
+                        execution_id=str(j.get("execution_id") or ""),
+                    )
+                except Exception:
+                    pass
         try:
             engine.sandbox.stop_preview(project_id)
         except Exception:

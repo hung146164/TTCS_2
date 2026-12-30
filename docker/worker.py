@@ -570,7 +570,7 @@ async def _run_subprocess_streaming(
     err_chunks: list[bytes] = []
     last_io = [time.monotonic()]
     stalled_flag = [False]
-    stall_timeout = int(os.environ.get('WORKER_STALL_TIMEOUT_SECONDS', '180'))
+    stall_timeout = int(os.environ.get('WORKER_STALL_TIMEOUT_SECONDS', '0'))
 
     async def _write_stdin() -> None:
         if proc.stdin is None:
