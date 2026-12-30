@@ -441,6 +441,18 @@ def register_gate_routes(
     @router.post("/projects/{project_id}/jobs/{job_id}/retry")
     def retry_job(project_id: str, job_id: str):
         require_project(project_id)
+        jobs = store.list_jobs(project_id)
+        target = next((j for j in jobs if j.get("id") == job_id), None)
+        if target and any(
+            j.get("id") != job_id
+            and j.get("task_id") == target.get("task_id")
+            and j.get("status") in ("pending", "running", "completed")
+            for j in jobs
+        ):
+            raise HTTPException(
+                409,
+                f"Ticket {target['task_id']} đã có luồng khác đang chạy hoặc đã hoàn thành — không cần thử lại trùng.",
+            )
         job = store.retry_job(project_id, job_id)
         if not job:
             raise HTTPException(409, "Ticket không ở trạng thái lỗi/chặn để chạy lại")

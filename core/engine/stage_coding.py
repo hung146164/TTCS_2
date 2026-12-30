@@ -50,6 +50,7 @@ from ..harness_gates import (
     DEFAULT_PROTECTED_PATHS,
     check_pre_merge_paths,
     classify_protected_hits,
+    clean_raw_verify_logs_tail,
     distill_failure_summary,
     find_protected_path_conflicts,
     run_static_micro_gates,
@@ -97,24 +98,27 @@ class CodingStageMixin:
                 )
             ):
                 continue
-            if re.match(r"^flutter\s+pub\s+get\b", c):
-                if "--offline" not in c:
-                    c += " --offline"
-            elif re.match(r"^flutter\s+analyze\b", c):
-                if "--no-pub" not in c:
-                    c += " --no-pub"
-                if "--no-fatal-infos" not in c:
-                    c += " --no-fatal-infos"
-            elif re.match(r"^flutter\s+test\b", c):
-                if "--no-pub" not in c:
-                    c += " --no-pub"
-            elif re.match(r"^flutter\s+build\s+web\b", c):
-                if "--no-pub" not in c:
-                    c += " --no-pub"
-                if "--no-wasm-dry-run" not in c:
-                    c += " --no-wasm-dry-run"
+            if "&&" not in c:
+                if re.match(r"^flutter\s+pub\s+get\b", c):
+                    if "--offline" not in c:
+                        c += " --offline"
+                elif re.match(r"^flutter\s+analyze\b", c):
+                    if "--no-pub" not in c:
+                        c += " --no-pub"
+                    if "--no-fatal-infos" not in c:
+                        c += " --no-fatal-infos"
+                elif re.match(r"^flutter\s+test\b", c):
+                    if "--no-pub" not in c:
+                        c += " --no-pub"
+                elif re.match(r"^flutter\s+build\s+web\b", c):
+                    if "--no-pub" not in c:
+                        c += " --no-pub"
+                    if "--no-wasm-dry-run" not in c:
+                        c += " --no-wasm-dry-run"
+            if re.search(r"\bflutter\s+test\b", c) and "--reporter" not in c and not re.search(r"(?:^|\s)-r(?:\s|=)", c):
+                c = re.sub(r"(\bflutter\s+test\b)", r"\1 --reporter expanded", c)
             out.append(c)
-        return out or ["flutter analyze --no-pub --no-fatal-infos", "flutter test --no-pub"]
+        return out or ["flutter analyze --no-pub --no-fatal-infos", "flutter test --reporter expanded --no-pub"]
 
     async def _invoke_coding(
         self,
@@ -183,7 +187,13 @@ class CodingStageMixin:
         active = self.store.has_active_job(project_id, "Coding", exclude_job_id=exclude_job_id)
         return [active] if active else []
 
-    def enqueue_ready_coding_tasks(self, project_id: str, *, exclude_job_id: str | None = None) -> list[dict[str, Any]]:
+    def enqueue_ready_coding_tasks(
+        self,
+        project_id: str,
+        *,
+        exclude_job_id: str | None = None,
+        skip_user_cancelled: bool = False,
+    ) -> list[dict[str, Any]]:
         """
         Schedule ALL dependency-ready Coding tasks that can safely execute IN PARALLEL across distinct
         configured dev seats (`Coding:dev_1`, `Coding:dev_2`, `Coding:dev_3`) with 0-token `allowed_files`
@@ -196,11 +206,33 @@ class CodingStageMixin:
         if not tasks:
             return []
 
+        all_jobs = self.store.list_jobs(project_id)
+        if skip_user_cancelled:
+            latest_by_task: dict[str, dict[str, Any]] = {}
+            for existing_job in all_jobs:
+                if existing_job.get("role") != "Coding":
+                    continue
+                ep = existing_job.get("payload_json") or {}
+                if ep.get("kind") != "code_task":
+                    continue
+                tid = str(ep.get("task_id") or "")
+                if tid and tid not in latest_by_task:
+                    latest_by_task[tid] = existing_job
+            cancelled_tids = {
+                tid
+                for tid, lj in latest_by_task.items()
+                if lj.get("status") == "blocked" and "Đã hủy bởi người dùng" in str(lj.get("last_error") or "")
+            }
+            if cancelled_tids:
+                tasks = [t for t in tasks if str(t.get("id") or "") not in cancelled_tids]
+                if not tasks:
+                    return []
+
         done = self._completed_coding_task_ids(project_id)
         active_jobs = self._list_active_coding_jobs(project_id, exclude_job_id=exclude_job_id)
         available_seats, seat_conns = discover_coding_dev_seats(self.runner)
         seat_usage_counts: dict[str, int] = {s: 0 for s in available_seats}
-        for existing_job in self.store.list_jobs(project_id):
+        for existing_job in all_jobs:
             if existing_job.get("role") != "Coding":
                 continue
             ep = existing_job.get("payload_json") or {}
@@ -223,14 +255,17 @@ class CodingStageMixin:
         enqueued: list[dict[str, Any]] = []
         for t, seat in ready_pairs:
             tid = str(t.get("id") or "")
+            code_task_id = f"CODE-{tid}"
             job = self.store.enqueue_job(
                 project_id,
-                task_id=f"CODE-{tid}",
+                task_id=code_task_id,
                 role="Coding",
                 title=f"Thi công {tid} [{seat}]: {t.get('title', '')}",
                 wave=int(t.get("wave") or 1),
                 payload={"kind": "code_task", "task_id": tid, "task": t, "seat": seat},
             )
+            if hasattr(self.store, "supersede_failed_jobs_for_task"):
+                self.store.supersede_failed_jobs_for_task(project_id, code_task_id, new_job_id=job["id"])
             enqueued.append(job)
 
         if len(enqueued) > 1:
@@ -1400,6 +1435,7 @@ class CodingStageMixin:
                             "exit_code": sandbox_res["exit_code"],
                             "distilled": distilled_err,
                             "surgical_error_slice": err_slice["compact_text"],
+                            "raw_logs_tail": clean_raw_verify_logs_tail(sandbox_res.get("logs") or "", max_chars=4500),
                         },
                         "instruction": (
                             "ƯU TIÊN dùng khối `<<<PATCH:duong/dan>>>` (`<<<SEARCH>>>` / `<<<REPLACE>>>` / `<<<END_PATCH>>>`) "

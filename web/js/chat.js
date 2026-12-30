@@ -725,7 +725,20 @@ function renderDecisionCards() {
     const totalTasks = (taskArt.data_json?.tasks || []).length;
     const doneTasks = (srcArt?.data_json?.completed_tasks || []).length;
     const allCoded = totalTasks > 0 && doneTasks >= totalTasks;
-    const blockedJobs = (snapshot.jobs || []).filter((j) => j.role === 'Coding' && (j.status === 'blocked' || j.status === 'failed'));
+    const activeOrDoneTaskIds = new Set(
+      (snapshot.jobs || [])
+        .filter((j) => j.role === 'Coding' && ['pending', 'running', 'completed'].includes(j.status))
+        .map((j) => j.task_id)
+    );
+    (srcArt?.data_json?.completed_tasks || []).forEach((tid) => activeOrDoneTaskIds.add(`CODE-${tid}`));
+    const seenBlockedTaskIds = new Set();
+    const blockedJobs = (snapshot.jobs || []).filter((j) => {
+      if (j.role !== 'Coding' || !['blocked', 'failed'].includes(j.status)) return false;
+      if (activeOrDoneTaskIds.has(j.task_id)) return false;
+      if (seenBlockedTaskIds.has(j.task_id)) return false;
+      seenBlockedTaskIds.add(j.task_id);
+      return true;
+    });
     const hasQuotaBlocked = blockedJobs.some((j) => j.metrics_json?.block_reason === 'quota' || isQuotaErrorText(j.last_error));
     const latestBlocked = blockedJobs[0] || null;
     blocks.push(`

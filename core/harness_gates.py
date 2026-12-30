@@ -467,17 +467,25 @@ def run_static_micro_gates(
 
 
 _PY_TRACEBACK_FRAME_RE = re.compile(r'File\s+"([^"]+\.py)",\s+line\s+(\d+)')
-_DIRECT_DIAG_RE = re.compile(r'([A-Za-z0-9_./-]+\.(?:py|dart|js|ts|jsx|tsx)):(\d+)(?::\d+)?')
+_DIRECT_DIAG_RE = re.compile(r'([A-Za-z0-9_./:-]+\.(?:py|dart|js|ts|jsx|tsx))(?::|\s+)(\d+)(?::\d+)?')
+_FLUTTER_COMPACT_PROGRESS_RE = re.compile(r"^\d{2}:\d{2}\s+\+\d+(?:\s+-\d+)?:")
+_FLUTTER_BLOCK_HEADER_RE = re.compile(
+    r"(?:The following .* was thrown|══╡\s*EXCEPTION CAUGHT|^\s*Expected:)",
+    re.I,
+)
 _ERROR_LINE_RE = re.compile(
     r"(?:AssertionError|SyntaxError|ImportError|ModuleNotFoundError|NameError|TypeError|AttributeError|"
-    r"ValueError|KeyError|RuntimeError|FAILED\s+|ERROR\s+|error\s+•|Error:|Exception:|Expected:|Actual:|"
-    r"The following .* was thrown|Some tests failed|00:\d+\s+\+\d+\s+-\d+:)",
+    r"ValueError|KeyError|RuntimeError|FAILED\s+|ERROR\s+|error\s+•|Error:|Exception:|Expected:|Actual:|Which:|"
+    r"A RenderFlex overflowed|EXCEPTION CAUGHT|\[E\]|Failing tests:|"
+    r"The following .* was thrown|Some tests failed)",
     re.I,
 )
 
 
 def _resolve_workspace_file(raw_path: str, worktree_dir: Path) -> tuple[str, Path] | None:
     clean = raw_path.strip().replace("\\", "/")
+    if clean.startswith("package:") and "/" in clean:
+        clean = "lib/" + clean.split("/", 1)[1]
     wt_str = str(worktree_dir).replace("\\", "/")
     if clean.startswith(wt_str + "/"):
         clean = clean[len(wt_str) + 1 :]
@@ -516,6 +524,21 @@ def _excerpt_lines(path: Path, target_line: int, radius: int = 12) -> str:
     return "\n".join(out)
 
 
+def clean_raw_verify_logs_tail(logs: str, max_chars: int = 4500) -> str:
+    """Strip Flutter compact progress-bar spam lines and return the last `max_chars` characters."""
+    text = (logs or "").replace("\r\n", "\n").replace("\r", "\n")
+    kept: list[str] = []
+    for line in text.splitlines():
+        s = line.strip()
+        if _FLUTTER_COMPACT_PROGRESS_RE.match(s) and "[E]" not in s:
+            continue
+        kept.append(line)
+    cleaned = "\n".join(kept).strip()
+    if len(cleaned) <= max_chars:
+        return cleaned
+    return cleaned[-max_chars:]
+
+
 def slice_sandbox_error(
     logs: str,
     worktree_dir: Path,
@@ -526,9 +549,11 @@ def slice_sandbox_error(
     """
     Surgical Error Slicer:
     - For Python tracebacks: picks the INNERMOST (last) workspace frame per traceback block (actual failure line!).
-    - For compiler/Dart/JS/pytest diagnostics: picks direct `file:line` references + preserves test names & Expected/Actual.
+    - For compiler/Dart/JS/pytest diagnostics: picks direct `file:line` and space-separated Dart `file.dart line:col`
+      references (including `package:<pkg>/...` URIs), strips Flutter compact progress spam, and preserves full
+      assertion blocks (`The following ... was thrown`, `Expected`/`Actual`/`Which`, RenderFlex overflow).
     """
-    text = logs or ""
+    text = (logs or "").replace("\r\n", "\n").replace("\r", "\n")
     ordered_locs: list[tuple[str, int, Path]] = []
     seen_locs: set[tuple[str, int]] = set()
 
@@ -550,7 +575,7 @@ def slice_sandbox_error(
             rel, ln, abs_p = frames[-1]  # INNERMOST workspace frame!
             _add_loc(rel, ln, abs_p)
 
-    # 2. Direct compiler / Dart / pytest `file:line` diagnostics
+    # 2. Direct compiler / Dart (`file.dart:12` or `file.dart 12:7` or `package:app/...`) / pytest diagnostics
     for m in _DIRECT_DIAG_RE.finditer(text):
         res = _resolve_workspace_file(m.group(1), worktree_dir)
         if res:
@@ -566,21 +591,55 @@ def slice_sandbox_error(
 
     root_errors: list[str] = []
     seen_err: set[str] = set()
-    for line in text.splitlines():
-        s = line.strip()
-        if not s or len(s) < 6:
+    lines = text.splitlines()
+    max_root = 36
+
+    def _push_err(s_line: str) -> None:
+        if len(root_errors) >= max_root:
+            return
+        trimmed = s_line.strip()[:300]
+        if not trimmed or len(trimmed) < 4:
+            return
+        key = trimmed[:140]
+        if key not in seen_err:
+            seen_err.add(key)
+            root_errors.append(trimmed)
+
+    i = 0
+    while i < len(lines) and len(root_errors) < max_root:
+        s = lines[i].strip()
+        if not s or len(s) < 4:
+            i += 1
+            continue
+        if _FLUTTER_COMPACT_PROGRESS_RE.match(s) and "[E]" not in s:
+            i += 1
+            continue
+        if _FLUTTER_BLOCK_HEADER_RE.search(s):
+            _push_err(s)
+            captured = 0
+            j = i + 1
+            while j < len(lines) and captured < 10 and len(root_errors) < max_root:
+                ns = lines[j].strip()
+                j += 1
+                if not ns:
+                    continue
+                if _FLUTTER_COMPACT_PROGRESS_RE.match(ns) and "[E]" not in ns:
+                    continue
+                _push_err(ns)
+                captured += 1
+            i = j
             continue
         if _ERROR_LINE_RE.search(s):
-            key = s[:140]
-            if key not in seen_err:
-                seen_err.add(key)
-                root_errors.append(s[:260])
-        if len(root_errors) >= 14:
-            break
+            _push_err(s)
+        i += 1
 
     if not root_errors:
-        tail_lines = [ln.strip() for ln in text.splitlines() if ln.strip()][-10:]
-        root_errors = [ln[:260] for ln in tail_lines]
+        tail_lines = [
+            ln.strip()
+            for ln in lines
+            if ln.strip() and not (_FLUTTER_COMPACT_PROGRESS_RE.match(ln.strip()) and "[E]" not in ln.strip())
+        ][-12:]
+        root_errors = [ln[:300] for ln in tail_lines]
 
     parts = ["=== LỖI GỐC ĐÃ LỌC (SURGICAL ERROR SLICE) ==="]
     parts.extend(f"- {e}" for e in root_errors)
@@ -591,15 +650,29 @@ def slice_sandbox_error(
     return {
         "root_errors": root_errors,
         "code_snippets": snippets,
-        "compact_text": "\n".join(parts)[:3200],
+        "compact_text": "\n".join(parts)[:5000],
     }
 
 
 def distill_failure_summary(logs: str, *, exit_code: int, commands: list[str]) -> str:
     """Experience Observability (Paper 2604.25850): 3-5 line root-cause failure summary."""
-    lines = [ln.strip() for ln in (logs or "").splitlines() if ln.strip()]
-    key_lines = [ln[:200] for ln in lines if _ERROR_LINE_RE.search(ln)]
-    picked = list(dict.fromkeys(key_lines))[:4] or lines[-4:]
+    text = (logs or "").replace("\r\n", "\n").replace("\r", "\n")
+    lines = [
+        ln.strip()
+        for ln in text.splitlines()
+        if ln.strip() and not (_FLUTTER_COMPACT_PROGRESS_RE.match(ln.strip()) and "[E]" not in ln.strip())
+    ]
+    preferred = [
+        ln[:220]
+        for ln in lines
+        if re.search(
+            r"(?:Expected:|Actual:|Which:|A RenderFlex overflowed|The following .* was thrown|\[E\]|AssertionError|SyntaxError|error\s+•)",
+            ln,
+            re.I,
+        )
+    ]
+    key_lines = preferred or [ln[:200] for ln in lines if _ERROR_LINE_RE.search(ln)]
+    picked = list(dict.fromkeys(key_lines))[:5] or lines[-5:]
     cmd_str = " && ".join(commands[:3])
     head = f"Lệnh `{cmd_str}` dừng (exit {exit_code}). Nguyên nhân chính:"
     return head + "\n" + "\n".join(f"• {p}" for p in picked)

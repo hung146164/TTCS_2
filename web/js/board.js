@@ -209,6 +209,11 @@ function renderBoard() {
     return;
   }
 
+  const activeOrDoneJobTaskIds = new Set(
+    jobs
+      .filter((j) => ['pending', 'running', 'completed'].includes(j.status))
+      .map((j) => j.task_id)
+  );
   if (boardView === 'list') {
     container.innerHTML = `
       <div class="job-list">
@@ -220,6 +225,7 @@ function renderBoard() {
           const tok = m.total_tokens ? ` · ${fmtTokens(m.total_tokens)} tok` : '';
           const dur = (m.duration_s || j.result_json?.duration_s) ? ` · ${m.duration_s || j.result_json?.duration_s}s` : '';
           const hasCheckpoint = ['failed', 'blocked'].includes(j.status) && Boolean(m.checkpoint_sha);
+          const canRetry = ['failed', 'blocked'].includes(j.status) && !activeOrDoneJobTaskIds.has(j.task_id);
           return `
           <div class="job-row">
             <code>${esc(j.task_id)}</code>
@@ -232,7 +238,7 @@ function renderBoard() {
             <span class="status-indicator">${statusDot(j.status)}<span>${esc(j.status)}${j.status === 'running' ? ' · ' + elapsedSince(j.started_at) : ''}</span></span>
             <div style="display:flex;gap:4px;justify-content:flex-end">
               ${['pending', 'running'].includes(j.status) ? `<button class="btn sm ghost-danger" type="button" data-job-cancel="${esc(j.id)}">Hủy</button>` : ''}
-              ${['failed', 'blocked'].includes(j.status) ? `<button class="btn sm" type="button" data-job-retry="${esc(j.id)}">${hasCheckpoint ? 'Chạy tiếp' : 'Thử lại'}</button>` : ''}
+              ${canRetry ? `<button class="btn sm" type="button" data-job-retry="${esc(j.id)}">${hasCheckpoint ? 'Chạy tiếp' : 'Thử lại'}</button>` : ''}
               <button class="btn sm ghost" type="button" data-job-view="${esc(j.id)}">Chi tiết</button>
             </div>
           </div>`;

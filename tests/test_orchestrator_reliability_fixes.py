@@ -544,3 +544,133 @@ def test_autonomous_gate2_auto_resolves_architect_objection(tmp_path: Path):
     assert store.get_project(proj["id"])["stage"] == 3
     jobs = store.list_jobs(proj["id"])
     assert any(j["role"] == "Coding" and j["status"] == "pending" for j in jobs)
+
+
+def test_flutter_surgical_error_slicer_preserves_assertion_and_dart_stack(tmp_path: Path):
+    from core.harness_gates import clean_raw_verify_logs_tail, slice_sandbox_error
+
+    stats_test = tmp_path / "test/features/stats/stats_screen_test.dart"
+    stats_test.parent.mkdir(parents=True)
+    stats_test.write_text(
+        "\n".join(f"// line {i}" for i in range(1, 55)),
+        encoding="utf-8",
+    )
+    stats_src = tmp_path / "lib/features/stats/stats_screen.dart"
+    stats_src.parent.mkdir(parents=True)
+    stats_src.write_text(
+        "\n".join(f"// src line {i}" for i in range(1, 30)),
+        encoding="utf-8",
+    )
+
+    progress_spam = "\n".join(
+        f"00:0{i % 9} +{i} -1: /workspaces/p/.worktrees/T-04/test/features/habits/habits_screen_test.dart: test {i}"
+        for i in range(1, 20)
+    )
+    raw_logs = (
+        progress_spam
+        + "\n"
+        + "══╡ EXCEPTION CAUGHT BY FLUTTER TEST FRAMEWORK ╞════════════════════\n"
+        + "The following TestFailure was thrown running a test:\n"
+        + "Expected: contains 'toggleHabitToday:sample-2'\n"
+        + "  Actual: []\n"
+        + "   Which: does not contain 'toggleHabitToday:sample-2'\n"
+        + "A RenderFlex overflowed by 24 pixels on the right.\n"
+        + "test/features/stats/stats_screen_test.dart 42:7  main.<fn>\n"
+        + "package:app_template/features/stats/stats_screen.dart 12:5  StatsScreen.build\n"
+    )
+
+    sliced = slice_sandbox_error(raw_logs, tmp_path)
+    joined = "\n".join(sliced["root_errors"])
+    assert "Expected: contains 'toggleHabitToday:sample-2'" in joined
+    assert "Actual: []" in joined
+    assert "A RenderFlex overflowed by 24 pixels" in joined
+    assert not any("habits_screen_test.dart: test 1" in e for e in sliced["root_errors"])
+
+    snippet_files = {sn["file"] for sn in sliced["code_snippets"]}
+    assert "test/features/stats/stats_screen_test.dart" in snippet_files
+    assert "lib/features/stats/stats_screen.dart" in snippet_files
+
+    cleaned_tail = clean_raw_verify_logs_tail(raw_logs, max_chars=2000)
+    assert "habits_screen_test.dart: test 1" not in cleaned_tail
+    assert "Expected: contains 'toggleHabitToday:sample-2'" in cleaned_tail
+
+
+def test_normalize_flutter_verify_commands_adds_expanded_reporter():
+    from core.engine.stage_coding import CodingStageMixin
+
+    norm = CodingStageMixin._normalize_flutter_verify_commands(
+        [
+            "flutter test --no-pub",
+            "flutter pub get && flutter analyze && flutter test test/features/habits",
+            "flutter test --reporter compact --no-pub",
+            "flutter test -r json --no-pub",
+        ]
+    )
+    assert norm[0] == "flutter test --reporter expanded --no-pub"
+    assert norm[1] == "flutter pub get && flutter analyze && flutter test --reporter expanded test/features/habits"
+    assert norm[2] == "flutter test --reporter compact --no-pub"
+    assert norm[3] == "flutter test -r json --no-pub"
+
+
+def test_retry_job_blocks_duplicate_active_task_and_enqueue_supersedes_stale(tmp_path: Path):
+    from core.db import CoreStore, build_engine
+
+    store = CoreStore(build_engine(tmp_path / "dup_retry.db"))
+    proj = store.create_project(
+        name="DupRetry",
+        product_type="mobile_app",
+        workspace_path="./workspaces/dup-retry",
+        verify_command="",
+        description="Test duplicate retry guard",
+    )
+    old_job = store.enqueue_job(
+        proj["id"],
+        task_id="CODE-T-04",
+        role="Coding",
+        title="Thi công T-04 cũ",
+        payload={"kind": "code_task", "task_id": "T-04", "seat": "dev_1"},
+    )
+    claimed_old = store.claim_next_job(dispatcher_id="test")
+    assert claimed_old is not None
+    store.fail_job(old_job["id"], error="blocked error", block=True, lease_token=claimed_old["lease_token"])
+
+    new_job = store.enqueue_job(
+        proj["id"],
+        task_id="CODE-T-04",
+        role="Coding",
+        title="Thi công T-04 mới",
+        payload={"kind": "code_task", "task_id": "T-04", "seat": "dev_2"},
+    )
+    # Trying to retry old_job while new_job is pending MUST be rejected atomically!
+    assert store.retry_job(proj["id"], old_job["id"]) is None
+
+    # Superseding old_job marks it `superseded` and leaves new_job untouched
+    count = store.supersede_failed_jobs_for_task(proj["id"], "CODE-T-04", new_job_id=new_job["id"])
+    assert count == 1
+    jobs = {j["id"]: j for j in store.list_jobs(proj["id"])}
+    assert jobs[old_job["id"]]["status"] == "superseded"
+    assert jobs[new_job["id"]]["status"] == "pending"
+
+    # Also verify retrying a blocked job is refused if another job for the same task_id is completed
+    third_old = store.enqueue_job(
+        proj["id"],
+        task_id="CODE-T-05",
+        role="Coding",
+        title="Thi công T-05 cũ",
+        payload={"kind": "code_task", "task_id": "T-05", "seat": "dev_1"},
+    )
+    c3 = store.claim_next_job(dispatcher_id="test")
+    store.fail_job(third_old["id"], error="err", block=True, lease_token=c3["lease_token"])
+    # Complete new_job first to drain queue, then enqueue & complete CODE-T-05
+    c_new = store.claim_next_job(dispatcher_id="test")
+    store.complete_job(new_job["id"], worker_name="w", model_used="m", result={}, metrics={}, lease_token=c_new["lease_token"])
+    t5_done = store.enqueue_job(
+        proj["id"],
+        task_id="CODE-T-05",
+        role="Coding",
+        title="Thi công T-05 mới",
+        payload={"kind": "code_task", "task_id": "T-05", "seat": "dev_2"},
+    )
+    c5 = store.claim_next_job(dispatcher_id="test")
+    store.complete_job(t5_done["id"], worker_name="w", model_used="m", result={}, metrics={}, lease_token=c5["lease_token"])
+    assert store.retry_job(proj["id"], third_old["id"]) is None

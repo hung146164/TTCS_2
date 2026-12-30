@@ -83,7 +83,7 @@ def _trigger_hot_scale_coding_projects() -> list[dict[str, Any]]:
         if int(p.get('stage') or 0) != 3 or p.get('paused'):
             continue
         try:
-            jobs = orchestration_engine.enqueue_ready_coding_tasks(p['id'])
+            jobs = orchestration_engine.enqueue_ready_coding_tasks(p['id'], skip_user_cancelled=True)
             for j in jobs:
                 dispatched.append({'project_id': p['id'], 'task_id': j.get('task_id'), 'seat': (j.get('payload_json') or {}).get('seat', 'dev_1')})
         except Exception:

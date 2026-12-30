@@ -1426,6 +1426,24 @@ class CoreStore:
             updated = conn.execute(select(execution_jobs).where(execution_jobs.c.id == job_id)).mappings().first()
             return self._ser_row(updated)
 
+    def supersede_failed_jobs_for_task(self, project_id: str, task_id: str, *, new_job_id: str = "") -> int:
+        """Mark stale failed/blocked jobs for the same `task_id` as superseded once a newer job exists."""
+        now = utc_now()
+        with self.engine.begin() as conn:
+            conds = [
+                execution_jobs.c.project_id == project_id,
+                execution_jobs.c.task_id == task_id,
+                execution_jobs.c.status.in_(("blocked", "failed")),
+            ]
+            if new_job_id:
+                conds.append(execution_jobs.c.id != new_job_id)
+            res = conn.execute(
+                update(execution_jobs)
+                .where(*conds)
+                .values(status="superseded", finished_at=now, lease_token=None, lease_expires_at=None)
+            )
+            return int(res.rowcount or 0)
+
     def retry_job(
         self,
         project_id: str,
@@ -1444,6 +1462,18 @@ class CoreStore:
                 select(execution_jobs).where(execution_jobs.c.id == job_id, execution_jobs.c.project_id == project_id)
             ).mappings().first()
             if not row or row["status"] not in ("failed", "blocked"):
+                return None
+            dup = conn.execute(
+                select(execution_jobs.c.id)
+                .where(
+                    execution_jobs.c.project_id == project_id,
+                    execution_jobs.c.task_id == row["task_id"],
+                    execution_jobs.c.id != job_id,
+                    execution_jobs.c.status.in_(("pending", "running", "completed")),
+                )
+                .limit(1)
+            ).first()
+            if dup:
                 return None
             proj_row = conn.execute(select(projects.c.policy_json).where(projects.c.id == project_id)).mappings().first()
             proj_policy = normalize_policy((proj_row or {}).get("policy_json"))
