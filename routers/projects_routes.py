@@ -16,7 +16,7 @@ from core.cli_adapters import list_cli_adapters
 from core.db import CoreStore
 from core.engine import OrchestrationEngine
 from core.repo_profiler import format_profile_markdown, import_git_repository, profile_repository
-from core.runtime_stacks import get_runtime_stack, list_runtime_stacks
+from core.runtime_stacks import get_runtime_stack, list_runtime_stacks, normalize_runtime_stack
 from core.skills import list_domain_playbooks, list_stack_skills
 from .schemas import (
     ArtifactManualEdit,
@@ -68,7 +68,7 @@ def register_project_routes(
             policy_json=inferred_policy,
         )
         stack_spec = get_runtime_stack((proj.get("policy_json") or {}).get("runtime_stack"))
-        if stack_spec.supports_flutter and not (proj.get("tech_constraints") or "").strip():
+        if not (proj.get("tech_constraints") or "").strip():
             store.update_project(proj["id"], tech_constraints=stack_spec.default_tech_constraints)
         store.add_evidence(proj["id"], kind="User Brief", title="Mô tả mục tiêu ban đầu", content=body.description)
 
@@ -87,6 +87,7 @@ def register_project_routes(
                 store.update_project(
                     proj["id"],
                     policy_json=pol,
+                    tech_constraints=get_runtime_stack(prof["detected_stack"]).default_tech_constraints,
                     verify_command=body.verify_command or prof["suggested_verify_command"],
                     workspace_path=body.import_repo_url.strip(),
                 )
@@ -120,13 +121,19 @@ def register_project_routes(
 
     @router.patch("/projects/{project_id}")
     def update_project(project_id: str, body: ProjectUpdate):
-        require_project(project_id)
+        prev_proj = require_project(project_id)
         raw = body.model_dump(exclude_none=True)
         updates: dict[str, Any] = {}
         for k, v in raw.items():
             updates[k] = v.strip() if isinstance(v, str) else v
         if not updates:
-            return require_project(project_id)
+            return prev_proj
+        if "policy_json" in updates:
+            prev_stack = normalize_runtime_stack((prev_proj.get("policy_json") or {}).get("runtime_stack"))
+            new_stack = normalize_runtime_stack((updates["policy_json"] or {}).get("runtime_stack"))
+            prev_tc = (prev_proj.get("tech_constraints") or "").strip()
+            if new_stack != prev_stack or not prev_tc or "tự đề xuất" in prev_tc.lower():
+                updates["tech_constraints"] = get_runtime_stack(new_stack).default_tech_constraints
         updated = store.update_project(project_id, **updates)
         if "oversight_mode" in updates or "policy_json" in updates:
             store.add_event(
@@ -278,6 +285,7 @@ def register_project_routes(
         store.update_project(
             project_id,
             policy_json=pol,
+            tech_constraints=get_runtime_stack(prof["detected_stack"]).default_tech_constraints,
             verify_command=prof["suggested_verify_command"],
             workspace_path=imp["repo_url"],
         )

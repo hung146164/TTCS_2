@@ -21,6 +21,7 @@ from ..contracts import (
     validate_architect_bundle,
 )
 from ..diagram_standards import COMPANY_DIAGRAM_STANDARD_ARCHITECT
+from ..harness_gates import DEFAULT_PROTECTED_PATHS, find_protected_path_conflicts
 from ..runtime_stacks import get_runtime_stack
 from ..skills import load_domain_playbook, load_stack_skill
 from ..spec_kit import (
@@ -76,7 +77,7 @@ class ArchitectStageMixin:
         except Exception:
             starter_files = []
         if not starter_files:
-            if stack_spec.supports_flutter:
+            if stack_spec.id == "flutter-mobile":
                 starter_files = [
                     "pubspec.yaml",
                     "lib/main.dart",
@@ -88,10 +89,12 @@ class ArchitectStageMixin:
                     "tool/fetch_models.sh",
                     "test/widget_test.dart",
                 ]
-            elif stack_spec.supports_node:
+            elif stack_spec.id == "node-react-vite":
                 starter_files = ["package.json", "index.html", "src/main.tsx", "src/App.tsx", "tests/"]
+            elif stack_spec.id == "fullstack-py-node":
+                starter_files = ["requirements.txt", "app/main.py", "app/static/", "tests/"]
             else:
-                starter_files = ["requirements.txt", "app/main.py", "tests/"]
+                starter_files = ["requirements.txt", "app/main.py", "app/templates/", "app/static/", "tests/"]
 
         prev_adr_digest: dict[str, Any] | None = None
         if prev_adr and isinstance(prev_adr.get("data_json"), dict):
@@ -122,14 +125,29 @@ class ArchitectStageMixin:
                 ],
             }
 
+        raw_tc = (proj.get("tech_constraints") or "").strip()
+        effective_tc = (
+            raw_tc
+            if (raw_tc and "tự đề xuất" not in raw_tc.lower())
+            else stack_spec.default_tech_constraints
+        )
         context = {
             "project": {
                 "name": proj["name"],
                 "product_type": proj["product_type"],
                 "workspace_path": proj["workspace_path"],
                 "description": proj["description"],
-                "tech_constraints": proj["tech_constraints"] or "Architect tự đề xuất stack tối ưu, gọn nhẹ",
+                "runtime_stack": stack_spec.id,
+                "runtime_stack_label": stack_spec.label,
+                "sandbox_image": stack_spec.sandbox_image,
+                "tech_constraints": effective_tc,
+                "locked_stack_policy": (
+                    f"BẮT BUỘC TUÂN THỦ 100% STACK ĐÃ CHỌN TỪ ĐẦU DỰ ÁN: `{stack_spec.id}` ({stack_spec.label}). "
+                    f"Mặc định chuẩn: {stack_spec.default_tech_constraints}. "
+                    "TUYỆT ĐỐI KHÔNG tự đề xuất hay chuyển sang ngôn ngữ/framework khác."
+                ),
             },
+            "forbidden_protected_paths": list(DEFAULT_PROTECTED_PATHS),
             "existing_workspace_files": starter_files,
             "approved_requirement": req_art["data_json"],
             "evidence": [{"code": e["code"], "title": e["title"], "content": e["content"][:2000]} for e in evidences],
@@ -171,6 +189,11 @@ class ArchitectStageMixin:
                         if vsub not in starter_files:
                             starter_files.append(f"{vsub}/")
 
+        self._emit_progress(
+            project_id,
+            job,
+            "1/3 Đang đọc Requirement đã duyệt & thiết kế ADR + Interface Contract + Task DAG…",
+        )
         envelope, meta = await self.runner.invoke_json(
             role="Architect",
             system_prompt=ARCHITECT_SYSTEM_PROMPT,
@@ -180,7 +203,82 @@ class ArchitectStageMixin:
         )
         elapsed = round(time.monotonic() - started, 1)
 
-        validation = validate_architect_bundle(envelope, req_art["data_json"])
+        validation = validate_architect_bundle(envelope, req_art["data_json"], expected_stack=stack_spec.id)
+
+        # Bounded Architect Validator repair (max 1 pass) if protected_paths or locked-stack mismatch is detected
+        if not validation["valid"] and (
+            validation.get("protected_path_conflicts") or validation.get("stack_mismatch")
+        ):
+            self.store.add_event(
+                project_id,
+                "System",
+                "architect.validator_repair_requested",
+                f"ArchitectValidator phát hiện lỗi hợp đồng/stack — yêu cầu Architect sửa lại (1 lượt): {'; '.join(validation['errors'])[:220]}",
+                {
+                    "errors": validation["errors"],
+                    "protected_path_conflicts": validation.get("protected_path_conflicts") or [],
+                    "stack_mismatch": bool(validation.get("stack_mismatch")),
+                },
+            )
+            repair_ctx = dict(context)
+            repair_ctx["validator_errors_to_fix"] = validation["errors"]
+            repair_ctx["repair_instruction"] = (
+                f"1) Loại bỏ hoàn toàn mọi tệp trong {list(DEFAULT_PROTECTED_PATHS)} khỏi `allowed_files`, `folder_structure` và `objective` "
+                "(cấu hình pytest đặt trong `pyproject.toml` hoặc cờ CLI). "
+                f"2) Bám sát 100% stack đã khóa `{stack_spec.id}` ({stack_spec.label}); không chuyển sang ngôn ngữ/framework khác."
+            )
+            try:
+                fixed_env, _ = await self.runner.invoke_json(
+                    role="Architect",
+                    system_prompt=ARCHITECT_SYSTEM_PROMPT,
+                    user_prompt=json.dumps(repair_ctx, ensure_ascii=False, separators=(",", ":")),
+                    output_type=ArchitectResponseEnvelope,
+                    timeout_seconds=300,
+                )
+                envelope = fixed_env
+                validation = validate_architect_bundle(envelope, req_art["data_json"], expected_stack=stack_spec.id)
+            except Exception as arch_repair_exc:
+                logger.warning("Architect validator repair skipped: %s", arch_repair_exc)
+
+        # 0-token deterministic safety net: scrub any remaining protected_paths from task contracts & folder structure
+        if validation.get("protected_path_conflicts"):
+            removed_protected: list[str] = []
+            default_fallback_scope = (
+                ["lib/*", "test/*"]
+                if stack_spec.id == "flutter-mobile"
+                else (["src/*", "tests/*"] if stack_spec.id == "node-react-vite" else ["app/*", "tests/*"])
+            )
+            for task in envelope.task_plan.tasks:
+                hits = find_protected_path_conflicts(task.allowed_files, DEFAULT_PROTECTED_PATHS)
+                if hits:
+                    hit_set = set(hits)
+                    task.allowed_files = [
+                        p
+                        for p in task.allowed_files
+                        if not find_protected_path_conflicts([p], DEFAULT_PROTECTED_PATHS)
+                    ] or list(default_fallback_scope)
+                    removed_protected.extend(f"{task.id}:{h}" for h in hits)
+                    if "protected_paths" not in (task.objective or ""):
+                        task.objective = (
+                            (task.objective or "").rstrip()
+                            + " (Lưu ý hệ thống: KHÔNG tạo/sửa tệp thuộc protected_paths; dùng pyproject.toml hoặc cờ CLI thay thế.)"
+                        )
+                    _ = hit_set
+            if envelope.adr.folder_structure:
+                envelope.adr.folder_structure = [
+                    entry
+                    for entry in envelope.adr.folder_structure
+                    if not find_protected_path_conflicts([entry.split(" ", 1)[0]], DEFAULT_PROTECTED_PATHS)
+                ]
+            if removed_protected:
+                self.store.add_event(
+                    project_id,
+                    "System",
+                    "architect.validator_sanitized",
+                    f"Tự gỡ {len(removed_protected)} đường dẫn thuộc protected_paths khỏi hợp đồng Task: {', '.join(removed_protected[:8])}",
+                    {"removed": removed_protected},
+                )
+                validation = validate_architect_bundle(envelope, req_art["data_json"], expected_stack=stack_spec.id)
 
         # Auto-upgrade diagrams (max 1 bounded pass) if Company Diagram Standard gate flags issues
         if validation["valid"] and validation.get("diagram_quality_issues"):
@@ -210,7 +308,7 @@ class ArchitectStageMixin:
                 )
                 if repaired.diagrams:
                     envelope.adr.diagrams = repaired.diagrams
-                    validation = validate_architect_bundle(envelope, req_art["data_json"])
+                    validation = validate_architect_bundle(envelope, req_art["data_json"], expected_stack=stack_spec.id)
             except Exception as repair_exc:
                 logger.warning("Diagram quality repair skipped: %s", repair_exc)
 

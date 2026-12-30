@@ -67,18 +67,23 @@ function renderJobModalContent(job, { resetScroll = false } = {}) {
       : '<div class="muted" style="padding:12px">Chưa có dòng log sự kiện nào cho ticket này.</div>';
 
     const showJumpBtn = !resetScroll && !wasAtBottom && logsHost.dataset.logSig && logsHost.dataset.logSig !== logSig;
+    const liveHtml = isRunning ? '<div id="jobDialogLiveTrace"></div>' : '';
     logsHost.innerHTML = `
+      ${liveHtml}
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;gap:8px">
         <strong style="font-size:12.5px">Nhật ký tiến trình trực tiếp (${evs.length} bước)</strong>
         <div style="display:flex;align-items:center;gap:8px">
           ${showJumpBtn ? '<button type="button" class="btn sm" id="jobLogJumpBottomBtn" style="padding:2px 8px;font-size:11.5px">↓ Dòng mới nhất</button>' : ''}
-          ${isRunning ? '<span class="muted">Tự động cập nhật qua SSE…</span>' : ''}
+          ${isRunning ? '<span class="muted">Tự động cập nhật trực tiếp…</span>' : ''}
         </div>
       </div>
       <div class="card-surface job-log-scroll" style="padding:0;max-height:360px;overflow-y:auto;overflow-anchor:none">${logsHtml}</div>
       ${job.last_error ? `<div class="error-detail" style="margin-top:8px"><strong>Lỗi gần nhất:</strong> ${esc(job.last_error)}</div>` : ''}
     `;
     logsHost.dataset.logSig = logSig;
+    if (isRunning && typeof window.patchOpenJobModalLiveTrace === 'function') {
+      window.patchOpenJobModalLiveTrace(window._lastFlightData);
+    }
 
     const nextScroller = logsHost.querySelector('.job-log-scroll');
     if (nextScroller) {
@@ -303,8 +308,112 @@ $('#togglePauseJobsBtn').onclick = async () => {
   } catch (err) { toast(err.message); }
 };
 
+function renderLiveConsoleMarkup(activeJobs) {
+  const rowFn = typeof window.formatLiveTraceRow === 'function'
+    ? window.formatLiveTraceRow
+    : (it) => `<div class="rt-step"><span class="rt-step-text">${esc((it.verb || '') + ' ' + (it.target || it.text || ''))}</span></div>`;
+  return activeJobs.map((aj) => {
+    const lt = aj.live_trace || null;
+    const items = Array.isArray(lt?.items) ? lt.items : [];
+    const statusTxt = lt?.status || aj.current_step || (aj.status === 'running' ? 'Đang chạy & suy luận…' : 'Đang chờ hàng đợi…');
+    const chars = Number(lt?.chars_received || 0);
+    const charsTxt = chars > 0 ? (chars >= 1000 ? `${(chars / 1000).toFixed(1)}k ký tự` : `${chars} ký tự`) : '';
+    const workerTxt = [aj.worker_name, aj.model_used].filter(Boolean).join(' · ');
+    const isRun = aj.status === 'running';
+    return `
+      <div class="live-console-card" data-lc-job="${esc(aj.id)}">
+        <div class="live-console-head">
+          <div class="live-console-title">
+            ${isRun ? '<span class="live-badge"><i class="live-badge-dot"></i>LIVE</span>' : '<span class="tag warn">Chờ lượt</span>'}
+            ${isRun ? '<span class="rt-spinner" aria-hidden="true"></span>' : ''}
+            <strong>${esc(aj.role)}</strong>
+            <code>${esc(aj.task_id)}</code>
+            ${workerTxt ? `<span class="muted">· ${esc(workerTxt)}</span>` : ''}
+            ${charsTxt ? `<span class="rt-mini-pill">${esc(charsTxt)}</span>` : ''}
+          </div>
+          <div class="live-console-meta">
+            <span class="rt-timer" ${isRun ? `data-elapsed-since="${esc(aj.started_at || '')}"` : ''}>${isRun ? elapsedSince(aj.started_at || '') : '—'}</span>
+          </div>
+        </div>
+        <div class="live-console-stream" data-lc-scroll="${esc(aj.id)}">
+          ${items.map((it) => rowFn(it)).join('')}
+          ${isRun ? `<div class="rt-step rt-step-live-pulse"><span class="rt-dots" aria-hidden="true"><i></i><i></i><i></i></span><span class="rt-live-status">${esc(statusTxt)}</span></div>` : `<div class="muted" style="font-size:12px">Đang chờ đến lượt xử lý…</div>`}
+        </div>
+      </div>`;
+  }).join('');
+}
+
+window.renderLiveActivityInEvents = function renderLiveActivityInEvents(flightData) {
+  const host = $('#eventsLiveConsole');
+  if (!host) return;
+  const active = Array.isArray(flightData?.active_jobs) ? flightData.active_jobs : [];
+  if (!active.length) {
+    if (host.dataset.lcSig !== 'empty') {
+      host.innerHTML = '';
+      host.dataset.lcSig = 'empty';
+    }
+    return;
+  }
+  const sig = JSON.stringify(active.map((a) => [
+    a.id,
+    a.status,
+    a.worker_name || '',
+    a.current_step || '',
+    a.live_trace?.status || '',
+    a.live_trace?.chars_received || 0,
+    a.live_trace?.updated_at || 0,
+    (a.live_trace?.items || []).length,
+  ]));
+  if (host.dataset.lcSig === sig) return;
+  const scrollState = new Map();
+  host.querySelectorAll('[data-lc-scroll]').forEach((el) => {
+    const atBottom = (el.scrollHeight - el.scrollTop - el.clientHeight) < 36;
+    scrollState.set(el.dataset.lcScroll, { top: el.scrollTop, atBottom });
+  });
+  host.innerHTML = renderLiveConsoleMarkup(active);
+  host.dataset.lcSig = sig;
+  host.querySelectorAll('[data-lc-scroll]').forEach((el) => {
+    const prev = scrollState.get(el.dataset.lcScroll);
+    if (!prev || prev.atBottom) el.scrollTop = el.scrollHeight;
+    else el.scrollTop = prev.top;
+  });
+};
+
+window.patchOpenJobModalLiveTrace = function patchOpenJobModalLiveTrace(flightData) {
+  if (!openJobModalId || !$('#jobDialog')?.open) return;
+  const host = $('#jobDialogLiveTrace');
+  if (!host) return;
+  const active = Array.isArray(flightData?.active_jobs) ? flightData.active_jobs : [];
+  const aj = active.find((a) => a.id === openJobModalId);
+  if (!aj) {
+    if (host.dataset.ltSig !== 'empty') {
+      host.innerHTML = '';
+      host.dataset.ltSig = 'empty';
+    }
+    return;
+  }
+  const sig = JSON.stringify([
+    aj.id,
+    aj.live_trace?.status || '',
+    aj.live_trace?.chars_received || 0,
+    aj.live_trace?.updated_at || 0,
+    (aj.live_trace?.items || []).length,
+  ]);
+  if (host.dataset.ltSig === sig) return;
+  const prevScroll = host.querySelector('[data-lc-scroll]');
+  const atBottom = !prevScroll || (prevScroll.scrollHeight - prevScroll.scrollTop - prevScroll.clientHeight < 36);
+  const prevTop = prevScroll ? prevScroll.scrollTop : 0;
+  host.innerHTML = `<div style="margin-bottom:10px">${renderLiveConsoleMarkup([aj])}</div>`;
+  host.dataset.ltSig = sig;
+  const nextScroll = host.querySelector('[data-lc-scroll]');
+  if (nextScroll) nextScroll.scrollTop = atBottom ? nextScroll.scrollHeight : prevTop;
+};
+
 /* ==================== TAB 4: DOMAIN EVENTS ==================== */
 function renderEvents() {
+  if (typeof window.renderLiveActivityInEvents === 'function') {
+    window.renderLiveActivityInEvents(window._lastFlightData);
+  }
   const filter = $('#eventRoleFilter').value;
   const rows = (snapshot?.events || []).filter((ev) => filter === 'all' || ev.role === filter);
   $('#eventList').innerHTML = rows.map((ev) => `

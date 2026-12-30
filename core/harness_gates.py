@@ -1,6 +1,8 @@
 """
 Domain: 0-Token Deterministic Micro-Gates, PreMerge Path/Protected Guard, Surgical Error Slicer & Failure Distiller.
-Public: DEFAULT_PROTECTED_PATHS, check_pre_merge_paths, run_static_micro_gates, slice_sandbox_error, distill_failure_summary
+Public: DEFAULT_PROTECTED_PATHS, SACRED_PROTECTED_PATHS, AUTO_HEALABLE_PROTECTED_PATHS,
+        find_protected_path_conflicts, classify_protected_hits,
+        check_pre_merge_paths, run_static_micro_gates, slice_sandbox_error, distill_failure_summary
 Depends: ast, fnmatch, pathlib, re
 CalledBy: core.engine.stage_coding
 """
@@ -18,6 +20,17 @@ DEFAULT_PROTECTED_PATHS = (
     "test/contract_*",
     "pytest.ini",
     ".github/*",
+)
+
+SACRED_PROTECTED_PATHS = (
+    "tests_contract/*",
+    "tests_qa_adversarial/*",
+    "test/contract_*",
+    ".github/*",
+)
+
+AUTO_HEALABLE_PROTECTED_PATHS = (
+    "pytest.ini",
 )
 
 _HARD_STUB_PATTERNS = [
@@ -95,6 +108,46 @@ def _match_glob(rel_path: str, pattern: str) -> bool:
         if Path(rel_path).name == Path(pat).name:
             return True
     return False
+
+
+def find_protected_path_conflicts(
+    paths: list[str],
+    protected_paths: tuple[str, ...] = DEFAULT_PROTECTED_PATHS,
+) -> list[str]:
+    """Return unique normalized paths matching any protected glob pattern."""
+    conflicts: list[str] = []
+    seen: set[str] = set()
+    for raw in paths or []:
+        rel = _norm_rel(raw)
+        if not rel or rel in seen:
+            continue
+        if any(_match_glob(rel, p) for p in protected_paths):
+            seen.add(rel)
+            conflicts.append(rel)
+    return conflicts
+
+
+def classify_protected_hits(protected_hits: list[str]) -> tuple[list[str], list[str]]:
+    """Split protected hits into (sacred_hits, healable_hits). Unknown custom entries default to sacred."""
+    sacred: list[str] = []
+    healable: list[str] = []
+    seen_s: set[str] = set()
+    seen_h: set[str] = set()
+    for raw in protected_hits or []:
+        rel = _norm_rel(raw)
+        if not rel:
+            continue
+        is_sacred = any(_match_glob(rel, p) for p in SACRED_PROTECTED_PATHS)
+        is_healable = any(_match_glob(rel, p) for p in AUTO_HEALABLE_PROTECTED_PATHS)
+        if is_sacred or not is_healable:
+            if rel not in seen_s:
+                seen_s.add(rel)
+                sacred.append(rel)
+        else:
+            if rel not in seen_h:
+                seen_h.add(rel)
+                healable.append(rel)
+    return sacred, healable
 
 
 def check_pre_merge_paths(

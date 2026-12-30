@@ -73,10 +73,33 @@ class DeployStageMixin:
             )
         self._emit_progress(project_id, job, f"2/3 Đang commit hồ sơ đóng gói & khởi chạy container Docker Preview (`{dep_res.start_command}`)…")
 
-        # Commit Dockerfile, compose.yaml, README_RUN.md, and any helper entrypoint into the isolated repo
-        files_to_commit = [
-            {"path": "Dockerfile", "content": dep_res.dockerfile},
-            {"path": "compose.yaml", "content": dep_res.compose_yaml},
+        repo_dir_dep = self.workspace_mgr.project_dir(project_id)
+        existing_dockerfile = ""
+        df_path = repo_dir_dep / "Dockerfile"
+        if df_path.is_file():
+            try:
+                cand_df = df_path.read_text(encoding="utf-8", errors="replace")
+                if len(cand_df.strip()) >= 40 and "from " in cand_df.lower():
+                    existing_dockerfile = cand_df
+            except OSError:
+                existing_dockerfile = ""
+        existing_compose = ""
+        for cname in ("compose.yaml", "docker-compose.yml", "docker-compose.yaml"):
+            cp_path = repo_dir_dep / cname
+            if cp_path.is_file():
+                try:
+                    cand_cp = cp_path.read_text(encoding="utf-8", errors="replace")
+                    if len(cand_cp.strip()) >= 20 and "services:" in cand_cp:
+                        existing_compose = cand_cp
+                        break
+                except OSError:
+                    pass
+
+        effective_dockerfile = existing_dockerfile or dep_res.dockerfile
+        effective_compose = existing_compose or dep_res.compose_yaml
+
+        # Commit Dockerfile/compose.yaml ONLY when missing/invalid so tested Coding Docker configs (e.g. VOLUME /data) are preserved!
+        files_to_commit: list[dict[str, str]] = [
             {
                 "path": "README_RUN.md",
                 "content": (
@@ -87,10 +110,16 @@ class DeployStageMixin:
                 ),
             },
         ]
-        if dep_res.env_example.strip():
+        if not existing_dockerfile:
+            files_to_commit.append({"path": "Dockerfile", "content": dep_res.dockerfile})
+        if not existing_compose:
+            files_to_commit.append({"path": "compose.yaml", "content": dep_res.compose_yaml})
+        if dep_res.env_example.strip() and not (repo_dir_dep / ".env.example").is_file():
             files_to_commit.append({"path": ".env.example", "content": dep_res.env_example})
         for ef in dep_res.extra_files:
-            files_to_commit.append(ef.model_dump(mode="json"))
+            ef_data = ef.model_dump(mode="json")
+            if ef_data.get("path") and not (repo_dir_dep / ef_data["path"]).is_file():
+                files_to_commit.append(ef_data)
 
         if not self.store.verify_job_lease(job["id"], job.get("lease_token")):
             return
@@ -192,6 +221,10 @@ class DeployStageMixin:
                 preview_info["status"] = "start_failed"
                 preview_info["logs"] = str(prev_exc)
 
+        flutter_ok = (flutter_build_res is None) or bool(flutter_build_res.get("ok"))
+        preview_ok = (not self.sandbox.enabled) or bool(preview_info.get("running"))
+        deploy_ok = bool(preview_ok and flutter_ok)
+
         apk_info = await asyncio.to_thread(self.workspace_mgr.get_apk_info, project_id)
         elapsed = round(time.monotonic() - started, 1)
         creator = f"Deploy ({meta['connection_name']} · {meta['model']} · {elapsed}s)"
@@ -201,7 +234,7 @@ class DeployStageMixin:
             title="Deployment Manifest",
             stage_label="Giai đoạn 5",
             owner_role="Deploy",
-            status="approved",
+            status="approved" if deploy_ok else "in_review",
             data={
                 "summary": dep_res.summary,
                 "stack_runtime": dep_res.stack_runtime,
@@ -209,8 +242,10 @@ class DeployStageMixin:
                 "start_command": eff_start_cmd,
                 "health_path": dep_res.health_path,
                 "container_port": 8000,
-                "dockerfile": dep_res.dockerfile,
-                "compose_yaml": dep_res.compose_yaml,
+                "dockerfile": effective_dockerfile,
+                "compose_yaml": effective_compose,
+                "preserved_existing_dockerfile": bool(existing_dockerfile),
+                "preserved_existing_compose": bool(existing_compose),
                 "env_example": dep_res.env_example,
                 "run_instructions": dep_res.run_instructions,
                 "commit_sha": committed["commit_sha"],
@@ -220,8 +255,9 @@ class DeployStageMixin:
             },
             diagrams=[],
             validation={
-                "valid": True,
+                "valid": deploy_ok,
                 "preview_running": bool(preview_info.get("running")),
+                "flutter_ok": flutter_ok,
                 "apk_available": bool(apk_info.get("available")),
             },
             created_by=creator,

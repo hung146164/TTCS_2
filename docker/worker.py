@@ -47,6 +47,659 @@ async def lifespan(app):
 app = FastAPI(lifespan=lifespan)
 gate = asyncio.Lock()
 active_executions: dict[str, asyncio.subprocess.Process] = {}
+live_traces: dict[str, dict] = {}
+_MAX_LIVE_TRACES = 40
+_ANSI_RE = re.compile(r'\x1b\[[0-?]*[ -/]*[@-~]')
+
+_JSON_SECTION_LABELS = (
+    ('problem_statement', 'Tóm tắt bài toán'),
+    ('requirements', 'Đặc tả yêu cầu (FR/AC)'),
+    ('screen_blueprints', 'Thiết kế màn hình'),
+    ('diagrams', 'Sơ đồ Mermaid'),
+    ('open_questions', 'Câu hỏi làm rõ'),
+    ('decisions', 'Quyết định kiến trúc (ADR)'),
+    ('interface_contract', 'Hợp đồng API & CSDL'),
+    ('folder_structure', 'Cấu trúc thư mục'),
+    ('tasks', 'Phân rã Task DAG'),
+    ('bugs', 'Danh sách lỗi QA'),
+    ('test_cases', 'Kịch bản kiểm thử'),
+    ('summary', 'Tóm tắt kết quả'),
+    ('files', 'Sinh mã nguồn'),
+)
+_JSON_SECTION_RE = re.compile(
+    r'"(' + '|'.join(k for k, _ in _JSON_SECTION_LABELS) + r')"\s*:'
+)
+_JSON_SECTION_MAP = dict(_JSON_SECTION_LABELS)
+_READ_CMD_RE = re.compile(
+    r'^(?:cat|nl|head|tail|sed\s+-n|rg|grep|egrep|fgrep|ls|find|tree|wc|stat|file|head|git\s+(?:status|diff|log|show))\b',
+    re.IGNORECASE,
+)
+
+
+def _clean_trace_text(val: str, limit: int = 180) -> str:
+    txt = _ANSI_RE.sub('', str(val or ''))
+    txt = re.sub(r'\s+', ' ', txt).strip()
+    if len(txt) > limit:
+        return txt[: max(1, limit - 1)] + '…'
+    return txt
+
+
+def _short_path(path_str: str) -> str:
+    s = str(path_str or '').replace('\\', '/').strip()
+    if not s:
+        return ''
+    s = re.sub(r'^/workspaces/[^/]+/\.worktrees/[^/]+/', '', s)
+    s = re.sub(r'^/workspaces/[^/]+/', '', s)
+    s = re.sub(r'^/workspace/', '', s)
+    return s.lstrip('/') or s
+
+
+def _classify_shell_command(cmd: str) -> tuple[str, str, str]:
+    raw = str(cmd or '').strip()
+    m_wrap = re.match(r'^(?:/bin/)?(?:ba)?sh\s+-[a-z]*c\s+(.+)$', raw, re.DOTALL)
+    if m_wrap:
+        inner = m_wrap.group(1).strip()
+        if len(inner) >= 2 and inner[0] == inner[-1] and inner[0] in ("'", '"'):
+            inner = inner[1:-1].strip()
+        raw = inner
+    raw = _clean_trace_text(raw, limit=140)
+    if not raw:
+        return 'cmd', 'Ran', ''
+    if _READ_CMD_RE.match(raw):
+        return 'file_read', 'Analyzed', raw
+    return 'cmd', 'Ran', raw
+
+
+def _detect_json_section(text_buf: str) -> str:
+    if not text_buf:
+        return ''
+    tail = text_buf[-6000:]
+    matches = list(_JSON_SECTION_RE.finditer(tail))
+    if not matches:
+        return ''
+    return _JSON_SECTION_MAP.get(matches[-1].group(1), '')
+
+
+def _summarize_reasoning(text: str) -> str:
+    raw = _ANSI_RE.sub('', str(text or '')).strip()
+    if not raw:
+        return ''
+    bold = re.findall(r'\*\*([^*\n]{3,110})\*\*', raw)
+    if bold:
+        return _clean_trace_text(bold[-1], limit=140)
+    lines = [ln.strip(' #-*>`') for ln in raw.splitlines() if ln.strip(' #-*>`')]
+    if lines:
+        return _clean_trace_text(lines[-1], limit=140)
+    return _clean_trace_text(raw, limit=140)
+
+
+def _fmt_chars(n: int) -> str:
+    if n >= 1000:
+        return f'{n / 1000:.1f}k'
+    return str(max(0, n))
+
+
+def _evict_old_traces() -> None:
+    if len(live_traces) <= _MAX_LIVE_TRACES:
+        return
+    inactive = sorted(
+        ((k, v) for k, v in live_traces.items() if not v.get('active')),
+        key=lambda kv: float(kv[1].get('updated_at') or 0.0),
+    )
+    for k, _ in inactive:
+        if len(live_traces) <= _MAX_LIVE_TRACES:
+            break
+        live_traces.pop(k, None)
+
+
+def _init_live_trace(trace_key: str, provider: str, model: str, mode: str) -> dict:
+    now = time.time()
+    trace = {
+        'execution_id': trace_key,
+        'provider': provider,
+        'model': model,
+        'mode': mode,
+        'active': True,
+        'status': f'Đang khởi chạy {provider} CLI…',
+        'chars_received': 0,
+        'started_at': now,
+        'updated_at': now,
+        'items': [],
+    }
+    live_traces[trace_key] = trace
+    _evict_old_traces()
+    return trace
+
+
+def _append_trace_item(
+    trace: dict,
+    *,
+    kind: str,
+    verb: str,
+    text: str,
+    target: str = '',
+    replace_same_kind: bool = False,
+) -> None:
+    clean_text = _clean_trace_text(text, limit=180)
+    clean_target = _clean_trace_text(target, limit=120)
+    if not clean_text and not clean_target:
+        return
+    now = time.time()
+    entry = {
+        'kind': kind,
+        'verb': verb,
+        'target': clean_target,
+        'text': clean_text,
+        'ts': now,
+    }
+    items = trace['items']
+    if replace_same_kind and items and items[-1].get('kind') == kind and items[-1].get('verb') == verb:
+        items[-1] = entry
+    elif items and (
+        items[-1].get('kind') == kind
+        and items[-1].get('verb') == verb
+        and items[-1].get('target') == clean_target
+        and items[-1].get('text') == clean_text
+    ):
+        items[-1]['ts'] = now
+    else:
+        items.append(entry)
+        if len(items) > 60:
+            del items[:-60]
+    trace['updated_at'] = now
+
+
+def _extract_agy_tool_info(su: dict) -> tuple[str, dict]:
+    ti = su.get('tool_info') if isinstance(su.get('tool_info'), dict) else {}
+    tc = su.get('tool_call') if isinstance(su.get('tool_call'), dict) else {}
+    name = str(su.get('tool_name') or ti.get('name') or su.get('name') or tc.get('name') or '').strip()
+    args = (
+        ti.get('parameters')
+        or ti.get('arguments')
+        or ti.get('input')
+        or su.get('arguments')
+        or su.get('input')
+        or tc.get('arguments')
+        or tc.get('input')
+        or {}
+    )
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except ValueError:
+            args = {}
+    if not isinstance(args, dict):
+        args = {}
+    for k in ('command', 'CommandLine', 'path', 'Path', 'file_path', 'target_file', 'TargetFile', 'AbsolutePath', 'DirectoryPath', 'SearchPath', 'Query', 'pattern'):
+        if k in su and k not in args:
+            args[k] = su[k]
+    return name, args
+
+
+_IGNORED_META_TOOLS = {
+    'exit_plan_mode',
+    'enter_plan_mode',
+    'finish',
+    'wait',
+    'wait_5_seconds',
+    'ask_permission',
+    'ask_custom_permission',
+}
+
+
+def _emit_tool_trace(trace: dict, tool_name: str, inp: dict) -> None:
+    low = (tool_name or '').lower()
+    if low in _IGNORED_META_TOOLS:
+        return
+    if low == 'update_focus':
+        focus = str(inp.get('focus') or '').strip()
+        if focus:
+            _append_trace_item(trace, kind='think', verb='Thinking', text=focus, replace_same_kind=True)
+            trace['status'] = f'Thinking: {_clean_trace_text(focus, 110)}'
+        return
+    if low == 'update_steps':
+        steps = inp.get('steps')
+        if isinstance(steps, list):
+            active_step = next((s for s in steps if isinstance(s, dict) and s.get('status') == 'in_progress' and s.get('title')), None)
+            if active_step:
+                title = str(active_step['title']).strip()
+                _append_trace_item(trace, kind='think', verb='Thinking', text=title, replace_same_kind=True)
+                trace['status'] = f'Thinking: {_clean_trace_text(title, 110)}'
+        return
+    if low in ('read', 'view', 'view_file', 'read_file', 'list_dir', 'grep', 'glob', 'grep_search', 'find_by_name'):
+        target = (
+            inp.get('file_path')
+            or inp.get('path')
+            or inp.get('Path')
+            or inp.get('AbsolutePath')
+            or inp.get('pattern')
+            or inp.get('Query')
+            or inp.get('DirectoryPath')
+            or inp.get('SearchPath')
+            or ''
+        )
+        raw_t = str(target).strip()
+        if not raw_t or raw_t.lower() == low:
+            return
+        short = _short_path(raw_t) if ('/' in raw_t or '\\' in raw_t) else raw_t
+        _append_trace_item(trace, kind='file_read', verb='Analyzed', target=short, text=short)
+        trace['status'] = f'Analyzed {short}'
+    elif low in ('write', 'write_file', 'write_to_file'):
+        target = inp.get('file_path') or inp.get('path') or inp.get('TargetFile') or inp.get('Path') or ''
+        raw_t = str(target).strip()
+        if not raw_t or raw_t.lower() == low:
+            return
+        short = _short_path(raw_t)
+        _append_trace_item(trace, kind='file_edit', verb='Created', target=short, text=short)
+        trace['status'] = f'Created {short}'
+    elif low in ('edit', 'edit_file', 'multiedit', 'replace_file_content', 'multi_replace_file_content', 'sed_file'):
+        target = inp.get('file_path') or inp.get('path') or inp.get('TargetFile') or inp.get('Path') or ''
+        raw_t = str(target).strip()
+        if not raw_t or raw_t.lower() == low:
+            return
+        short = _short_path(raw_t)
+        _append_trace_item(trace, kind='file_edit', verb='Edited', target=short, text=short)
+        trace['status'] = f'Edited {short}'
+    elif low in ('bash', 'run_command'):
+        cmd = str(inp.get('command') or inp.get('CommandLine') or '').strip()
+        k, v, t = _classify_shell_command(cmd)
+        if t:
+            _append_trace_item(trace, kind=k, verb=v, target=t, text=t)
+            trace['status'] = f'{v} {t}'
+    else:
+        lbl = tool_name or 'tool'
+        _append_trace_item(trace, kind='cmd', verb='Tool', target=lbl, text=lbl)
+        trace['status'] = f'Đang gọi {lbl}…'
+
+
+def _process_stream_line(provider: str, raw_line: str, trace: dict, state: dict) -> None:
+    line = (raw_line or '').strip()
+    if not line or not line.startswith('{'):
+        return
+    try:
+        ev = json.loads(line)
+    except ValueError:
+        return
+    if not isinstance(ev, dict):
+        return
+
+    now = time.time()
+    if provider == 'codex':
+        ev_type = str(ev.get('type') or '')
+        if ev_type == 'thread.started':
+            trace['status'] = 'Đã khởi tạo phiên Codex…'
+            trace['updated_at'] = now
+        elif ev_type == 'turn.started':
+            trace['status'] = 'Đang suy luận & lập kế hoạch…'
+            trace['updated_at'] = now
+        elif ev_type in ('item.started', 'item.updated', 'item.completed'):
+            item = ev.get('item')
+            if not isinstance(item, dict):
+                return
+            itype = str(item.get('type') or '')
+            if itype == 'reasoning':
+                summary_raw = item.get('text') or ''
+                if not summary_raw and isinstance(item.get('summary'), list):
+                    summary_raw = ' '.join(str(x) for x in item['summary'])
+                s_txt = _summarize_reasoning(str(summary_raw))
+                if s_txt:
+                    _append_trace_item(
+                        trace,
+                        kind='think',
+                        verb='Thinking',
+                        text=s_txt,
+                        replace_same_kind=(ev_type != 'item.completed'),
+                    )
+                    trace['status'] = f'Thinking: {s_txt}'
+            elif itype == 'command_execution':
+                k, v, t = _classify_shell_command(str(item.get('command') or ''))
+                if t:
+                    _append_trace_item(trace, kind=k, verb=v, target=t, text=t)
+                    trace['status'] = f'{v} {t}'
+            elif itype == 'file_change':
+                changes = item.get('changes')
+                if isinstance(changes, list):
+                    for ch in changes:
+                        if not isinstance(ch, dict):
+                            continue
+                        p = _short_path(str(ch.get('path') or ''))
+                        ck = str(ch.get('kind') or '').lower()
+                        verb = 'Created' if ck in ('add', 'create', 'new') else 'Edited'
+                        if p:
+                            _append_trace_item(trace, kind='file_edit', verb=verb, target=p, text=p)
+                            trace['status'] = f'{verb} {p}'
+            elif itype in ('mcp_tool_call', 'web_search'):
+                tgt = str(item.get('tool') or item.get('query') or itype)
+                _append_trace_item(trace, kind='cmd', verb='Tool', target=tgt, text=tgt)
+                trace['status'] = f'Tool: {_clean_trace_text(tgt, 90)}'
+            elif itype == 'agent_message':
+                msg_txt = str(item.get('text') or '')
+                if msg_txt:
+                    if len(msg_txt) >= int(state.get('text_len') or 0):
+                        state['text_len'] = len(msg_txt)
+                        trace['chars_received'] = len(msg_txt)
+                    else:
+                        trace['chars_received'] = int(trace.get('chars_received') or 0) + len(msg_txt)
+                    sec = _detect_json_section(msg_txt)
+                    label = (
+                        f'Đang soạn {sec} · {_fmt_chars(trace["chars_received"])} ký tự…'
+                        if sec
+                        else f'Đang xuất kết quả · {_fmt_chars(trace["chars_received"])} ký tự…'
+                    )
+                    _append_trace_item(trace, kind='write', verb='Writing', text=label, replace_same_kind=True)
+                    trace['status'] = label
+        elif ev_type == 'turn.completed':
+            trace['status'] = 'Hoàn tất phản hồi'
+            trace['updated_at'] = now
+        return
+
+    if provider == 'claude':
+        ev_type = str(ev.get('type') or '')
+        if ev_type == 'system' and ev.get('subtype') == 'init':
+            trace['status'] = 'Đã kết nối Claude Code…'
+            trace['updated_at'] = now
+        elif ev_type == 'stream_event':
+            inner = ev.get('event')
+            if not isinstance(inner, dict):
+                return
+            itype = str(inner.get('type') or '')
+            if itype == 'content_block_start':
+                cb = inner.get('content_block')
+                if isinstance(cb, dict):
+                    cbt = str(cb.get('type') or '')
+                    if cbt == 'thinking':
+                        state['block'] = 'thinking'
+                        trace['status'] = 'Đang suy luận…'
+                        trace['updated_at'] = now
+                    elif cbt == 'text':
+                        state['block'] = 'text'
+                    elif cbt == 'tool_use':
+                        tname = str(cb.get('name') or 'tool')
+                        state['tool_name'] = tname
+                        trace['status'] = f'Đang gọi {tname}…'
+                        trace['updated_at'] = now
+            elif itype == 'content_block_delta':
+                delta = inner.get('delta')
+                if not isinstance(delta, dict):
+                    return
+                dt = str(delta.get('type') or '')
+                if dt == 'thinking_delta':
+                    chunk = str(delta.get('thinking') or '')
+                    if chunk:
+                        buf = (str(state.get('think_buf') or '') + chunk)[-4000:]
+                        state['think_buf'] = buf
+                        last_len = int(state.get('think_emit_len') or 0)
+                        total_len = int(state.get('think_total') or 0) + len(chunk)
+                        state['think_total'] = total_len
+                        if total_len - last_len >= 80 or last_len == 0:
+                            state['think_emit_len'] = total_len
+                            s_txt = _summarize_reasoning(buf)
+                            if s_txt:
+                                _append_trace_item(trace, kind='think', verb='Thinking', text=s_txt, replace_same_kind=True)
+                                trace['status'] = f'Thinking: {s_txt}'
+                elif dt == 'text_delta':
+                    chunk = str(delta.get('text') or '')
+                    if chunk:
+                        buf = (str(state.get('text_buf') or '') + chunk)[-8000:]
+                        state['text_buf'] = buf
+                        total_len = int(trace.get('chars_received') or 0) + len(chunk)
+                        trace['chars_received'] = total_len
+                        last_len = int(state.get('text_emit_len') or 0)
+                        if total_len - last_len >= 200 or last_len == 0:
+                            state['text_emit_len'] = total_len
+                            sec = _detect_json_section(buf)
+                            label = (
+                                f'Đang soạn {sec} · {_fmt_chars(total_len)} ký tự…'
+                                if sec
+                                else f'Đang xuất kết quả · {_fmt_chars(total_len)} ký tự…'
+                            )
+                            _append_trace_item(trace, kind='write', verb='Writing', text=label, replace_same_kind=True)
+                            trace['status'] = label
+        elif ev_type == 'assistant':
+            msg = ev.get('message')
+            content = msg.get('content') if isinstance(msg, dict) else None
+            if isinstance(content, list):
+                for block in content:
+                    if not isinstance(block, dict):
+                        continue
+                    bt = str(block.get('type') or '')
+                    if bt == 'tool_use':
+                        inp = block.get('input') if isinstance(block.get('input'), dict) else {}
+                        _emit_tool_trace(trace, str(block.get('name') or ''), inp)
+                    elif bt == 'thinking':
+                        s_txt = _summarize_reasoning(str(block.get('thinking') or ''))
+                        if s_txt:
+                            _append_trace_item(trace, kind='think', verb='Thinking', text=s_txt, replace_same_kind=True)
+                            trace['status'] = f'Thinking: {s_txt}'
+        elif ev_type == 'result':
+            trace['status'] = 'Hoàn tất phản hồi'
+            trace['updated_at'] = now
+        return
+
+    if provider == 'antigravity':
+        ev_name = str(ev.get('event') or '')
+        if ev_name == 'init':
+            trace['status'] = 'Đã kết nối Antigravity CLI…'
+            trace['updated_at'] = now
+        elif ev_name == 'step_update':
+            su = ev.get('step_update')
+            if not isinstance(su, dict):
+                return
+            step_type = str(su.get('step_type') or '').lower()
+            t_delta = su.get('thinking_delta')
+            x_delta = su.get('text_delta')
+            if t_delta or (x_delta and 'think' in step_type):
+                chunk = str(t_delta or x_delta or '')
+                if chunk:
+                    buf = (str(state.get('think_buf') or '') + chunk)[-4000:]
+                    state['think_buf'] = buf
+                    total_len = int(state.get('think_total') or 0) + len(chunk)
+                    state['think_total'] = total_len
+                    last_len = int(state.get('think_emit_len') or 0)
+                    if total_len - last_len >= 80 or last_len == 0:
+                        state['think_emit_len'] = total_len
+                        s_txt = _summarize_reasoning(buf)
+                        if s_txt:
+                            _append_trace_item(trace, kind='think', verb='Thinking', text=s_txt, replace_same_kind=True)
+                            trace['status'] = f'Thinking: {s_txt}'
+            elif x_delta:
+                chunk = str(x_delta)
+                buf = (str(state.get('text_buf') or '') + chunk)[-8000:]
+                state['text_buf'] = buf
+                total_len = int(trace.get('chars_received') or 0) + len(chunk)
+                trace['chars_received'] = total_len
+                last_len = int(state.get('text_emit_len') or 0)
+                if total_len - last_len >= 200 or last_len == 0:
+                    state['text_emit_len'] = total_len
+                    sec = _detect_json_section(buf)
+                    label = (
+                        f'Đang soạn {sec} · {_fmt_chars(total_len)} ký tự…'
+                        if sec
+                        else f'Đang xuất kết quả · {_fmt_chars(total_len)} ký tự…'
+                    )
+                    _append_trace_item(trace, kind='write', verb='Writing', text=label, replace_same_kind=True)
+                    trace['status'] = label
+            elif (
+                su.get('tool_name')
+                or su.get('name')
+                or isinstance(su.get('tool_info'), dict)
+                or isinstance(su.get('tool_call'), dict)
+                or any(k in step_type for k in ('tool', 'command', 'file', 'view', 'read', 'write', 'edit', 'grep', 'find', 'search'))
+            ):
+                tname, args = _extract_agy_tool_info(su)
+                if not tname and step_type:
+                    tname = step_type
+                _emit_tool_trace(trace, tname, args)
+        elif ev_name == 'result':
+            trace['status'] = 'Hoàn tất phản hồi'
+            trace['updated_at'] = now
+
+
+async def _run_subprocess_streaming(
+    *,
+    args: list[str],
+    cwd: str,
+    env: dict | None,
+    input_bytes: bytes,
+    timeout_seconds: int,
+    provider: str,
+    model: str,
+    mode: str,
+    execution_id: str,
+    output_file: str | None = None,
+    timeout_label: str = 'CLI',
+) -> tuple[int, bytes, bytes, str]:
+    trace_key = execution_id or f'latest-{provider}'
+    trace = _init_live_trace(trace_key, provider, model, mode)
+    state: dict = {}
+    exec_kwargs: dict = {
+        'cwd': cwd,
+        'stdin': asyncio.subprocess.PIPE,
+        'stdout': asyncio.subprocess.PIPE,
+        'stderr': asyncio.subprocess.PIPE,
+        'start_new_session': True,
+    }
+    if env is not None:
+        exec_kwargs['env'] = env
+
+    proc = await asyncio.create_subprocess_exec(*args, **exec_kwargs)
+    if execution_id:
+        active_executions[execution_id] = proc
+
+    out_chunks: list[bytes] = []
+    err_chunks: list[bytes] = []
+    last_io = [time.monotonic()]
+    stalled_flag = [False]
+    stall_timeout = int(os.environ.get('WORKER_STALL_TIMEOUT_SECONDS', '180'))
+
+    async def _write_stdin() -> None:
+        if proc.stdin is None:
+            return
+        try:
+            proc.stdin.write(input_bytes)
+            await proc.stdin.drain()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        finally:
+            try:
+                proc.stdin.close()
+            except Exception:
+                pass
+
+    async def _read_stdout() -> None:
+        if proc.stdout is None:
+            return
+        buf = b''
+        while True:
+            chunk = await proc.stdout.read(65536)
+            if not chunk:
+                break
+            last_io[0] = time.monotonic()
+            out_chunks.append(chunk)
+            buf += chunk
+            while b'\n' in buf:
+                raw_line, buf = buf.split(b'\n', 1)
+                _process_stream_line(provider, raw_line.decode('utf-8', errors='replace'), trace, state)
+        if buf:
+            _process_stream_line(provider, buf.decode('utf-8', errors='replace'), trace, state)
+
+    async def _read_stderr() -> None:
+        if proc.stderr is None:
+            return
+        while True:
+            chunk = await proc.stderr.read(65536)
+            if not chunk:
+                break
+            last_io[0] = time.monotonic()
+            err_chunks.append(chunk)
+
+    async def _stall_watchdog() -> None:
+        if stall_timeout <= 0 or timeout_seconds <= stall_timeout:
+            return
+        poll_step = min(5.0, max(0.1, stall_timeout / 4.0))
+        while proc.returncode is None:
+            await asyncio.sleep(poll_step)
+            if proc.returncode is not None:
+                return
+            if (time.monotonic() - last_io[0]) >= stall_timeout:
+                stalled_flag[0] = True
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                return
+
+    tasks = [
+        asyncio.create_task(_write_stdin()),
+        asyncio.create_task(_read_stdout()),
+        asyncio.create_task(_read_stderr()),
+    ]
+    watchdog_task = asyncio.create_task(_stall_watchdog())
+    captured_last = ''
+    try:
+        await asyncio.wait_for(asyncio.gather(*tasks, proc.wait()), timeout_seconds)
+    except asyncio.TimeoutError:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        for t in tasks:
+            t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        try:
+            await asyncio.wait_for(proc.wait(), 5)
+        except Exception:
+            pass
+        trace['status'] = f'{timeout_label} quá thời gian {timeout_seconds}s'
+        raise HTTPException(504, f'{timeout_label} quá thời gian {timeout_seconds}s')
+    finally:
+        watchdog_task.cancel()
+        try:
+            await watchdog_task
+        except (asyncio.CancelledError, Exception):
+            pass
+        trace['active'] = False
+        trace['updated_at'] = time.time()
+        if execution_id:
+            active_executions.pop(execution_id, None)
+        if output_file and os.path.exists(output_file):
+            try:
+                captured_last = Path(output_file).read_text(encoding='utf-8', errors='replace')
+            except OSError:
+                captured_last = ''
+            try:
+                os.unlink(output_file)
+            except OSError:
+                pass
+    if stalled_flag[0]:
+        trace['status'] = f'{timeout_label} đứng hình không phát output quá {stall_timeout}s'
+        raise HTTPException(504, f'{timeout_label} đứng hình không phát output quá {stall_timeout}s')
+    return proc.returncode or 0, b''.join(out_chunks), b''.join(err_chunks), captured_last
+
+
+@app.get('/live-trace/{execution_id}')
+def get_live_trace(execution_id: str):
+    """Return in-memory streaming activity trace for an execution without acquiring `gate`."""
+    trace = live_traces.get(execution_id)
+    if not trace:
+        return {'execution_id': execution_id, 'active': False, 'items': []}
+    return {
+        **trace,
+        'items': list(trace.get('items') or [])[-40:],
+    }
+
+
+@app.get('/live-trace')
+def get_latest_live_trace():
+    """Return the most recently updated active trace without acquiring `gate`."""
+    if not live_traces:
+        return {'execution_id': '', 'active': False, 'items': []}
+    active = [v for v in live_traces.values() if v.get('active')]
+    pick = max(active or live_traces.values(), key=lambda v: float(v.get('updated_at') or 0.0))
+    return {
+        **pick,
+        'items': list(pick.get('items') or [])[-40:],
+    }
 
 class Probe(BaseModel):
     model: str = Field(default='', max_length=200)
@@ -73,7 +726,7 @@ class RunAgenticTask(BaseModel):
     allow_network: bool = False
 
 
-WORKER_PROTOCOL_VERSION = '2.10'
+WORKER_PROTOCOL_VERSION = '2.12'
 SESSION_ID_RE = re.compile(r'^[A-Za-z0-9._-]{4,128}$')
 
 _WORKER_NET_ERR_TOKENS = (
@@ -153,6 +806,7 @@ def health():
         'worker_version': WORKER_PROTOCOL_VERSION,
         'supports_usage': provider in ('antigravity', 'claude', 'claude_code', 'codex'),
         'supports_sessions': provider in ('antigravity', 'claude', 'codex'),
+        'supports_live_trace': True,
         'agentic_workspace': os.path.isdir('/workspaces'),
     }
 
@@ -215,26 +869,81 @@ def parse_codex_jsonl(stdout_text: str) -> tuple[str, str, dict[str, int]]:
     return thread_id, last_msg, usage
 
 
+def parse_antigravity_output(stdout_text: str) -> dict | None:
+    """Parse Antigravity CLI output from either `--output-format json` or NDJSON `--output-format stream-json`."""
+    raw = (stdout_text or '').strip()
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            return parsed
+    except ValueError:
+        pass
+    fallback_conv_id = ''
+    result_obj = None
+    for line in raw.splitlines():
+        s = line.strip()
+        if not s or not s.startswith('{'):
+            continue
+        try:
+            ev = json.loads(s)
+        except ValueError:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        if not fallback_conv_id and isinstance(ev.get('conversation_id'), str) and ev['conversation_id'].strip():
+            fallback_conv_id = ev['conversation_id'].strip()
+        if ev.get('event') == 'result' and isinstance(ev.get('result'), dict):
+            result_obj = dict(ev['result'])
+        elif ev.get('event') == 'step_update' and isinstance(ev.get('step_update'), dict):
+            cid = str(ev['step_update'].get('conversation_id') or '').strip()
+            if cid and not fallback_conv_id:
+                fallback_conv_id = cid
+    if result_obj is not None:
+        if not result_obj.get('conversation_id') and fallback_conv_id:
+            result_obj['conversation_id'] = fallback_conv_id
+        return result_obj
+    return None
+
+
 def parse_claude_json(stdout_text: str) -> tuple[dict | None, str, str, dict[str, int], int]:
-    """Parse `claude -p --output-format json` payload into `(obj, result_text, session_id, usage, num_turns)`."""
+    """Parse `claude -p` output from `--output-format json` or NDJSON `--output-format stream-json`."""
     raw = (stdout_text or '').strip()
     if not raw:
         return None, '', '', {}, 1
+    obj = None
     try:
         parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            obj = parsed
+        elif isinstance(parsed, list):
+            for item in reversed(parsed):
+                if isinstance(item, dict) and item.get('type') == 'result':
+                    obj = item
+                    break
+            if obj is None:
+                for item in reversed(parsed):
+                    if isinstance(item, dict) and 'result' in item:
+                        obj = item
+                        break
     except ValueError:
-        return None, '', '', {}, 1
-    obj = None
-    if isinstance(parsed, dict):
-        obj = parsed
-    elif isinstance(parsed, list):
-        for item in reversed(parsed):
-            if isinstance(item, dict) and item.get('type') == 'result':
+        lines = [ln.strip() for ln in raw.splitlines() if ln.strip().startswith('{')]
+        objs = []
+        for ln in lines:
+            try:
+                it = json.loads(ln)
+            except ValueError:
+                continue
+            if isinstance(it, dict):
+                objs.append(it)
+        for item in reversed(objs):
+            if item.get('type') == 'result':
                 obj = item
                 break
         if obj is None:
-            for item in reversed(parsed):
-                if isinstance(item, dict) and 'result' in item:
+            for item in reversed(objs):
+                if 'result' in item:
                     obj = item
                     break
     if not isinstance(obj, dict):
@@ -987,7 +1696,7 @@ async def run_prompt(body: RunTask):
                     args.append('-')
             elif provider == 'antigravity':
                 args = [
-                    'agy', '--output-format', 'json', '--mode', 'plan',
+                    'agy', '--output-format', 'stream-json', '--mode', 'plan',
                     '--disable-slash-commands',
                     '--print-timeout', f'{max(15, body.timeout_seconds - 10)}s',
                 ]
@@ -999,7 +1708,8 @@ async def run_prompt(body: RunTask):
                     args.extend(['--model', body.model])
             elif provider == 'claude':
                 args = [
-                    'claude', '-p', '--output-format', 'json',
+                    'claude', '-p', '--output-format', 'stream-json',
+                    '--verbose', '--include-partial-messages',
                     '--safe-mode', '--strict-mcp-config', '--disable-slash-commands',
                 ]
                 if resolved_images:
@@ -1015,42 +1725,19 @@ async def run_prompt(body: RunTask):
             else:
                 raise HTTPException(422, f'CLI provider không hỗ trợ: {provider}')
 
-            proc = await asyncio.create_subprocess_exec(
-                *args,
+            return await _run_subprocess_streaming(
+                args=args,
                 cwd=run_cwd,
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                start_new_session=True,
+                env=None,
+                input_bytes=eff_prompt.encode('utf-8'),
+                timeout_seconds=body.timeout_seconds,
+                provider=provider,
+                model=body.model,
+                mode='run',
+                execution_id=body.execution_id,
+                output_file=output_file,
+                timeout_label='CLI',
             )
-            if body.execution_id:
-                active_executions[body.execution_id] = proc
-            captured_last = ''
-            try:
-                out_b, err_b = await asyncio.wait_for(
-                    proc.communicate(input=eff_prompt.encode('utf-8')),
-                    body.timeout_seconds,
-                )
-            except asyncio.TimeoutError:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                await proc.communicate()
-                raise HTTPException(504, f'CLI quá thời gian {body.timeout_seconds}s')
-            finally:
-                if body.execution_id:
-                    active_executions.pop(body.execution_id, None)
-                if output_file and os.path.exists(output_file):
-                    try:
-                        captured_last = Path(output_file).read_text(encoding='utf-8', errors='replace')
-                    except OSError:
-                        captured_last = ''
-                    try:
-                        os.unlink(output_file)
-                    except OSError:
-                        pass
-            return proc.returncode or 0, out_b, err_b, captured_last
 
         used_sid = req_sid
         rc, stdout, stderr, captured_last = await _run_once(used_sid)
@@ -1067,9 +1754,8 @@ async def run_prompt(body: RunTask):
         elapsed = round(time.monotonic() - started, 2)
         if provider == 'antigravity':
             raw = stdout.decode(errors='replace')
-            try:
-                parsed = json.loads(raw)
-            except ValueError:
+            parsed = parse_antigravity_output(raw)
+            if parsed is None:
                 raise HTTPException(502, 'Antigravity không trả JSON hợp lệ: ' + safe_cli_text((stderr + stdout).decode(errors='replace')))
             if rc != 0 or not isinstance(parsed, dict) or parsed.get('status') != 'SUCCESS':
                 err_msg = str(parsed.get('error') or parsed.get('response') or stderr.decode(errors='replace')) if isinstance(parsed, dict) else raw
@@ -1200,7 +1886,7 @@ async def run_agentic_task(body: RunAgenticTask):
                     args.append('-')
             elif provider == 'antigravity':
                 args = [
-                    'agy', '--output-format', 'json', '--mode', 'auto',
+                    'agy', '--output-format', 'stream-json', '--mode', 'auto',
                     '--dangerously-skip-permissions', '--disable-slash-commands',
                     '--print-timeout', f'{max(30, body.timeout_seconds - 15)}s',
                 ]
@@ -1210,7 +1896,8 @@ async def run_agentic_task(body: RunAgenticTask):
                     args.extend(['--model', body.model])
             elif provider == 'claude':
                 args = [
-                    'claude', '-p', '--output-format', 'json',
+                    'claude', '-p', '--output-format', 'stream-json',
+                    '--verbose', '--include-partial-messages',
                     '--safe-mode', '--strict-mcp-config', '--disable-slash-commands',
                     '--permission-mode', 'bypassPermissions',
                 ]
@@ -1223,43 +1910,19 @@ async def run_agentic_task(body: RunAgenticTask):
             else:
                 raise HTTPException(422, f'CLI provider không hỗ trợ Agentic mode: {provider}')
 
-            proc = await asyncio.create_subprocess_exec(
-                *args,
+            return await _run_subprocess_streaming(
+                args=args,
                 cwd=str(target_dir),
                 env=child_env,
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                start_new_session=True,
+                input_bytes=body.prompt.encode('utf-8'),
+                timeout_seconds=body.timeout_seconds,
+                provider=provider,
+                model=body.model,
+                mode='agentic_workspace',
+                execution_id=body.execution_id,
+                output_file=output_file,
+                timeout_label='Agentic CLI',
             )
-            if body.execution_id:
-                active_executions[body.execution_id] = proc
-            captured_last = ''
-            try:
-                out_b, err_b = await asyncio.wait_for(
-                    proc.communicate(input=body.prompt.encode('utf-8')),
-                    body.timeout_seconds,
-                )
-            except asyncio.TimeoutError:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                await proc.communicate()
-                raise HTTPException(504, f'Agentic CLI quá thời gian {body.timeout_seconds}s')
-            finally:
-                if body.execution_id:
-                    active_executions.pop(body.execution_id, None)
-                if output_file and os.path.exists(output_file):
-                    try:
-                        captured_last = Path(output_file).read_text(encoding='utf-8', errors='replace')
-                    except OSError:
-                        captured_last = ''
-                    try:
-                        os.unlink(output_file)
-                    except OSError:
-                        pass
-            return proc.returncode or 0, out_b, err_b, captured_last
 
         used_sid = req_sid
         rc, stdout, stderr, captured_last = await _run_agentic_once(used_sid)
@@ -1276,9 +1939,8 @@ async def run_agentic_task(body: RunAgenticTask):
         elapsed = round(time.monotonic() - started, 2)
         if provider == 'antigravity':
             raw = stdout.decode(errors='replace')
-            try:
-                parsed = json.loads(raw)
-            except ValueError:
+            parsed = parse_antigravity_output(raw)
+            if parsed is None:
                 raise HTTPException(502, 'Antigravity Agentic không trả JSON hợp lệ: ' + safe_cli_text((stderr + stdout).decode(errors='replace')))
             if rc != 0 or not isinstance(parsed, dict) or parsed.get('status') != 'SUCCESS':
                 err_msg = str(parsed.get('error') or parsed.get('response') or stderr.decode(errors='replace')) if isinstance(parsed, dict) else raw

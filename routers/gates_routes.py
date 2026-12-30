@@ -6,12 +6,16 @@ CalledBy: routers.workspace.create_workspace_router
 """
 from __future__ import annotations
 
+import asyncio
 from typing import Any, Callable
 
 from fastapi import APIRouter, HTTPException
 
 from core.db import CoreStore
 from core.engine import OrchestrationEngine
+from core.engine.helpers import _is_quota_error
+from core.runtime_stacks import get_runtime_stack
+from core.spec_kit import sync_workspace_constitution
 from .schemas import ObjectionResolveInput, PauseInput, TechConstraintsInput
 
 
@@ -64,19 +68,48 @@ def register_gate_routes(
 
 
     @router.post("/projects/{project_id}/artifacts/{kind}/approve")
-    def approve_artifact(project_id: str, kind: str):
+    def approve_artifact(project_id: str, kind: str, auto_dispatch: bool = False):
         proj = require_project(project_id)
+        if kind == "requirement" and store.has_active_job(project_id, "BA"):
+            raise HTTPException(
+                409,
+                "Phòng BA đang chỉnh sửa theo vòng phản biện; hãy đợi xong rồi duyệt Cổng #1.",
+            )
         approved = store.approve_artifact(project_id, kind)
         if not approved:
             raise HTTPException(404, f"Chưa có hồ sơ loại {kind} để duyệt")
         if kind == "requirement":
-            store.update_project(project_id, stage=max(2, proj["stage"]))
+            stack_spec = get_runtime_stack((proj.get("policy_json") or {}).get("runtime_stack"))
+            cur_tc = (proj.get("tech_constraints") or "").strip()
+            if not cur_tc or "tự đề xuất" in cur_tc.lower():
+                cur_tc = stack_spec.default_tech_constraints
+                store.update_project(project_id, stage=max(2, proj["stage"]), tech_constraints=cur_tc)
+            else:
+                store.update_project(project_id, stage=max(2, proj["stage"]))
             store.add_event(
                 project_id,
                 "User",
                 "gate.approved",
                 f"Người dùng duyệt Cổng #1 · Requirement v{approved['version']}",
-                {"gate": "GATE-1", "version": approved["version"]},
+                {"gate": "GATE-1", "version": approved["version"], "runtime_stack": stack_spec.id},
+            )
+            arch_job = None
+            if auto_dispatch and not store.has_active_job(project_id, "Architect"):
+                prev_adr = store.get_latest_artifact(project_id, "adr")
+                ver = (prev_adr["version"] + 1) if prev_adr else 1
+                seq_num = len(store.list_jobs(project_id)) + 1
+                arch_job = store.enqueue_job(
+                    project_id,
+                    task_id=f"ARCH-{seq_num:02d}",
+                    role="Architect",
+                    title=f"Thiết kế ADR + Interface Contract + Task DAG v{ver}",
+                    payload={"kind": "design_architecture", "focus_points": []},
+                )
+                engine.notify()
+            next_msg = (
+                f"Đã tự động giao **`{arch_job['task_id']}`** cho phòng **Architect** thiết kế đúng theo stack này."
+                if arch_job
+                else "Bấm **Khởi chạy Giai đoạn 2 (Architect)** ngay bên dưới để phòng Kiến trúc thiết kế đúng theo stack này."
             )
             store.add_message(
                 project_id,
@@ -84,19 +117,39 @@ def register_gate_routes(
                 role="PM",
                 content=(
                     f"Đã khóa **Requirement v{approved['version']} (Approved)** làm nguồn sự thật gốc.\n\n"
-                    "Bước tiếp theo trước khi giao **Architect**: hãy chọn nhanh định hướng kỹ thuật bên dưới "
-                    "hoặc bấm **Để Architect tự đề xuất**."
+                    f"Stack đã khóa từ đầu dự án: **`{stack_spec.id}` — {stack_spec.label}**\n"
+                    f"Định hướng kỹ thuật: **{cur_tc}**\n\n"
+                    f"{next_msg}"
                 ),
-                actions=[f"gate.approved(GATE-1, v{approved['version']})", "ask_tech_constraints()"],
+                actions=[
+                    f"gate.approved(GATE-1, v{approved['version']})",
+                    f"stack.locked({stack_spec.id})",
+                ]
+                + ([f"dispatch.architect({arch_job['task_id']})"] if arch_job else ["ready_for_architect()"]),
             )
         return approved
 
     @router.post("/projects/{project_id}/gates/2/approve")
     def approve_gate_2(project_id: str):
         proj = require_project(project_id)
+        if store.has_active_job(project_id, "Architect"):
+            raise HTTPException(
+                409,
+                "Phòng Architect đang hoàn tất vòng phản biện thiết kế; hãy đợi xong rồi chốt Cổng #2.",
+            )
+        req_art = store.get_latest_artifact(project_id, "requirement")
+        req_approved = bool(req_art and req_art.get("status") == "approved")
         open_blocking = [
             o for o in store.list_objections(project_id)
-            if o["status"] != "resolved" and o["severity"] == "blocking"
+            if o["status"] != "resolved"
+            and o["severity"] == "blocking"
+            and not (
+                req_approved
+                and (
+                    str(o.get("target_artifact") or "").lower() == "requirement"
+                    or str(o.get("raised_by") or "").upper() == "BA"
+                )
+            )
         ]
         if open_blocking:
             raise HTTPException(409, f"Còn phiếu phản biện chưa chốt ({open_blocking[0]['code']}); hãy chốt trước khi bắt đầu Code.")
@@ -108,7 +161,19 @@ def register_gate_routes(
         if "task_contract" not in approved_kinds:
             raise HTTPException(409, "Chưa có Task Contract từ Architect để chốt Cổng #2")
         store.update_project(project_id, stage=3)
-        engine.workspace_mgr.ensure_repo(project_id, proj["name"])
+        repo_dir = engine.workspace_mgr.ensure_repo(project_id, proj["name"])
+        try:
+            policy = proj.get("policy_json") or {}
+            stack_spec = get_runtime_stack(policy.get("runtime_stack"))
+            sync_workspace_constitution(
+                repo_dir,
+                stack_id=stack_spec.id,
+                product_type=proj.get("product_type", ""),
+                project_name=proj.get("name", ""),
+                preset=policy.get("spec_kit_preset"),
+            )
+        except Exception:
+            pass
         store.add_event(
             project_id,
             "User",
@@ -143,13 +208,11 @@ def register_gate_routes(
         task_art = store.get_latest_artifact(project_id, "task_contract")
         if not task_art or task_art["status"] != "approved":
             raise HTTPException(409, "Cần chốt Thiết kế (Cổng #2) trước khi chạy Coding")
-        if store.has_active_job(project_id, "Coding"):
-            raise HTTPException(409, "Phòng Coding đang thi công một gói Task cho dự án này")
         store.update_project(project_id, stage=max(3, proj["stage"]))
-        job = engine.enqueue_next_coding_task(project_id)
-        if not job:
-            raise HTTPException(409, "Tất cả Task trong Task Contract đã hoàn tất hoặc chưa sẵn sàng phụ thuộc")
-        return job
+        jobs = engine.enqueue_ready_coding_tasks(project_id)
+        if not jobs:
+            raise HTTPException(409, "Tất cả Task đã hoàn tất, đang chạy hết ghế Coder rảnh, hoặc chưa thỏa phụ thuộc Wave.")
+        return jobs[0]
 
     @router.post("/projects/{project_id}/dispatch-qa", status_code=202)
     def manual_dispatch_qa(project_id: str):
@@ -187,18 +250,55 @@ def register_gate_routes(
         return jobs[0] if len(jobs) == 1 else {"jobs": jobs, "parallel": True}
 
     @router.post("/projects/{project_id}/gates/3/approve")
-    def approve_gate_3(project_id: str):
+    async def approve_gate_3(project_id: str, force: bool = False):
         require_project(project_id)
+        if store.has_active_job(project_id, "QA"):
+            raise HTTPException(
+                409,
+                "Phòng QA đang chạy kiểm thử lại; hãy đợi xong trước khi duyệt Cổng #3.",
+            )
+        active_bugfixes = [
+            j
+            for j in store.list_jobs(project_id)
+            if j.get("role") == "Coding"
+            and j.get("status") in ("pending", "running")
+            and str(j.get("task_id") or "").startswith("BUGFIX-")
+        ]
+        if active_bugfixes and not force:
+            raise HTTPException(
+                409,
+                "Đang có ticket BUGFIX chạy song song — hãy đợi xong hoặc dùng Duyệt cưỡng bức để tự hủy BUGFIX và đóng gói.",
+            )
+        cancelled_bf: list[str] = []
+        if active_bugfixes and force:
+            for bfj in active_bugfixes:
+                try:
+                    store.cancel_job(project_id, bfj["id"])
+                    cancelled_bf.append(str(bfj.get("task_id") or bfj["id"]))
+                    await engine.cancel_running_job(
+                        bfj["id"],
+                        role="Coding",
+                        execution_id=str(bfj.get("execution_id") or ""),
+                    )
+                except Exception:
+                    pass
         test_art = store.approve_artifact(project_id, "test_result")
         if not test_art:
             raise HTTPException(409, "Chưa có kết quả kiểm thử Test Result từ QA để duyệt Cổng #3")
+        latest_bug = store.get_latest_artifact(project_id, "bug_ticket")
+        if latest_bug and latest_bug.get("status") != "approved":
+            try:
+                store.approve_artifact(project_id, "bug_ticket")
+            except Exception:
+                pass
         store.update_project(project_id, stage=5)
         store.add_event(
             project_id,
             "User",
             "gate.approved",
-            f"Người dùng duyệt Cổng #3 (QA v{test_art['version']}) → Chuyển sang Giai đoạn 5 (Bàn giao & Docker Preview)",
-            {"gate": "GATE-3", "version": test_art["version"]},
+            f"Người dùng duyệt Cổng #3 (QA v{test_art['version']}) → Chuyển sang Giai đoạn 5 (Bàn giao & Docker Preview)"
+            + (f" · Đã hủy {len(cancelled_bf)} BUGFIX đang chạy" if cancelled_bf else ""),
+            {"gate": "GATE-3", "version": test_art["version"], "force": force, "cancelled_bugfixes": cancelled_bf},
         )
         dep_job = None
         if not store.has_active_job(project_id, "Deploy"):
@@ -211,17 +311,52 @@ def register_gate_routes(
                 payload={"kind": "deploy_local"},
             )
             engine.notify()
+        cancel_note = (
+            f"\n*(Đã tự hủy ticket sửa lỗi đang chạy: {', '.join(f'`{t}`' for t in cancelled_bf)}.)*"
+            if cancelled_bf
+            else ""
+        )
         store.add_message(
             project_id,
             sender="pm",
             role="PM",
             content=(
-                f"Đã duyệt **QA Test Result v{test_art['version']} (Cổng #3)**!\n\n"
+                f"Đã duyệt **QA Test Result v{test_art['version']} (Cổng #3)**!{cancel_note}\n\n"
                 "Phòng **Deploy** đang đóng gói `Dockerfile`, `compose.yaml` và khởi chạy bản chạy thử cô lập trong Docker để bạn mở trình duyệt kiểm tra trực tiếp."
             ),
-            actions=["gate.approved(GATE-3)"] + ([f"dispatch.deploy({dep_job['task_id']})"] if dep_job else []),
+            actions=["gate.approved(GATE-3)"]
+            + ([f"dispatch.deploy({dep_job['task_id']})"] if dep_job else []),
         )
-        return {"ok": True, "test_version": test_art["version"], "deploy_job": dep_job}
+        return {
+            "ok": True,
+            "test_version": test_art["version"],
+            "deploy_job": dep_job,
+            "cancelled_bugfixes": cancelled_bf,
+        }
+
+    @router.post("/projects/{project_id}/jobs/retry-quota-blocked")
+    def retry_quota_blocked_jobs(project_id: str):
+        require_project(project_id)
+        retried_ids: list[str] = []
+        for j in store.list_jobs(project_id):
+            if j.get("status") != "blocked":
+                continue
+            metrics = j.get("metrics_json") or {}
+            err_txt = str(j.get("last_error") or "")
+            if metrics.get("block_reason") == "quota" or _is_quota_error(err_txt):
+                res = store.retry_job(project_id, j["id"])
+                if res:
+                    retried_ids.append(str(j.get("task_id") or j["id"]))
+        if retried_ids:
+            engine.notify()
+            store.add_event(
+                project_id,
+                "User",
+                "jobs.quota_bulk_retried",
+                f"Chạy tiếp {len(retried_ids)} ticket bị chặn do Quota: {', '.join(retried_ids[:8])}",
+                {"task_ids": retried_ids},
+            )
+        return {"ok": True, "retried": len(retried_ids), "task_ids": retried_ids}
 
     @router.post("/projects/{project_id}/dispatch-deploy", status_code=202)
     def manual_dispatch_deploy(project_id: str):
@@ -244,26 +379,30 @@ def register_gate_routes(
     @router.post("/projects/{project_id}/tech-constraints")
     def save_tech_constraints(project_id: str, body: TechConstraintsInput):
         proj = require_project(project_id)
-        updated = store.update_project(project_id, tech_constraints=body.constraints.strip(), stage=max(2, proj["stage"]))
+        constraints_val = body.constraints.strip()
+        if "tự đề xuất" in constraints_val.lower():
+            stack_spec = get_runtime_stack((proj.get("policy_json") or {}).get("runtime_stack"))
+            constraints_val = stack_spec.default_tech_constraints
+        updated = store.update_project(project_id, tech_constraints=constraints_val, stage=max(2, proj["stage"]))
         store.add_event(
             project_id,
             "User",
             "tech_constraints.saved",
-            f"Chốt định hướng kỹ thuật: {body.constraints.strip()[:120]}",
-            {"constraints": body.constraints.strip()},
+            f"Chốt định hướng kỹ thuật: {constraints_val[:120]}",
+            {"constraints": constraints_val},
         )
         store.add_message(
             project_id,
             sender="user",
             role="User",
-            content=f"Định hướng kỹ thuật: {body.constraints.strip()}",
+            content=f"Định hướng kỹ thuật: {constraints_val}",
         )
         store.add_message(
             project_id,
             sender="pm",
             role="PM",
             content=(
-                f"Đã ghi nhận định hướng kỹ thuật: **{body.constraints.strip()}**.\n\n"
+                f"Đã ghi nhận định hướng kỹ thuật: **{constraints_val}**.\n\n"
                 "Mọi điều kiện đầu vào đã đủ. Bạn có thể bấm **Khởi chạy Architect** ngay bên dưới để phòng Kiến trúc thiết kế hệ thống & chia Task Wave."
             ),
             actions=["tech_constraints.locked()", "ready_for_architect()"],

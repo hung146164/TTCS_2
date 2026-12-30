@@ -26,6 +26,7 @@ from sqlalchemy import (
     desc,
     insert,
     inspect,
+    or_,
     select,
     text,
     update,
@@ -650,6 +651,42 @@ class CoreStore:
                 summary,
                 {"kind": kind, "version": row["version"], "auto_mode": auto_mode or None},
             )
+            match_conds = [objections.c.target_artifact == kind]
+            if kind == "requirement":
+                match_conds.append(objections.c.raised_by == "BA")
+            elif kind in ("adr", "api_contract", "task_contract"):
+                match_conds.append(objections.c.raised_by == "Architect")
+            stale_rows = conn.execute(
+                select(objections.c.id, objections.c.code).where(
+                    objections.c.project_id == project_id,
+                    objections.c.status != "resolved",
+                    or_(*match_conds),
+                )
+            ).mappings().all()
+            if stale_rows:
+                stale_ids = [r["id"] for r in stale_rows]
+                codes = [r["code"] for r in stale_rows]
+                conn.execute(
+                    update(objections)
+                    .where(objections.c.id.in_(stale_ids))
+                    .values(
+                        status="resolved",
+                        resolved_at=now,
+                        resolution_json={
+                            "option_id": "APPROVED_AT_GATE",
+                            "note": f"Tự động đóng khi duyệt hồ sơ {row['title']} (v{row['version']})",
+                            "decided_by": ev_role,
+                        },
+                    )
+                )
+                self._append_event(
+                    conn,
+                    project_id,
+                    ev_role,
+                    "objection.auto_resolved",
+                    f"Tự động đóng {len(stale_rows)} phiếu phản biện đã qua cổng ({', '.join(codes)})",
+                    {"codes": codes, "kind": kind, "version": row["version"]},
+                )
             updated = conn.execute(select(artifacts).where(artifacts.c.id == row["id"])).mappings().first()
             return self._ser_row(updated)
 

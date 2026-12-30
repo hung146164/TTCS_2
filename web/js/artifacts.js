@@ -496,10 +496,11 @@ function renderSourceCodeView(data, projId) {
       </div>` : ''}
     <div class="section-block">
       <h4>Cây thư mục mã nguồn (${files.length} tệp — bấm vào tệp để xem nội dung)</h4>
-      <div style="display:grid;grid-template-columns:240px minmax(0,1fr);gap:12px">
+      <div class="code-tree-split">
         <div class="card-surface" style="padding:8px;max-height:360px;overflow-y:auto;display:flex;flex-direction:column;gap:2px">
           ${files.map((f) => `<button type="button" class="btn sm ghost" data-view-file="${esc(f)}" style="justify-content:flex-start;text-align:left;font-family:var(--font-mono);font-size:11.5px;overflow:hidden;text-overflow:ellipsis">${esc(f)}</button>`).join('') || '<span class="muted">Chưa có tệp nào</span>'}
         </div>
+        <div class="pane-resizer pane-resizer-gap" data-resize="code-tree" role="separator" aria-orientation="vertical" title="Kéo để chỉnh độ rộng cây thư mục (nhấp đúp để đặt lại)"></div>
         <pre class="code-view" id="workspaceFileViewer" style="margin:0;min-height:220px;max-height:360px">Chọn một tệp bên trái để xem nội dung mã nguồn…</pre>
       </div>
     </div>

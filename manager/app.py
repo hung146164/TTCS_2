@@ -67,8 +67,10 @@ async def _request_worker_serialized(
         assert last_resp is not None
         return last_resp
 def db():
-    c = sqlite3.connect(DATA / 'manager.db')
+    c = sqlite3.connect(DATA / 'manager.db', timeout=15.0)
     c.row_factory = sqlite3.Row
+    c.execute('PRAGMA journal_mode=WAL')
+    c.execute('PRAGMA busy_timeout=5000')
     return c
 with db() as c:
     c.execute('CREATE TABLE IF NOT EXISTS workers (id TEXT PRIMARY KEY, name TEXT, provider TEXT, container_id TEXT, volume TEXT, status TEXT, detail TEXT, checked REAL)')
@@ -109,9 +111,80 @@ async def _startup_refresh_worker_accounts():
             continue
 
 
+_health_fail_counts: dict[str, int] = {}
+
+
+async def _worker_health_watchdog():
+    """Periodic 45s health watchdog: auto-restart exited worker containers (preserving auth volumes) & flag unresponsive workers."""
+    await asyncio.sleep(15.0)
+    while True:
+        try:
+            with db() as c:
+                rows = [dict(r) for r in c.execute('SELECT * FROM workers')]
+            for r in rows:
+                wid = r.get('id') or ''
+                if not wid or sessions.get(wid, {}).get('active'):
+                    continue
+                try:
+                    obj = container(r)
+                    obj.reload()
+                    if obj.status in ('exited', 'created'):
+                        try:
+                            obj.start()
+                            await asyncio.sleep(2.0)
+                            obj.reload()
+                            with db() as c:
+                                c.execute(
+                                    'UPDATE workers SET detail=?, checked=? WHERE id=?',
+                                    ('Watchdog tự khởi động lại container worker', time.time(), wid),
+                                )
+                        except Exception:
+                            pass
+                    if obj.status != 'running':
+                        _health_fail_counts[wid] = _health_fail_counts.get(wid, 0) + 1
+                        continue
+                    async with httpx.AsyncClient(timeout=6.0) as http:
+                        resp = await http.get(f'http://{obj.name}:8090/health')
+                    if resp.status_code == 200:
+                        _health_fail_counts[wid] = 0
+                        if r.get('status') == 'error' and 'Watchdog:' in str(r.get('detail') or ''):
+                            with db() as c:
+                                c.execute(
+                                    'UPDATE workers SET status=?, detail=?, checked=? WHERE id=?',
+                                    ('ok', 'Worker đã hồi phục (Watchdog)', time.time(), wid),
+                                )
+                    else:
+                        fails = _health_fail_counts.get(wid, 0) + 1
+                        _health_fail_counts[wid] = fails
+                        if fails >= 2:
+                            with db() as c:
+                                c.execute(
+                                    'UPDATE workers SET status=?, detail=?, checked=? WHERE id=?',
+                                    ('error', f'Watchdog: /health trả HTTP {resp.status_code}', time.time(), wid),
+                                )
+                except Exception as exc:
+                    fails = _health_fail_counts.get(wid, 0) + 1
+                    _health_fail_counts[wid] = fails
+                    if fails >= 2:
+                        try:
+                            with db() as c:
+                                c.execute(
+                                    'UPDATE workers SET status=?, detail=?, checked=? WHERE id=?',
+                                    ('error', f'Watchdog: không kết nối được worker ({str(exc)[:120]})', time.time(), wid),
+                                )
+                        except Exception:
+                            pass
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
+        await asyncio.sleep(45.0)
+
+
 @app.on_event('startup')
 async def _on_manager_startup():
     asyncio.create_task(_startup_refresh_worker_accounts())
+    asyncio.create_task(_worker_health_watchdog())
 
 @app.middleware('http')
 async def origin_check(request: Request, call_next):
@@ -379,6 +452,22 @@ async def run_on_worker(wid: str, body: WorkerRunRequest):
     except httpx.HTTPError as exc:
         raise HTTPException(503, f'Worker không phản hồi hoặc quá thời gian: {type(exc).__name__}')
     return {**result, 'worker_id': wid, 'worker_name': row['name'], 'model': selected_model or result.get('model') or 'CLI default'}
+
+
+@app.get('/api/workers/{wid}/live-trace/{execution_id}')
+async def get_worker_live_trace(wid: str, execution_id: str):
+    row = worker(wid)
+    obj = container(row)
+    if obj.status != 'running':
+        return {'execution_id': execution_id, 'worker_id': wid, 'worker_name': row['name'], 'active': False, 'items': []}
+    try:
+        async with httpx.AsyncClient(timeout=2.5) as http:
+            response = await http.get(f'http://{obj.name}:8090/live-trace/{execution_id}')
+            if response.status_code == 200:
+                return {**response.json(), 'worker_id': wid, 'worker_name': row['name']}
+    except (httpx.HTTPError, ValueError):
+        pass
+    return {'execution_id': execution_id, 'worker_id': wid, 'worker_name': row['name'], 'active': False, 'items': []}
 
 
 @app.post('/api/workers/{wid}/{action}')

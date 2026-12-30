@@ -56,16 +56,39 @@ CATALOG = [
     dict(id='antigravity', name='Antigravity · tài khoản Google', mode='cli', model='', url='', guide='Khuyến nghị tạo worker Antigravity trong Worker Manager, đăng nhập Google rồi dùng loại Worker được quản lý. Chế độ host: cài Antigravity CLI chính thức và chạy agy một lần để đăng nhập.', link='https://antigravity.google/docs/install?tab=cli'),
     dict(id='claude', name='Claude Code · tài khoản Anthropic', mode='cli', model='', url='', guide='Khuyến nghị tạo worker Claude Code trong Worker Manager (:8060), đăng nhập tài khoản Anthropic rồi đồng bộ sang Đội ngũ AI. Chế độ host: cài Claude Code và đăng nhập bằng lệnh claude auth login.', link='https://code.claude.com/docs/en/overview'),
 ]
-with sqlite3.connect(DATA / 'workspace.db') as db:
+with sqlite3.connect(DATA / 'workspace.db', timeout=15.0) as db:
+    db.execute('PRAGMA journal_mode=WAL')
+    db.execute('PRAGMA busy_timeout=5000')
     db.execute('CREATE TABLE IF NOT EXISTS connections (id TEXT PRIMARY KEY, name TEXT, provider TEXT, model TEXT, endpoint TEXT, secret TEXT, status TEXT, detail TEXT, checked REAL)')
     db.execute('CREATE TABLE IF NOT EXISTS roles (role TEXT PRIMARY KEY, connection_id TEXT)')
     db.execute('CREATE TABLE IF NOT EXISTS role_pool_meta (role TEXT PRIMARY KEY, active_limit INTEGER NOT NULL DEFAULT 1)')
 
 def connect():
-    db = sqlite3.connect(DATA / 'workspace.db')
+    db = sqlite3.connect(DATA / 'workspace.db', timeout=15.0)
     db.row_factory = sqlite3.Row
+    db.execute('PRAGMA journal_mode=WAL')
+    db.execute('PRAGMA busy_timeout=5000')
     db.execute('CREATE TABLE IF NOT EXISTS role_pool_meta (role TEXT PRIMARY KEY, active_limit INTEGER NOT NULL DEFAULT 1)')
     return db
+
+
+def _trigger_hot_scale_coding_projects() -> list[dict[str, Any]]:
+    """Immediately enqueue ready parallel Coding tasks on active stage-3 projects when new coder seats/workers appear."""
+    dispatched: list[dict[str, Any]] = []
+    try:
+        projects = core_store.list_projects()
+    except Exception:
+        return dispatched
+    for p in projects:
+        if int(p.get('stage') or 0) != 3 or p.get('paused'):
+            continue
+        try:
+            jobs = orchestration_engine.enqueue_ready_coding_tasks(p['id'])
+            for j in jobs:
+                dispatched.append({'project_id': p['id'], 'task_id': j.get('task_id'), 'seat': (j.get('payload_json') or {}).get('seat', 'dev_1')})
+        except Exception:
+            continue
+    return dispatched
 
 def _resolve_role_connection(role: str):
     with connect() as db:
@@ -373,10 +396,12 @@ def assign_roles_batch(body: BatchRoleAssignments):
             r['role']: int(r['active_limit'])
             for r in db.execute('SELECT role,active_limit FROM role_pool_meta').fetchall()
         }
+    hot_dispatched = _trigger_hot_scale_coding_projects()
     return {
         'ok': True,
         'assignments': saved,
         'role_pools': build_role_pools_from_assignments(saved, saved_limits),
+        'hot_dispatched': hot_dispatched,
     }
 
 
@@ -436,6 +461,7 @@ async def sync_managed_workers():
                     ('error', 'Worker đã bị xóa khỏi Worker Manager (:8060). Hãy gỡ kết nối này hoặc chọn worker khác.', now, row['id']),
                 )
 
+    _trigger_hot_scale_coding_projects()
     return state()
 
 

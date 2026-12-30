@@ -20,7 +20,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="/static/styles.css?v=24">
+  <link rel="stylesheet" href="/static/styles.css?v=27">
 </head>
 <body>
   <div class="app-shell">
@@ -146,6 +146,8 @@
       </div>
     </aside>
 
+    <div class="pane-resizer pane-resizer-sticky" data-resize="sidebar" role="separator" aria-orientation="vertical" title="Kéo để chỉnh độ rộng thanh bên (nhấp đúp để đặt lại)"></div>
+
     <!-- Main Content Area -->
     <div class="main-area">
       <!-- TAB 1: WORKSPACE & PM -->
@@ -222,6 +224,8 @@
             </div>
           </div>
 
+          <div class="pane-resizer" data-resize="drawer" role="separator" aria-orientation="vertical" title="Kéo để chỉnh độ rộng khung ngữ cảnh (nhấp đúp để đặt lại)"></div>
+
           <!-- Clean Collapsible Right Context Drawer -->
           <aside class="context-drawer" aria-label="Ngữ cảnh dự án và đội ngũ">
             <div class="drawer-tabs">
@@ -272,14 +276,12 @@
                     <label><span>Cài gói mạng (install)</span>
                       <select id="polNetworkInstall">
                         <option value="block">Chặn (block)</option>
-                        <option value="require_approval">Hỏi duyệt</option>
                         <option value="allow">Cho phép</option>
                       </select>
                     </label>
                     <label><span>Merge vào main</span>
-                      <select id="polAutoMerge">
-                        <option value="allow">Tự động</option>
-                        <option value="require_approval">Hỏi duyệt</option>
+                      <select id="polAutoMerge" disabled title="Hệ thống tự merge sau khi đạt 17 Gate + Docker Sandbox PASS">
+                        <option value="allow">Tự động (sau Gate + Sandbox)</option>
                       </select>
                     </label>
                     <label><span>Coding tự sửa tối đa</span>
@@ -358,6 +360,7 @@
 
         <div class="artifacts-split">
           <aside class="artifact-index" id="artifactNav"></aside>
+          <div class="pane-resizer pane-resizer-sticky-sub" data-resize="artifact-nav" role="separator" aria-orientation="vertical" title="Kéo để chỉnh độ rộng mục lục hồ sơ (nhấp đúp để đặt lại)"></div>
           <div class="artifact-canvas">
             <div class="doc-header">
               <div>
@@ -414,8 +417,10 @@
         </header>
 
         <div class="page-pad">
+          <div id="eventsLiveConsole"></div>
           <div class="events-split">
             <div class="event-feed" id="eventList"></div>
+            <div class="pane-resizer pane-resizer-gap" data-resize="events-left" role="separator" aria-orientation="vertical" title="Kéo để chỉnh tỉ lệ danh sách &amp; payload (nhấp đúp để đặt lại)"></div>
             <div class="card-surface" style="padding:16px">
               <div class="drawer-section-head">
                 <h4>Payload sự kiện</h4>
@@ -776,32 +781,52 @@
   </dialog>
 
   <dialog id="filePreviewDialog" class="wide">
-    <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:8px;flex-wrap:wrap">
-      <div>
-        <h3 id="filePreviewTitle" style="margin:0;font-family:var(--font-mono);font-size:14px">Xem tệp mã nguồn</h3>
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:8px;flex-wrap:wrap">
+      <div style="min-width:0">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <h3 id="filePreviewTitle" style="margin:0;font-family:var(--font-mono);font-size:14px;overflow-wrap:anywhere">Xem tệp mã nguồn</h3>
+          <span id="filePreviewSourceBadge" class="tag" hidden></span>
+        </div>
         <div id="filePreviewMeta" class="muted" style="font-size:12px;margin-top:2px"></div>
       </div>
-      <div style="display:flex;gap:6px">
+      <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+        <button class="btn sm" id="filePreviewModeContent" type="button" hidden>Nội dung</button>
+        <button class="btn sm" id="filePreviewModeDiff" type="button" hidden>Xem Diff</button>
+        <label id="filePreviewAutoWrap" class="fp-auto-toggle" hidden title="Tự kiểm tra thay đổi mỗi 3 giây">
+          <input type="checkbox" id="filePreviewAutoChk"> Live 3s
+        </label>
+        <button class="btn sm" id="refreshFilePreviewBtn" type="button" title="Tải lại nội dung mới nhất">↻ Làm mới</button>
         <button class="btn sm" id="copyFilePreviewBtn" type="button">Copy nội dung</button>
         <button class="btn sm" id="closeFilePreviewDialog" type="button">Đóng</button>
       </div>
     </div>
-    <pre id="filePreviewCode" class="code-view" style="max-height:64vh;margin:0;font-size:12px;line-height:1.55"></pre>
+    <div class="fp-viewer-wrap" id="filePreviewWrap">
+      <pre id="filePreviewGutter" class="fp-gutter" aria-hidden="true"></pre>
+      <pre id="filePreviewCode" class="code-view fp-code"></pre>
+    </div>
+    <div id="filePreviewPager" class="fp-pager" hidden>
+      <span id="filePreviewPagerInfo" class="muted"></span>
+      <div style="display:flex;gap:6px;flex-wrap:wrap">
+        <button class="btn sm" id="filePreviewMoreBtn" type="button">Tải thêm +400 dòng</button>
+        <button class="btn sm ghost" id="filePreviewTailBtn" type="button">Cuối tệp (Tail)</button>
+      </div>
+    </div>
   </dialog>
 
   <div id="toast" role="status"></div>
 
   <script src="/static/vendor/mermaid.min.js"></script>
-  <script src="/static/js/state.js?v=29"></script>
-<script src="/static/js/chat.js?v=23"></script>
-<script src="/static/js/flight_tracker.js?v=6"></script>
+  <script src="/static/js/state.js?v=31"></script>
+<script src="/static/js/chat.js?v=27"></script>
+<script src="/static/js/flight_tracker.js?v=7"></script>
 <script src="/static/js/mermaid.js?v=20"></script>
-<script src="/static/js/artifacts.js?v=25"></script>
-<script src="/static/js/board.js?v=17"></script>
+<script src="/static/js/artifacts.js?v=26"></script>
+<script src="/static/js/board.js?v=18"></script>
 <script src="/static/js/team.js?v=21"></script>
 <script src="/static/js/tour.js?v=1"></script>
 <script src="/static/js/plugins.js?v=3"></script>
 <script src="/static/js/memory.js?v=2"></script>
 <script src="/static/js/executive.js?v=2"></script>
+<script src="/static/js/resizers.js?v=1"></script>
 </body>
 </html>

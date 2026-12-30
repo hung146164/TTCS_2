@@ -112,10 +112,18 @@
          </div>`
       : '';
 
+    const lt = primary.live_trace;
+    const ltItems = Array.isArray(lt?.items) ? lt.items : [];
+    const lastLt = ltItems.length ? ltItems[ltItems.length - 1] : null;
+    const liveSummaryTxt = lastLt
+      ? (lastLt.verb && lastLt.target ? `${lastLt.verb} ${lastLt.target}` : (lastLt.text || ''))
+      : (lt?.status || '');
     const ev = primary.latest_event;
-    const evHtml = ev && ev.summary
-      ? `<div class="ft-latest-line">↳ <code>${esc(fmtTime(ev.created_at))}</code> ${esc(ev.summary)}</div>`
-      : '';
+    const evHtml = liveSummaryTxt
+      ? `<div class="ft-latest-line ft-latest-live"><span class="rt-dots" aria-hidden="true"><i></i><i></i><i></i></span> <span>${esc(liveSummaryTxt)}</span></div>`
+      : (ev && ev.summary
+          ? `<div class="ft-latest-line">↳ <code>${esc(fmtTime(ev.created_at))}</code> ${esc(ev.summary)}</div>`
+          : '');
 
     const primaryWorkerMeta = [
       primary.worker_name ? esc(primary.worker_name) : '',
@@ -207,9 +215,12 @@
       _lastData = data;
       window._lastFlightData = data;
       renderFlightTracker(data);
+      if (typeof window.patchLiveReasoningInChat === 'function') window.patchLiveReasoningInChat(data);
+      if (typeof window.renderLiveActivityInEvents === 'function') window.renderLiveActivityInEvents(data);
+      if (typeof window.patchOpenJobModalLiveTrace === 'function') window.patchOpenJobModalLiveTrace(data);
       clearTimeout(_pollTimer);
       if ((data.active_jobs || []).length > 0) {
-        _pollTimer = setTimeout(() => { refreshFlightTracker(); }, 3500);
+        _pollTimer = setTimeout(() => { refreshFlightTracker(); }, 1800);
       }
     } catch (_) {
       // Non-fatal: keep existing UI intact

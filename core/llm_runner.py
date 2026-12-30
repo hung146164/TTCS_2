@@ -5,6 +5,8 @@ import asyncio
 import contextvars
 import json
 import os
+import random
+import time
 from typing import Any, Callable, TypeVar
 
 import httpx
@@ -20,6 +22,70 @@ T = TypeVar("T", bound=BaseModel)
 ACTIVE_WORKER_CALLBACK: contextvars.ContextVar[Callable[[str, str, int, str], None] | None] = contextvars.ContextVar(
     "ACTIVE_WORKER_CALLBACK", default=None
 )
+ACTIVE_EXECUTION_ID: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "ACTIVE_EXECUTION_ID", default=""
+)
+ACTIVE_LIVE_TRACE_CALLBACK: contextvars.ContextVar[Callable[[dict[str, Any]], None] | None] = contextvars.ContextVar(
+    "ACTIVE_LIVE_TRACE_CALLBACK", default=None
+)
+
+
+async def _run_with_live_trace_poller(
+    coro: Any,
+    *,
+    manager_url: str,
+    endpoint: str,
+    execution_id: str,
+    conn_name: str,
+    model: str,
+) -> Any:
+    """Poll worker `/live-trace/{execution_id}` every 1.5s while a managed CLI call is in flight."""
+    cb = ACTIVE_LIVE_TRACE_CALLBACK.get()
+    if not callable(cb) or not execution_id or not endpoint:
+        return await coro
+
+    try:
+        cb({
+            "active": True,
+            "execution_id": execution_id,
+            "worker_name": conn_name,
+            "model": model,
+            "status": f"Đang gửi yêu cầu tới {conn_name}…",
+            "items": [],
+            "chars_received": 0,
+            "updated_at": time.time(),
+        })
+    except Exception:
+        pass
+
+    async def _poll() -> None:
+        url = f"{manager_url}/api/workers/{endpoint}/live-trace/{execution_id}"
+        try:
+            async with httpx.AsyncClient(timeout=2.0) as poll_http:
+                while True:
+                    await asyncio.sleep(1.5)
+                    try:
+                        r = await poll_http.get(url)
+                        if r.status_code == 200:
+                            data = r.json()
+                            if isinstance(data, dict) and (data.get("items") or data.get("status") or data.get("chars_received")):
+                                cb(data)
+                    except (httpx.HTTPError, ValueError):
+                        pass
+                    except Exception:
+                        pass
+        except asyncio.CancelledError:
+            return
+
+    poller = asyncio.create_task(_poll())
+    try:
+        return await coro
+    finally:
+        poller.cancel()
+        try:
+            await poller
+        except asyncio.CancelledError:
+            pass
 
 
 class RoleNotAssignedError(RuntimeError):
@@ -172,8 +238,32 @@ async def _call_api_provider(
             "generationConfig": gen_cfg,
         }
 
+    _RETRYABLE_HTTP_STATUSES = (429, 500, 502, 503, 529)
+    max_retries = 2
     async with httpx.AsyncClient(timeout=timeout_seconds, follow_redirects=False) as client:
-        response = await client.post(url, headers=headers, json=payload)
+        response: httpx.Response | None = None
+        for attempt in range(max_retries + 1):
+            try:
+                response = await client.post(url, headers=headers, json=payload)
+            except httpx.TransportError:
+                if attempt >= max_retries:
+                    raise
+                await asyncio.sleep((2.0 * (3 ** attempt)) + random.uniform(0.0, 0.75))
+                continue
+            if response.status_code in _RETRYABLE_HTTP_STATUSES and attempt < max_retries:
+                ra = response.headers.get("retry-after")
+                delay = 0.0
+                if ra:
+                    try:
+                        delay = min(15.0, max(0.5, float(ra)))
+                    except ValueError:
+                        delay = 0.0
+                if not delay:
+                    delay = (2.0 * (3 ** attempt)) + random.uniform(0.0, 0.75)
+                await asyncio.sleep(delay)
+                continue
+            break
+        assert response is not None
         if response.status_code >= 300:
             detail = response.text[:700]
             if secret:
@@ -217,6 +307,40 @@ class RoleLLMRunner:
         self.resolve_role_connection = resolve_role_connection
         self._conn_locks: dict[str, asyncio.Lock] = {}
         self._active_exec_conns: dict[str, dict[str, Any]] = {}
+        self._conn_cooldowns: dict[str, tuple[float, str]] = {}
+
+    def mark_connection_unhealthy(self, conn: dict[str, Any], reason: str = "", *, cooldown_seconds: float | None = None) -> None:
+        ident = self._conn_identity(conn)
+        if not ident:
+            return
+        if cooldown_seconds is None:
+            low = str(reason or "").lower()
+            is_q = any(k in low for k in ("quota", "rate limit", "429", "resource_exhausted", "limit exceeded"))
+            cooldown_seconds = 300.0 if is_q else 90.0
+        cooldowns = getattr(self, "_conn_cooldowns", None)
+        if cooldowns is None:
+            cooldowns = {}
+            self._conn_cooldowns = cooldowns
+        cooldowns[ident] = (time.monotonic() + max(1.0, float(cooldown_seconds)), str(reason or "")[:200])
+
+    def clear_connection_cooldown(self, conn: dict[str, Any]) -> None:
+        ident = self._conn_identity(conn)
+        cooldowns = getattr(self, "_conn_cooldowns", None)
+        if ident and isinstance(cooldowns, dict):
+            cooldowns.pop(ident, None)
+
+    def _is_connection_in_cooldown(self, conn: dict[str, Any]) -> bool:
+        ident = self._conn_identity(conn)
+        cooldowns = getattr(self, "_conn_cooldowns", None)
+        if not ident or not isinstance(cooldowns, dict):
+            return False
+        entry = cooldowns.get(ident)
+        if not entry:
+            return False
+        if time.monotonic() >= entry[0]:
+            cooldowns.pop(ident, None)
+            return False
+        return True
 
     def _lock_for(self, conn_key: str) -> asyncio.Lock:
         lock = self._conn_locks.get(conn_key)
@@ -296,7 +420,36 @@ class RoleLLMRunner:
                     "connection_id": str(fb_conn.get("id") or fb_conn.get("name") or ""),
                 },
             ))
-        return chain
+
+        # Sibling-seat spillover for parallel Coding seats (`dev_1`, `dev_2`, `dev_3`)
+        if role == "Coding" and seat_clean in ("dev_1", "dev_2", "dev_3"):
+            for sib in ("dev_1", "dev_2", "dev_3"):
+                if sib == seat_clean:
+                    continue
+                sib_key = f"Coding:{sib}"
+                sib_conn = resolver(sib_key)
+                if not sib_conn:
+                    continue
+                ident = self._conn_identity(sib_conn)
+                if ident and ident in seen:
+                    continue
+                if ident:
+                    seen.add(ident)
+                chain.append((
+                    sib_conn,
+                    {
+                        "requested_seat": primary_meta.get("requested_seat") or f"Coding:{seat_clean}",
+                        "resolved_seat": sib_key,
+                        "is_fallback": True,
+                        "distinct_from_base_role": True,
+                        "connection_id": str(sib_conn.get("id") or sib_conn.get("name") or ""),
+                    },
+                ))
+
+        # Circuit breaker: stably prioritize healthy (non-cooled-down) connections ahead of cooled-down ones
+        healthy = [item for item in chain if not self._is_connection_in_cooldown(item[0])]
+        cooled = [item for item in chain if self._is_connection_in_cooldown(item[0])]
+        return healthy + cooled
 
     def resolve_seat(self, role: str, seat: str | None = None) -> tuple[dict[str, Any] | None, dict[str, Any]]:
         """
@@ -481,6 +634,7 @@ class RoleLLMRunner:
         primary_name = str(chain[0][0].get("name") or role)
         first_failover_reason = ""
         active_map = getattr(self, "_active_exec_conns", None)
+        eff_exec_id = execution_id or ACTIVE_EXECUTION_ID.get() or ""
 
         for idx, (conn, seat_meta) in enumerate(chain):
             provider = conn["provider"]
@@ -497,8 +651,8 @@ class RoleLLMRunner:
                             cb(conn_name, model, idx, first_failover_reason if idx > 0 else "")
                         except Exception:
                             pass
-                    if execution_id and isinstance(active_map, dict):
-                        active_map[execution_id] = conn
+                    if eff_exec_id and isinstance(active_map, dict):
+                        active_map[eff_exec_id] = conn
                     try:
                         parsed, meta = await self._invoke_json_locked(
                             role=role,
@@ -512,16 +666,17 @@ class RoleLLMRunner:
                             user_prompt=user_prompt,
                             output_type=output_type,
                             timeout_seconds=timeout_seconds,
-                            execution_id=execution_id,
+                            execution_id=eff_exec_id,
                             image_paths=image_paths,
                             image_rels=image_rels,
                             session_id=session_id if idx == 0 else "",
                         )
                     finally:
-                        if execution_id and isinstance(active_map, dict):
-                            active_map.pop(execution_id, None)
+                        if eff_exec_id and isinstance(active_map, dict):
+                            active_map.pop(eff_exec_id, None)
                     meta["seat"] = seat_meta
                     meta["worker_id"] = str(conn.get("worker_id") or endpoint or "")
+                    self.clear_connection_cooldown(conn)
                     if idx > 0:
                         meta["failover"] = {
                             "used": True,
@@ -533,10 +688,12 @@ class RoleLLMRunner:
                         }
                     return parsed, meta
             except Exception as exc:
-                if idx < len(chain) - 1 and is_failover_eligible_error(exc):
-                    if not first_failover_reason:
-                        first_failover_reason = str(exc)
-                    continue
+                if is_failover_eligible_error(exc):
+                    self.mark_connection_unhealthy(conn, str(exc))
+                    if idx < len(chain) - 1:
+                        if not first_failover_reason:
+                            first_failover_reason = str(exc)
+                        continue
                 raise
 
         raise RuntimeError(f"Gọi AI cho role {role} thất bại trên toàn bộ model chính và dự phòng.")
@@ -581,18 +738,29 @@ class RoleLLMRunner:
                         run_payload["image_rels"] = list(image_rels[:3])
                     if returned_sid:
                         run_payload["session_id"] = returned_sid
-                    async with httpx.AsyncClient(timeout=timeout_seconds + 25) as http:
-                        res = await http.post(
-                            f"{manager_url}/api/workers/{endpoint}/run",
-                            json=run_payload,
-                        )
-                        if res.status_code != 200:
-                            try:
-                                detail = res.json().get("detail", res.text[:500])
-                            except ValueError:
-                                detail = res.text[:500]
-                            raise RuntimeError(f"Worker {conn_name}: {detail}")
-                        body = res.json()
+
+                    async def _do_post_json() -> dict[str, Any]:
+                        async with httpx.AsyncClient(timeout=timeout_seconds + 25) as http:
+                            res = await http.post(
+                                f"{manager_url}/api/workers/{endpoint}/run",
+                                json=run_payload,
+                            )
+                            if res.status_code != 200:
+                                try:
+                                    detail = res.json().get("detail", res.text[:500])
+                                except ValueError:
+                                    detail = res.text[:500]
+                                raise RuntimeError(f"Worker {conn_name}: {detail}")
+                            return res.json()
+
+                    body = await _run_with_live_trace_poller(
+                        _do_post_json(),
+                        manager_url=manager_url,
+                        endpoint=endpoint,
+                        execution_id=execution_id,
+                        conn_name=conn_name,
+                        model=model,
+                    )
                     raw_text = str(body.get("text") or "")
                     used_model = str(body.get("model") or model or "CLI default")
                     acc_usage = _merge_usage(acc_usage, _normalize_usage(body.get("usage")))
@@ -600,6 +768,20 @@ class RoleLLMRunner:
                         returned_sid = str(body.get("session_id") or "")
                     resumed_flag = bool(body.get("resumed"))
                 elif provider in ("openai", "gemini", "anthropic", "groq", "compatible"):
+                    tcb = ACTIVE_LIVE_TRACE_CALLBACK.get()
+                    if callable(tcb):
+                        try:
+                            tcb({
+                                "active": True,
+                                "worker_name": conn_name,
+                                "model": model,
+                                "status": f"Đang chờ phản hồi từ {conn_name} ({model})…",
+                                "items": [],
+                                "chars_received": 0,
+                                "updated_at": time.time(),
+                            })
+                        except Exception:
+                            pass
                     schema_user = (
                         f"{user_prompt}\n\nTrả về DUY NHẤT 1 đối tượng JSON hợp lệ khớp JSON Schema:\n"
                         f"{compact_schema(output_type)}"
@@ -669,6 +851,7 @@ class RoleLLMRunner:
         primary_name = str(chain[0][0].get("name") or role)
         first_failover_reason = ""
         active_map = getattr(self, "_active_exec_conns", None)
+        eff_exec_id = execution_id or ACTIVE_EXECUTION_ID.get() or ""
 
         for idx, (conn, seat_meta) in enumerate(chain):
             provider = conn["provider"]
@@ -685,8 +868,8 @@ class RoleLLMRunner:
                             cb(conn_name, model, idx, first_failover_reason if idx > 0 else "")
                         except Exception:
                             pass
-                    if execution_id and isinstance(active_map, dict):
-                        active_map[execution_id] = conn
+                    if eff_exec_id and isinstance(active_map, dict):
+                        active_map[eff_exec_id] = conn
                     try:
                         acc_usage = _normalize_usage(None)
                         used_model = model
@@ -700,22 +883,47 @@ class RoleLLMRunner:
                             full_prompt = f"{system_prompt.strip()}\n\n--- INPUT ---\n{user_prompt.strip()}{retry_hint}"
                             if provider == "managed":
                                 manager_url = os.environ.get("WORKER_MANAGER_URL", "http://127.0.0.1:8060").rstrip("/")
-                                async with httpx.AsyncClient(timeout=timeout_seconds + 25) as http:
-                                    res = await http.post(
-                                        f"{manager_url}/api/workers/{endpoint}/run",
-                                        json={"prompt": full_prompt, "timeout_seconds": timeout_seconds, "execution_id": execution_id},
-                                    )
-                                    if res.status_code != 200:
-                                        try:
-                                            detail = res.json().get("detail", res.text[:500])
-                                        except ValueError:
-                                            detail = res.text[:500]
-                                        raise RuntimeError(f"Worker {conn_name}: {detail}")
-                                    body = res.json()
+
+                                async def _do_post_text() -> dict[str, Any]:
+                                    async with httpx.AsyncClient(timeout=timeout_seconds + 25) as http:
+                                        res = await http.post(
+                                            f"{manager_url}/api/workers/{endpoint}/run",
+                                            json={"prompt": full_prompt, "timeout_seconds": timeout_seconds, "execution_id": eff_exec_id},
+                                        )
+                                        if res.status_code != 200:
+                                            try:
+                                                detail = res.json().get("detail", res.text[:500])
+                                            except ValueError:
+                                                detail = res.text[:500]
+                                            raise RuntimeError(f"Worker {conn_name}: {detail}")
+                                        return res.json()
+
+                                body = await _run_with_live_trace_poller(
+                                    _do_post_text(),
+                                    manager_url=manager_url,
+                                    endpoint=endpoint,
+                                    execution_id=eff_exec_id,
+                                    conn_name=conn_name,
+                                    model=model,
+                                )
                                 raw_text = str(body.get("text") or "")
                                 used_model = str(body.get("model") or model or "CLI default")
                                 acc_usage = _merge_usage(acc_usage, _normalize_usage(body.get("usage")))
                             elif provider in ("openai", "gemini", "anthropic", "groq", "compatible"):
+                                tcb = ACTIVE_LIVE_TRACE_CALLBACK.get()
+                                if callable(tcb):
+                                    try:
+                                        tcb({
+                                            "active": True,
+                                            "worker_name": conn_name,
+                                            "model": model,
+                                            "status": f"Đang chờ phản hồi từ {conn_name} ({model})…",
+                                            "items": [],
+                                            "chars_received": 0,
+                                            "updated_at": time.time(),
+                                        })
+                                    except Exception:
+                                        pass
                                 raw_text, call_usage = await _call_api_provider(
                                     provider=provider,
                                     endpoint=endpoint,
@@ -733,6 +941,7 @@ class RoleLLMRunner:
                                     f"Kết nối {conn_name} dùng loại {provider} không hỗ trợ chạy trong Docker."
                                 )
                             if raw_text.strip():
+                                self.clear_connection_cooldown(conn)
                                 meta: dict[str, Any] = {
                                     "connection_name": conn_name,
                                     "provider": provider,
@@ -753,13 +962,15 @@ class RoleLLMRunner:
                                 return raw_text, meta
                         raise ValueError("Model trả về nội dung rỗng")
                     finally:
-                        if execution_id and isinstance(active_map, dict):
-                            active_map.pop(execution_id, None)
+                        if eff_exec_id and isinstance(active_map, dict):
+                            active_map.pop(eff_exec_id, None)
             except Exception as exc:
-                if idx < len(chain) - 1 and is_failover_eligible_error(exc):
-                    if not first_failover_reason:
-                        first_failover_reason = str(exc)
-                    continue
+                if is_failover_eligible_error(exc):
+                    self.mark_connection_unhealthy(conn, str(exc))
+                    if idx < len(chain) - 1:
+                        if not first_failover_reason:
+                            first_failover_reason = str(exc)
+                        continue
                 raise
 
         raise RuntimeError(f"Gọi AI text cho role {role} thất bại trên toàn bộ model chính và dự phòng.")
@@ -793,6 +1004,7 @@ class RoleLLMRunner:
         primary_name = str(managed_chain[0][0].get("name") or role)
         first_failover_reason = ""
         active_map = getattr(self, "_active_exec_conns", None)
+        eff_exec_id = execution_id or ACTIVE_EXECUTION_ID.get() or ""
 
         for idx, (conn, seat_meta) in enumerate(managed_chain):
             provider = conn["provider"]
@@ -809,36 +1021,47 @@ class RoleLLMRunner:
                             cb(conn_name, model, idx, first_failover_reason if idx > 0 else "")
                         except Exception:
                             pass
-                    if execution_id and isinstance(active_map, dict):
-                        active_map[execution_id] = conn
+                    if eff_exec_id and isinstance(active_map, dict):
+                        active_map[eff_exec_id] = conn
                     try:
                         manager_url = os.environ.get("WORKER_MANAGER_URL", "http://127.0.0.1:8060").rstrip("/")
                         agentic_payload: dict[str, Any] = {
                             "prompt": prompt,
                             "workdir_rel": workdir_rel,
                             "timeout_seconds": timeout_seconds,
-                            "execution_id": execution_id,
+                            "execution_id": eff_exec_id,
                             "allow_network": bool(allow_network),
                         }
                         if session_id and idx == 0:
                             agentic_payload["session_id"] = session_id
-                        async with httpx.AsyncClient(timeout=timeout_seconds + 30) as http:
-                            res = await http.post(
-                                f"{manager_url}/api/workers/{endpoint}/run-agentic",
-                                json=agentic_payload,
-                            )
-                            if res.status_code in (404, 501):
-                                raise AgenticNotSupportedError(f"Worker {conn_name} chưa hỗ trợ Agentic Workspace ({res.status_code})")
-                            if res.status_code != 200:
-                                try:
-                                    detail = res.json().get("detail", res.text[:500])
-                                except ValueError:
-                                    detail = res.text[:500]
-                                raise RuntimeError(f"Worker {conn_name}: {detail}")
-                            body = res.json()
+
+                        async def _do_post_agentic() -> dict[str, Any]:
+                            async with httpx.AsyncClient(timeout=timeout_seconds + 30) as http:
+                                res = await http.post(
+                                    f"{manager_url}/api/workers/{endpoint}/run-agentic",
+                                    json=agentic_payload,
+                                )
+                                if res.status_code in (404, 501):
+                                    raise AgenticNotSupportedError(f"Worker {conn_name} chưa hỗ trợ Agentic Workspace ({res.status_code})")
+                                if res.status_code != 200:
+                                    try:
+                                        detail = res.json().get("detail", res.text[:500])
+                                    except ValueError:
+                                        detail = res.text[:500]
+                                    raise RuntimeError(f"Worker {conn_name}: {detail}")
+                                return res.json()
+
+                        body = await _run_with_live_trace_poller(
+                            _do_post_agentic(),
+                            manager_url=manager_url,
+                            endpoint=endpoint,
+                            execution_id=eff_exec_id,
+                            conn_name=conn_name,
+                            model=model,
+                        )
                     finally:
-                        if execution_id and isinstance(active_map, dict):
-                            active_map.pop(execution_id, None)
+                        if eff_exec_id and isinstance(active_map, dict):
+                            active_map.pop(eff_exec_id, None)
                     summary = str(body.get("text") or "").strip() or "Agentic Coding đã cập nhật mã nguồn trong worktree."
                     used_model = str(body.get("model") or model or "CLI default")
                     usage = _normalize_usage(body.get("usage"))
@@ -855,6 +1078,7 @@ class RoleLLMRunner:
                         "resumed": bool(body.get("resumed")),
                         "worker_id": worker_id,
                     }
+                    self.clear_connection_cooldown(conn)
                     if idx > 0:
                         meta["failover"] = {
                             "used": True,
@@ -867,6 +1091,7 @@ class RoleLLMRunner:
                     return summary, meta
             except Exception as exc:
                 if is_failover_eligible_error(exc):
+                    self.mark_connection_unhealthy(conn, str(exc))
                     if not first_failover_reason:
                         first_failover_reason = str(exc)
                     if idx < len(managed_chain) - 1:

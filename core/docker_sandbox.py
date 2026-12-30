@@ -93,6 +93,46 @@ class DockerSandboxRunner:
         self.workspace_volume = workspace_volume or os.environ.get("SANDBOX_WORKSPACE_VOLUME", "ai-orchestrator-workspaces")
         self._exec_lock = threading.Lock()
         self._active_containers: dict[str, str] = {}
+        self._verify_sem = threading.Semaphore(max(1, int(os.environ.get("SANDBOX_MAX_CONCURRENT_VERIFY", "2"))))
+
+    def cleanup_orphan_ephemeral_containers(self) -> int:
+        """Force-remove leftover ephemeral verify/QA/build containers from a previous Orchestrator process."""
+        if not self.enabled:
+            return 0
+        removed = 0
+        try:
+            filters = json.dumps({"label": ["ai-orchestrator.ephemeral=1"]})
+            with self._client(timeout=15.0) as client:
+                resp = client.get("/containers/json", params={"all": "1", "filters": filters})
+                if resp.status_code != 200:
+                    return 0
+                for item in resp.json() or []:
+                    cid = str(item.get("Id") or "")
+                    if not cid:
+                        continue
+                    try:
+                        client.delete(f"/containers/{cid}?force=1")
+                        removed += 1
+                    except Exception:
+                        pass
+        except Exception:
+            return removed
+        return removed
+
+    def has_image(self, image: str) -> bool:
+        """Preflight check whether a Docker image exists locally (returns True if Docker disabled/unreachable)."""
+        if not self.enabled or not image:
+            return True
+        try:
+            with self._client(timeout=8.0) as client:
+                resp = client.get(f"/images/{image}/json")
+                if resp.status_code == 200:
+                    return True
+                if resp.status_code == 404:
+                    return False
+                return True
+        except Exception:
+            return True
 
     def cancel_execution(self, execution_id: str) -> bool:
         """Stop and remove the exact ephemeral sandbox container registered under `execution_id`."""
@@ -191,6 +231,7 @@ class DockerSandboxRunner:
             "Labels": {
                 "ai-orchestrator.sandbox": pid_hex,
                 "ai-orchestrator.sandbox.mode": mode,
+                "ai-orchestrator.ephemeral": "1",
             },
             "HostConfig": {
                 "Binds": binds,
@@ -198,57 +239,65 @@ class DockerSandboxRunner:
                 "SecurityOpt": ["no-new-privileges:true"],
                 "NetworkMode": network_mode,
                 "Memory": memory_bytes,
+                "NanoCpus": max(500_000_000, int(os.environ.get("SANDBOX_NANO_CPUS", "2000000000"))),
                 "PidsLimit": pids_limit,
             },
         }
 
+        use_sem = mode in ("verify", "browser_qa", "flutter_build")
+        if use_sem:
+            self._verify_sem.acquire()
         container_id = ""
-        with self._client(timeout=timeout_seconds + 20) as client:
-            try:
-                cr = client.post("/containers/create", json=payload)
-                if cr.status_code >= 300:
-                    raise RuntimeError(f"Tạo Docker Sandbox ({mode}) thất bại ({cr.status_code}): {cr.text[:400]}")
-                container_id = cr.json()["Id"]
-                if execution_id:
-                    with self._exec_lock:
-                        self._active_containers[execution_id] = container_id
+        try:
+            with self._client(timeout=timeout_seconds + 20) as client:
+                try:
+                    cr = client.post("/containers/create", json=payload)
+                    if cr.status_code >= 300:
+                        raise RuntimeError(f"Tạo Docker Sandbox ({mode}) thất bại ({cr.status_code}): {cr.text[:400]}")
+                    container_id = cr.json()["Id"]
+                    if execution_id:
+                        with self._exec_lock:
+                            self._active_containers[execution_id] = container_id
 
-                st = client.post(f"/containers/{container_id}/start")
-                if st.status_code >= 300:
-                    raise RuntimeError(f"Khởi chạy Docker Sandbox ({mode}) thất bại ({st.status_code}): {st.text[:400]}")
+                    st = client.post(f"/containers/{container_id}/start")
+                    if st.status_code >= 300:
+                        raise RuntimeError(f"Khởi chạy Docker Sandbox ({mode}) thất bại ({st.status_code}): {st.text[:400]}")
 
-                wait_res = client.post(f"/containers/{container_id}/wait", timeout=timeout_seconds)
-                exit_code = int((wait_res.json() or {}).get("StatusCode", 1))
-                logs_res = client.get(f"/containers/{container_id}/logs?stdout=1&stderr=1&tail=400")
-                logs = _demux_docker_logs(logs_res.content)[-24000:]
-                return {
-                    "ok": exit_code == 0,
-                    "exit_code": exit_code,
-                    "logs": logs.strip() or ("(exit 0 — không có output)" if exit_code == 0 else f"(exit {exit_code})"),
-                    "duration_s": round(time.monotonic() - started, 1),
-                    "mode": f"docker_sandbox:{mode}",
-                    "image": image,
-                }
-            except httpx.TimeoutException:
-                if container_id:
-                    client.post(f"/containers/{container_id}/stop?t=2")
-                return {
-                    "ok": False,
-                    "exit_code": 124,
-                    "logs": f"Docker Sandbox ({mode}) vượt quá thời gian chờ ({timeout_seconds}s) và đã bị dừng tự động.",
-                    "duration_s": round(time.monotonic() - started, 1),
-                    "mode": f"docker_sandbox:{mode}",
-                    "image": image,
-                }
-            finally:
-                if execution_id:
-                    with self._exec_lock:
-                        self._active_containers.pop(execution_id, None)
-                if container_id:
-                    try:
-                        client.delete(f"/containers/{container_id}?force=1")
-                    except Exception:
-                        pass
+                    wait_res = client.post(f"/containers/{container_id}/wait", timeout=timeout_seconds)
+                    exit_code = int((wait_res.json() or {}).get("StatusCode", 1))
+                    logs_res = client.get(f"/containers/{container_id}/logs?stdout=1&stderr=1&tail=400")
+                    logs = _demux_docker_logs(logs_res.content)[-24000:]
+                    return {
+                        "ok": exit_code == 0,
+                        "exit_code": exit_code,
+                        "logs": logs.strip() or ("(exit 0 — không có output)" if exit_code == 0 else f"(exit {exit_code})"),
+                        "duration_s": round(time.monotonic() - started, 1),
+                        "mode": f"docker_sandbox:{mode}",
+                        "image": image,
+                    }
+                except httpx.TimeoutException:
+                    if container_id:
+                        client.post(f"/containers/{container_id}/stop?t=2")
+                    return {
+                        "ok": False,
+                        "exit_code": 124,
+                        "logs": f"Docker Sandbox ({mode}) vượt quá thời gian chờ ({timeout_seconds}s) và đã bị dừng tự động.",
+                        "duration_s": round(time.monotonic() - started, 1),
+                        "mode": f"docker_sandbox:{mode}",
+                        "image": image,
+                    }
+                finally:
+                    if execution_id:
+                        with self._exec_lock:
+                            self._active_containers.pop(execution_id, None)
+                    if container_id:
+                        try:
+                            client.delete(f"/containers/{container_id}?force=1")
+                        except Exception:
+                            pass
+        finally:
+            if use_sem:
+                self._verify_sem.release()
 
     def run_verify(
         self,

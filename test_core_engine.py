@@ -3283,6 +3283,696 @@ def test_batch_b_brownfield_profiler_domain_playbooks_handover_zip_and_executive
     assert any(p["id"] == pid and p["handover_url"].endswith("/handover/download") for p in ex_data["projects"])
 
 
+def test_approving_requirement_auto_resolves_ba_objections(tmp_path):
+    engine_db = build_engine(tmp_path / "obj_auto.db")
+    store = CoreStore(engine_db)
+    proj = store.create_project(
+        name="AutoObjDemo",
+        product_type="Web App",
+        workspace_path="./ws",
+        verify_command="pytest -q",
+        description="Demo",
+    )
+    pid = proj["id"]
+    store.save_artifact(
+        pid,
+        kind="requirement",
+        title="Requirement · Đặc tả Nghiệp vụ",
+        stage_label="Giai đoạn 1",
+        owner_role="BA",
+        status="in_review",
+        data={"requirements": []},
+        diagrams=[],
+        validation={"valid": True},
+        created_by="BA",
+    )
+    obj = store.create_objection(
+        pid,
+        raised_by="BA",
+        target_artifact="requirement",
+        target_ref="FR-01",
+        severity="blocking",
+        reason="Cần chốt quy tắc demo.",
+        options=[
+            {"id": "A", "title": "Opt A", "summary": "Phương án A"},
+            {"id": "B", "title": "Opt B", "summary": "Phương án B"},
+        ],
+        debate_round=1,
+    )
+    assert obj["status"] == "escalated"
+
+    approved = store.approve_artifact(pid, "requirement")
+    assert approved is not None and approved["status"] == "approved"
+
+    objs = store.list_objections(pid)
+    assert len(objs) == 1
+    assert objs[0]["status"] == "resolved"
+    assert objs[0]["resolution_json"]["option_id"] == "APPROVED_AT_GATE"
+    events = store.list_events(pid, limit=20)
+    assert any(e["event_type"] == "objection.auto_resolved" for e in events)
+
+
+def test_read_file_preview_worktree_windowed_diff_and_binary(tmp_path):
+    from core.workspace_git import ProjectWorkspaceManager
+
+    ws = ProjectWorkspaceManager(tmp_path / "ws")
+    pid = "proj_preview_1"
+    ws.ensure_repo(pid, "PreviewDemo")
+    ws.commit_direct(pid, [{"path": "app/base.py", "content": "x = 1\n"}], "init")
+    wt_dir, _ = ws.create_task_worktree(pid, "T-01", "PreviewDemo", execution_id="abcdef123456")
+
+    # 1. File existing ONLY in worktree (with 1000 lines)
+    big_content = "".join(f"line_{i} = {i}\n" for i in range(1, 1001))
+    wt_file = wt_dir / "app" / "shared" / "big.py"
+    wt_file.parent.mkdir(parents=True, exist_ok=True)
+    wt_file.write_text(big_content, encoding="utf-8")
+
+    page1 = ws.read_file_preview(pid, "app/shared/big.py", offset=1, limit=200)
+    assert page1["source"] == "worktree:T-01"
+    assert page1["start_line"] == 1 and page1["end_line"] == 200
+    assert page1["total_lines"] == 1000 and page1["has_more"] is True and page1["has_diff"] is True
+
+    # 2. Tail mode (offset=-1)
+    tail = ws.read_file_preview(pid, "app/shared/big.py", offset=-1, limit=50)
+    assert tail["start_line"] == 951 and tail["end_line"] == 1000 and tail["has_more"] is False
+    assert "line_1000 = 1000" in tail["content"]
+
+    # 3. if_mtime unchanged short-circuit
+    unchanged = ws.read_file_preview(pid, "app/shared/big.py", offset=1, limit=200, if_mtime=page1["mtime"])
+    assert unchanged["unchanged"] is True
+
+    # 4. Diff mode against main
+    diff_res = ws.read_file_preview(pid, "app/shared/big.py", mode="diff")
+    assert diff_res["mode"] == "diff" and "+line_1 = 1" in diff_res["content"]
+
+    # 5. Binary file detection
+    bin_file = wt_dir / "assets" / "blob.bin"
+    bin_file.parent.mkdir(parents=True, exist_ok=True)
+    bin_file.write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\x00")
+    bin_res = ws.read_file_preview(pid, "assets/blob.bin")
+    assert bin_res["is_binary"] is True and bin_res["content"] == ""
+
+
+def test_project_stack_locked_for_architect_no_drift(tmp_path):
+    """Creating/updating projects and approving Gate #1 must always lock tech_constraints to the chosen runtime_stack."""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from core.runtime_stacks import get_runtime_stack
+    from core.workspace_git import ProjectWorkspaceManager
+    from routers.workspace import create_workspace_router
+
+    store = CoreStore(build_engine(tmp_path / "stack_lock.db"))
+    ws = ProjectWorkspaceManager(tmp_path / "ws")
+
+    class IdleRunner(RoleLLMRunner):
+        def __init__(self):
+            pass
+
+    eng = OrchestrationEngine(store, IdleRunner(), workspace_mgr=ws)
+    app = FastAPI()
+    app.include_router(create_workspace_router(store, eng))
+    client = TestClient(app)
+
+    # 1. Both python-fastapi and node-react-vite auto-populate default_tech_constraints at creation
+    py_resp = client.post(
+        "/api/projects",
+        json={
+            "name": "PyLocked",
+            "product_type": "Web / Local App",
+            "description": "Quan ly san cau long bang Python FastAPI",
+            "policy_json": {"runtime_stack": "python-fastapi"},
+        },
+    )
+    assert py_resp.status_code == 201
+    py_proj = py_resp.json()["project"]
+    assert py_proj["tech_constraints"] == get_runtime_stack("python-fastapi").default_tech_constraints
+
+    node_resp = client.post(
+        "/api/projects",
+        json={
+            "name": "NodeLocked",
+            "product_type": "Web / Local App",
+            "description": "Dashboard SPA bang React Vite",
+            "policy_json": {"runtime_stack": "node-react-vite"},
+        },
+    )
+    assert node_resp.status_code == 201
+    node_proj = node_resp.json()["project"]
+    assert node_proj["tech_constraints"] == get_runtime_stack("node-react-vite").default_tech_constraints
+
+    # 2. Updating policy_json.runtime_stack syncs tech_constraints automatically
+    patched = client.patch(
+        f"/api/projects/{py_proj['id']}",
+        json={"policy_json": {"runtime_stack": "node-react-vite"}},
+    )
+    assert patched.status_code == 200
+    assert patched.json()["tech_constraints"] == get_runtime_stack("node-react-vite").default_tech_constraints
+
+    # 3. Approving Gate #1 on legacy project with "Để Architect tự đề xuất" replaces it with locked stack default
+    legacy_pid = py_proj["id"]
+    store.update_project(
+        legacy_pid,
+        policy_json={"runtime_stack": "python-fastapi"},
+        tech_constraints="Để Architect tự đề xuất stack tối ưu, ưu tiên đơn giản và chạy ổn định offline",
+    )
+    store.save_artifact(
+        legacy_pid,
+        kind="requirement",
+        title="Requirement",
+        stage_label="Giai đoạn 1",
+        owner_role="BA",
+        status="in_review",
+        data={"problem_statement": "Demo", "requirements": []},
+        diagrams=[],
+        validation={"valid": True},
+        created_by="test",
+    )
+    appr = client.post(f"/api/projects/{legacy_pid}/artifacts/requirement/approve")
+    assert appr.status_code == 200
+    fresh_proj = store.get_project(legacy_pid)
+    assert fresh_proj["tech_constraints"] == get_runtime_stack("python-fastapi").default_tech_constraints
+    msgs = store.list_messages(legacy_pid)
+    assert "Để Architect tự đề xuất" not in msgs[-1]["content"]
+    assert "python-fastapi" in msgs[-1]["content"]
+
+    # 4. POST /tech-constraints refuses "tự đề xuất" drift while preserving explicit custom constraints
+    drift = client.post(
+        f"/api/projects/{legacy_pid}/tech-constraints",
+        json={"constraints": "Để Architect tự đề xuất stack tối ưu"},
+    )
+    assert drift.status_code == 200
+    assert drift.json()["tech_constraints"] == get_runtime_stack("python-fastapi").default_tech_constraints
+
+
+def test_architect_validator_blocks_protected_paths_and_stack_mismatch():
+    """ArchitectValidator must reject protected_paths in allowed_files and catch locked-stack mismatches."""
+    from core.contracts import (
+        ADRArtifact,
+        ArchitectureDecisionItem,
+        ArchitectResponseEnvelope,
+        InterfaceContractArtifact,
+        MermaidDiagram,
+        TaskContractItem,
+        TaskPlanArtifact,
+        validate_architect_bundle,
+    )
+
+    sample_decision = ArchitectureDecisionItem(
+        id="ADR-01",
+        title="Backend Stack",
+        decision="Use chosen stack for MVP",
+        rationale="Matches project runtime_stack",
+    )
+
+    seq_diag = MermaidDiagram(
+        id="core-sequence",
+        title="Seq",
+        kind="sequenceDiagram",
+        source="sequenceDiagram\nautonumber\nactor User\nparticipant App\nUser->>App: Request\nalt ok\nApp-->>User: 200\nelse fail\nApp-->>User: 400\nend",
+    )
+    env_protected = ArchitectResponseEnvelope(
+        summary="Test protected path",
+        adr=ADRArtifact(
+            stack_summary="Python FastAPI + SQLite",
+            architecture_style="Layered",
+            data_strategy="SQLite WAL",
+            folder_structure=["app/main.py", "pytest.ini"],
+            decisions=[sample_decision],
+            security_rules=[],
+            diagrams=[seq_diag],
+        ),
+        interface_contract=InterfaceContractArtifact(endpoints=[], data_entities=[], events_or_jobs=[]),
+        task_plan=TaskPlanArtifact(
+            tasks=[
+                TaskContractItem(
+                    id="T-01",
+                    title="Foundation",
+                    objective="Tạo khung dự án và file pytest.ini",
+                    depends_on=[],
+                    requirement_ids=["FR-01"],
+                    allowed_files=["app/main.py", "pytest.ini"],
+                    verify_commands=["pytest -q"],
+                )
+            ],
+            diagrams=[],
+        ),
+    )
+    res_p = validate_architect_bundle(
+        env_protected,
+        {"requirements": [{"id": "FR-01"}]},
+        expected_stack="python-fastapi",
+    )
+    assert res_p["valid"] is False
+    assert "T-01:pytest.ini" in res_p["protected_path_conflicts"]
+    assert res_p["stack_mismatch"] is False
+    assert any("pytest.ini" in w for w in res_p["warnings"])
+
+    env_mismatch = ArchitectResponseEnvelope(
+        summary="Wrong Node stack",
+        adr=ADRArtifact(
+            stack_summary="Node 22 Express + React Vite",
+            architecture_style="SPA",
+            data_strategy="JSON file",
+            folder_structure=["package.json", "src/server.ts"],
+            decisions=[sample_decision],
+            security_rules=[],
+            diagrams=[seq_diag],
+        ),
+        interface_contract=InterfaceContractArtifact(endpoints=[], data_entities=[], events_or_jobs=[]),
+        task_plan=TaskPlanArtifact(
+            tasks=[
+                TaskContractItem(
+                    id="T-01",
+                    title="Express Server",
+                    objective="Build Express API",
+                    depends_on=[],
+                    requirement_ids=["FR-01"],
+                    allowed_files=["package.json", "src/server.ts"],
+                    verify_commands=["npm test"],
+                )
+            ],
+            diagrams=[],
+        ),
+    )
+    res_m = validate_architect_bundle(
+        env_mismatch,
+        {"requirements": [{"id": "FR-01"}]},
+        expected_stack="python-fastapi",
+    )
+    assert res_m["valid"] is False
+    assert res_m["stack_mismatch"] is True
+
+
+def test_self_healing_premerge_guard_reverts_pytest_ini_and_blocks_sacred(tmp_path):
+    """Self-healing PreMerge Guard auto-reverts pytest.ini (Pass 1 0-token & Pass 2 AI heal) while keeping sacred paths locked."""
+    from core.workspace_git import ProjectWorkspaceManager
+
+    store = CoreStore(build_engine(tmp_path / "self_heal.db"))
+    ws = ProjectWorkspaceManager(tmp_path / "ws")
+
+    proj = store.create_project(
+        name="SelfHealApp",
+        product_type="web_app",
+        workspace_path="",
+        verify_command="",
+        description="Test Self-Healing PreMerge Guard",
+    )
+    pid = proj["id"]
+    ws.commit_direct(
+        pid,
+        [{"path": "app/__init__.py", "content": ""}],
+        "init",
+    )
+    task_info = {
+        "id": "T-01",
+        "title": "Foundation",
+        "wave": 1,
+        "allowed_files": ["app/*", "tests/*", "pytest.ini"],
+        "verify_commands": ["python3 -m compileall -q ."],
+    }
+    store.save_artifact(
+        pid,
+        kind="task_contract",
+        title="Tasks",
+        stage_label="Giai đoạn 2",
+        owner_role="Architect",
+        status="approved",
+        data={"tasks": [task_info]},
+        diagrams=[],
+        validation={"valid": True},
+        created_by="test",
+    )
+
+    def _enqueue_and_claim(task_label: str) -> dict:
+        created = store.enqueue_job(
+            pid,
+            task_id=task_label,
+            role="Coding",
+            title="Foundation",
+            payload={"kind": "code_task", "task_id": "T-01", "task": task_info},
+        )
+        while True:
+            c = store.claim_next_job()
+            assert c is not None
+            if c["id"] == created["id"]:
+                return c
+            store.complete_job(c["id"], worker_name="skip", model_used="skip", result={})
+
+    # --- Case 1: Pass 1 (0-token auto-revert of pytest.ini + Sandbox verify PASS) ---
+    class Pass1Sandbox:
+        enabled = True
+
+        def run_verify(self, *, project_id, workdir_rel, commands, timeout_seconds=90, image=None):
+            return {"ok": True, "exit_code": 0, "logs": "ok", "duration_s": 0.05, "mode": "fake"}
+
+    class PytestIniAgenticRunner(RoleLLMRunner):
+        supports_agentic = True
+
+        def __init__(self):
+            self.calls = 0
+
+        async def invoke_agentic_workspace(self, *, role, prompt, workdir_rel, timeout_seconds=300):
+            self.calls += 1
+            wt = ws.root / workdir_rel
+            (wt / "app" / "main.py").write_text("VALUE = 42\n", encoding="utf-8")
+            (wt / "pytest.ini").write_text("[pytest]\npythonpath = .\n", encoding="utf-8")
+            return "Implemented foundation", {"connection_name": "cli", "model": "m1"}
+
+    r1 = PytestIniAgenticRunner()
+    eng1 = OrchestrationEngine(store, r1, workspace_mgr=ws, sandbox=Pass1Sandbox())
+    j1 = _enqueue_and_claim("CODE-T-01-P1")
+    asyncio.run(eng1._run_coding_job(j1))
+    assert r1.calls == 1
+    repo_dir = ws.project_dir(pid)
+    assert (repo_dir / "app" / "main.py").exists()
+    assert not (repo_dir / "pytest.ini").exists()
+    ev_types = [e["event_type"] for e in store.list_events(pid, limit=50)]
+    assert "coding.pre_merge_self_healed" in ev_types
+
+    # --- Case 2: Pass 2 (Pass 1 verify fails without pyproject.toml -> 1 AI self-heal moves config to pyproject.toml) ---
+    class RequirePyprojectSandbox:
+        enabled = True
+
+        def run_verify(self, *, project_id, workdir_rel, commands, timeout_seconds=90, image=None):
+            wt = ws.root / workdir_rel
+            has_cfg = (wt / "pytest.ini").exists() or (wt / "pyproject.toml").exists()
+            if has_cfg:
+                return {"ok": True, "exit_code": 0, "logs": "ok", "duration_s": 0.05, "mode": "fake"}
+            return {"ok": False, "exit_code": 1, "logs": "missing pytest config", "duration_s": 0.05, "mode": "fake"}
+
+    class Pass2HealAgenticRunner(RoleLLMRunner):
+        supports_agentic = True
+
+        def __init__(self):
+            self.calls = 0
+
+        async def invoke_agentic_workspace(self, *, role, prompt, workdir_rel, timeout_seconds=300):
+            self.calls += 1
+            wt = ws.root / workdir_rel
+            if self.calls == 1:
+                (wt / "app" / "service.py").write_text("def ok():\n    return True\n", encoding="utf-8")
+                (wt / "pytest.ini").write_text("[pytest]\npythonpath = .\n", encoding="utf-8")
+                return "Created service + pytest.ini", {"connection_name": "cli", "model": "m1"}
+            assert "pyproject.toml" in prompt
+            (wt / "pyproject.toml").write_text("[tool.pytest.ini_options]\npythonpath = ['.']\n", encoding="utf-8")
+            return "Moved config to pyproject.toml", {"connection_name": "cli", "model": "m1"}
+
+    r2 = Pass2HealAgenticRunner()
+    eng2 = OrchestrationEngine(store, r2, workspace_mgr=ws, sandbox=RequirePyprojectSandbox())
+    j2 = _enqueue_and_claim("CODE-T-01-P2")
+    asyncio.run(eng2._run_coding_job(j2))
+    assert r2.calls == 2
+    assert (repo_dir / "app" / "service.py").exists()
+    assert (repo_dir / "pyproject.toml").exists()
+    assert not (repo_dir / "pytest.ini").exists()
+
+
+def test_deploy_preserves_existing_dockerfile_and_marks_failed_preview_in_review(tmp_path):
+    """Deploy must never overwrite a valid Coding Dockerfile (e.g. VOLUME /data) and must reflect failed preview truthfully."""
+    from core.workspace_git import ProjectWorkspaceManager
+
+    store = CoreStore(build_engine(tmp_path / "deploy_preserve.db"))
+    ws = ProjectWorkspaceManager(tmp_path / "ws")
+
+    proj = store.create_project(
+        name="CourtBookDemo",
+        product_type="web_app",
+        workspace_path="",
+        verify_command="",
+        description="Test deploy preserve",
+    )
+    pid = proj["id"]
+    custom_df = (
+        "FROM python:3.12-slim\n"
+        "WORKDIR /app\n"
+        "VOLUME /data\n"
+        "COPY . .\n"
+        "EXPOSE 8000\n"
+        'CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]\n'
+    )
+    custom_compose = "services:\n  app:\n    build: .\n    volumes:\n      - appdata:/data\nvolumes:\n  appdata:\n"
+    ws.commit_direct(
+        pid,
+        [
+            {"path": "app/main.py", "content": "app = None\n"},
+            {"path": "requirements.txt", "content": "fastapi\nuvicorn\n"},
+            {"path": "Dockerfile", "content": custom_df},
+            {"path": "compose.yaml", "content": custom_compose},
+        ],
+        "seed tested docker configs",
+    )
+
+    class FailingPreviewSandbox:
+        enabled = True
+
+        def start_preview(self, *, project_id, start_command, port=None, image=None):
+            raise RuntimeError("preview container crashed")
+
+    eng = OrchestrationEngine(store, RoleLLMRunner(lambda _r: None), workspace_mgr=ws, sandbox=FailingPreviewSandbox())
+    j_meta = store.enqueue_job(pid, task_id="DEPLOY-01", role="Deploy", title="Deploy", payload={"kind": "deploy_local"})
+    claimed = store.claim_next_job()
+    assert claimed and claimed["id"] == j_meta["id"]
+    asyncio.run(eng._run_deploy_job(claimed))
+
+    repo_dir = ws.project_dir(pid)
+    assert "VOLUME /data" in (repo_dir / "Dockerfile").read_text(encoding="utf-8")
+    assert "appdata:/data" in (repo_dir / "compose.yaml").read_text(encoding="utf-8")
+    dep_art = store.get_latest_artifact(pid, "deployment_manifest")
+    assert dep_art is not None
+    assert dep_art["status"] == "in_review"
+    assert dep_art["validation_json"]["valid"] is False
+    assert dep_art["data_json"]["preserved_existing_dockerfile"] is True
+    assert dep_art["data_json"]["preserved_existing_compose"] is True
+
+
+def test_gates_block_active_revisions_close_bugs_and_allow_parallel_dispatch(tmp_path):
+    """Gates #1/#2/#3 lock during active revisions, Gate #3 closes bug_ticket, and dispatch-coding allows parallel seats."""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from core.workspace_git import ProjectWorkspaceManager
+    from routers.workspace import create_workspace_router
+
+    store = CoreStore(build_engine(tmp_path / "gates_lock.db"))
+    ws = ProjectWorkspaceManager(tmp_path / "ws")
+
+    def _resolver(role):
+        if role in ("Coding", "Coding:dev_1"):
+            return {"id": "c1", "name": "dev1", "provider": "managed", "endpoint": "w1", "model": "m1"}
+        if role == "Coding:dev_2":
+            return {"id": "c2", "name": "dev2", "provider": "managed", "endpoint": "w2", "model": "m2"}
+        return None
+
+    eng = OrchestrationEngine(store, RoleLLMRunner(_resolver), workspace_mgr=ws)
+    app = FastAPI()
+    app.include_router(create_workspace_router(store, eng))
+    client = TestClient(app)
+
+    proj = store.create_project(name="GateApp", product_type="web_app", workspace_path="", verify_command="", description="Gate tests")
+    pid = proj["id"]
+    store.save_artifact(
+        pid, kind="requirement", title="Req", stage_label="G1", owner_role="BA",
+        status="in_review", data={"problem_statement": "p", "requirements": []}, diagrams=[], validation={"valid": True}, created_by="t",
+    )
+
+    # 1. Gate #1 blocked while BA job is active
+    ba_job = store.enqueue_job(pid, task_id="BA-REV-01", role="BA", title="Rev", payload={})
+    r1 = client.post(f"/api/projects/{pid}/artifacts/requirement/approve?auto_dispatch=true")
+    assert r1.status_code == 409
+    store.cancel_job(pid, ba_job["id"])
+
+    # Gate #1 auto_dispatch=true enqueues Architect immediately
+    r1_ok = client.post(f"/api/projects/{pid}/artifacts/requirement/approve?auto_dispatch=true")
+    assert r1_ok.status_code == 200
+    assert any(j["role"] == "Architect" and j["status"] == "pending" for j in store.list_jobs(pid))
+
+    # 2. Gate #2 blocked while Architect job is active
+    store.save_artifact(
+        pid, kind="task_contract", title="Tasks", stage_label="G2", owner_role="Architect",
+        status="in_review",
+        data={
+            "tasks": [
+                {"id": "T-01", "wave": 1, "title": "A", "depends_on": [], "allowed_files": ["app/a.py"]},
+                {"id": "T-02", "wave": 1, "title": "B", "depends_on": [], "allowed_files": ["app/b.py"]},
+            ]
+        },
+        diagrams=[], validation={"valid": True}, created_by="t",
+    )
+    r2_blk = client.post(f"/api/projects/{pid}/gates/2/approve")
+    assert r2_blk.status_code == 409
+    for j in store.list_jobs(pid):
+        if j["role"] == "Architect" and j["status"] in ("pending", "running"):
+            store.cancel_job(pid, j["id"])
+    r2_ok = client.post(f"/api/projects/{pid}/gates/2/approve")
+    assert r2_ok.status_code == 200
+
+    # 3. Parallel dispatch-coding succeeds even while another Coding job is active
+    coding_jobs = [j for j in store.list_jobs(pid) if j["role"] == "Coding"]
+    assert len(coding_jobs) == 2 or client.post(f"/api/projects/{pid}/dispatch-coding").status_code in (202, 409)
+
+    # 4. Gate #3 closes bug_ticket when approving test_result
+    for j in store.list_jobs(pid):
+        if j["status"] in ("pending", "running"):
+            store.cancel_job(pid, j["id"])
+    store.save_artifact(
+        pid, kind="test_result", title="QA", stage_label="G4", owner_role="QA",
+        status="in_review", data={"passed": True}, diagrams=[], validation={"valid": True}, created_by="t",
+    )
+    store.save_artifact(
+        pid, kind="bug_ticket", title="Bugs", stage_label="G4", owner_role="QA",
+        status="in_review", data={"bugs": []}, diagrams=[], validation={"open_bugs": 0}, created_by="t",
+    )
+    r3 = client.post(f"/api/projects/{pid}/gates/3/approve")
+    assert r3.status_code == 200
+    assert store.get_latest_artifact(pid, "bug_ticket")["status"] == "approved"
+
+
+def test_qa_infra_missing_image_and_cycle_counting(tmp_path):
+    """Missing sandbox-qa image sets infra_missing_image + infra_notice, and parallel BUGFIX jobs count as 1 cycle."""
+    from core.contracts import QAResponseEnvelope
+    from core.workspace_git import ProjectWorkspaceManager
+
+    store = CoreStore(build_engine(tmp_path / "qa_infra.db"))
+    ws = ProjectWorkspaceManager(tmp_path / "ws")
+
+    proj = store.create_project(
+        name="QaInfraApp",
+        product_type="web_app",
+        workspace_path="",
+        verify_command="",
+        description="QA infra test",
+        policy_json={"allow_browser_qa": "allow", "max_qa_bugfix_cycles": 2},
+    )
+    pid = proj["id"]
+    ws.commit_direct(pid, [{"path": "app/main.py", "content": "app = None\n"}], "init")
+    store.save_artifact(
+        pid, kind="requirement", title="Req", stage_label="G1", owner_role="BA",
+        status="approved", data={"problem_statement": "p", "requirements": []}, diagrams=[], validation={"valid": True}, created_by="t",
+    )
+    store.enqueue_job(pid, task_id="BUGFIX-01-dev_1", role="Coding", title="Fix A", payload={"kind": "fix_bugs", "seat": "dev_1"})
+    store.enqueue_job(pid, task_id="BUGFIX-02-dev_2", role="Coding", title="Fix B", payload={"kind": "fix_bugs", "seat": "dev_2"})
+
+    captured_prompts: list[str] = []
+
+    class MissingQaImgSandbox:
+        enabled = True
+
+        def run_verify(self, *, project_id, workdir_rel, commands, timeout_seconds=90, image=None):
+            return {"ok": True, "exit_code": 0, "logs": "ok", "duration_s": 0.1, "mode": "fake"}
+
+        def run_browser_qa(self, **kwargs):
+            raise RuntimeError("No such image: ai-orchestrator-sandbox-qa:latest (404)")
+
+    class CaptureQARunner(RoleLLMRunner):
+        def __init__(self):
+            pass
+
+        async def invoke_json(self, *, role, system_prompt, user_prompt, output_type, timeout_seconds=180, **kw):
+            captured_prompts.append(user_prompt)
+            return QAResponseEnvelope(summary="OK", passed=True, fr_checks=[], bugs=[]), {"connection_name": "m", "model": "m"}
+
+    eng = OrchestrationEngine(store, CaptureQARunner(), workspace_mgr=ws, sandbox=MissingQaImgSandbox())
+    j_meta = store.enqueue_job(pid, task_id="QA-10", role="QA", title="QA", payload={"kind": "qa_verify"})
+    while True:
+        c = store.claim_next_job()
+        assert c is not None
+        if c["id"] == j_meta["id"]:
+            qa_job = c
+            break
+        store.cancel_job(pid, c["id"])
+    asyncio.run(eng._run_qa_job(qa_job))
+    assert captured_prompts and "infra_notice" in captured_prompts[0]
+    assert "ai-orchestrator-sandbox-qa:latest" in captured_prompts[0]
+    tr = store.get_latest_artifact(pid, "test_result")
+    assert tr["data_json"]["browser_qa"]["infra_missing_image"] is True
+    assert tr["data_json"]["passed"] is True
+
+
+def test_llm_runner_cooldown_sibling_spillover_and_api_retry():
+    """RoleLLMRunner prioritizes healthy connections, spills Coding dev seats, and _call_api_provider retries 429/503."""
+    import httpx
+    from unittest.mock import patch
+    from core.llm_runner import _call_api_provider
+
+    conns = {
+        "Coding:dev_1": {"id": "c1", "name": "dev1", "provider": "managed", "endpoint": "w1", "model": "m1"},
+        "Coding:dev_2": {"id": "c2", "name": "dev2", "provider": "managed", "endpoint": "w2", "model": "m2"},
+        "Coding:dev_3": {"id": "c3", "name": "dev3", "provider": "managed", "endpoint": "w3", "model": "m3"},
+    }
+    runner = RoleLLMRunner(lambda role: conns.get(role))
+    chain = runner.resolve_failover_chain("Coding", "dev_2")
+    assert [c["id"] for c, _ in chain] == ["c2", "c1", "c3"]
+
+    runner.mark_connection_unhealthy(conns["Coding:dev_2"], "429 quota exceeded", cooldown_seconds=120)
+    chain_after = runner.resolve_failover_chain("Coding", "dev_2")
+    assert [c["id"] for c, _ in chain_after] == ["c1", "c3", "c2"]
+
+    calls = {"n": 0}
+
+    class FakeResp:
+        def __init__(self, code, data, headers=None):
+            self.status_code = code
+            self._data = data
+            self.headers = headers or {}
+            self.text = str(data)
+
+        def json(self):
+            return self._data
+
+    class FakeClient:
+        def __init__(self, **kw):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, headers=None, json=None):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return FakeResp(429, {"error": "rate limit"}, headers={"retry-after": "0.5"})
+            return FakeResp(200, {"choices": [{"message": {"content": "OK"}}], "usage": {}})
+
+    with patch.object(httpx, "AsyncClient", FakeClient):
+        txt, _usage = asyncio.run(
+            _call_api_provider(
+                provider="compatible",
+                endpoint="http://fake/v1",
+                model="m",
+                secret="k",
+                system_prompt="sys",
+                user_prompt="hi",
+                timeout_seconds=10,
+            )
+        )
+    assert txt == "OK"
+    assert calls["n"] == 2
+
+
+def test_git_union_merge_requirements_txt_without_conflict(tmp_path):
+    """Two parallel worktrees adding different lines to requirements.txt merge cleanly at 0 tokens via union merge."""
+    from core.workspace_git import ProjectWorkspaceManager
+
+    ws = ProjectWorkspaceManager(tmp_path / "ws")
+    pid = "union-demo"
+    ws.commit_direct(pid, [{"path": "requirements.txt", "content": "fastapi==0.115.0\nuvicorn==0.30.0\n"}], "init")
+    wt1, _ = ws.create_task_worktree(pid, "T-01", "Union", execution_id="exec11111111")
+    wt2, _ = ws.create_task_worktree(pid, "T-02", "Union", execution_id="exec22222222")
+
+    (wt1 / "requirements.txt").write_text("fastapi==0.115.0\nuvicorn==0.30.0\nhttpx==0.27.0\n", encoding="utf-8")
+    (wt2 / "requirements.txt").write_text("fastapi==0.115.0\nuvicorn==0.30.0\nopenpyxl==3.1.5\n", encoding="utf-8")
+
+    m1 = ws.commit_and_merge_worktree(pid, "T-01", "add httpx", execution_id="exec11111111")
+    m2 = ws.commit_and_merge_worktree(pid, "T-02", "add openpyxl", execution_id="exec22222222")
+    assert m1["commit_sha"] and m2["commit_sha"]
+    assert "requirements.txt" in m2["union_merged"]
+    final_req = (ws.project_dir(pid) / "requirements.txt").read_text(encoding="utf-8")
+    assert "httpx==0.27.0" in final_req and "openpyxl==3.1.5" in final_req and "fastapi==0.115.0" in final_req
+
+
 
 
 

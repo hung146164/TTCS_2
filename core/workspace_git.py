@@ -1,6 +1,7 @@
 """Isolated per-project Git workspace, Task Worktree manager, Scope Guard, and ZIP exporter."""
 from __future__ import annotations
 
+import difflib
 import fnmatch
 import hashlib
 import io
@@ -10,8 +11,18 @@ import re
 import shutil
 import subprocess
 import zipfile
+from collections import deque
 from pathlib import Path, PurePosixPath
 from typing import Any
+
+BINARY_PREVIEW_EXTS = {
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".bmp",
+    ".pdf", ".zip", ".tar", ".gz", ".7z", ".apk", ".aab",
+    ".sqlite", ".sqlite3", ".db", ".wal", ".shm",
+    ".woff", ".woff2", ".ttf", ".otf", ".eot",
+    ".pyc", ".pyo", ".so", ".dll", ".dylib", ".exe", ".bin", ".class", ".jar",
+}
+MAX_PREVIEW_BYTES = 160_000
 
 SKIP_DIRS = {
     ".git", ".worktrees", "__pycache__", ".pytest_cache", "node_modules", ".venv", "venv",
@@ -446,6 +457,40 @@ class ProjectWorkspaceManager:
         return sorted(changed)
 
     @staticmethod
+    def revert_paths_to_base(worktree_dir: Path, base_sha: str, rel_paths: list[str]) -> dict[str, list[str]]:
+        """Restore tracked files to `base_sha` or delete newly-created files inside `worktree_dir`."""
+        restored: list[str] = []
+        removed: list[str] = []
+        seen: set[str] = set()
+        for raw in rel_paths or []:
+            try:
+                rel = normalize_rel_path(raw)
+            except ValueError:
+                continue
+            if rel in seen:
+                continue
+            seen.add(rel)
+            existed_in_base = False
+            if base_sha:
+                probe = _run_git(worktree_dir, ["cat-file", "-e", f"{base_sha}:{rel}"], check=False)
+                existed_in_base = probe.returncode == 0
+            if existed_in_base:
+                _run_git(worktree_dir, ["checkout", base_sha, "--", rel], check=False)
+                restored.append(rel)
+            else:
+                _run_git(worktree_dir, ["rm", "-f", "--ignore-unmatch", "--", rel], check=False)
+                target = worktree_dir / rel
+                if target.is_dir():
+                    shutil.rmtree(target, ignore_errors=True)
+                elif target.exists() or target.is_symlink():
+                    try:
+                        target.unlink()
+                    except OSError:
+                        pass
+                removed.append(rel)
+        return {"restored": restored, "removed": removed}
+
+    @staticmethod
     def get_diff_text_since(worktree_dir: Path, base_sha: str, *, max_chars: int = 28000) -> tuple[str, int]:
         """Return a prioritized unified diff of app source changes since `base_sha` plus changed app-code line count.
 
@@ -573,6 +618,21 @@ class ProjectWorkspaceManager:
                     total_asserts += len(re.findall(r"\b(?:assert|expect)\b", txt))
         return {"test_funcs": total_funcs, "asserts": total_asserts}
 
+    @staticmethod
+    def union_merge_list_file(base_text: str, ours_text: str, theirs_text: str) -> str:
+        """0-token order-preserving union merge for append-mostly list files (requirements.txt, .gitignore)."""
+        seen: set[str] = set()
+        merged: list[str] = []
+        for block in (ours_text, theirs_text, base_text):
+            for raw_line in (block or "").splitlines():
+                stripped = raw_line.strip()
+                if not stripped:
+                    continue
+                if stripped not in seen:
+                    seen.add(stripped)
+                    merged.append(raw_line.rstrip())
+        return ("\n".join(merged) + "\n") if merged else ""
+
     def commit_and_merge_worktree(
         self,
         project_id: str,
@@ -604,6 +664,7 @@ class ProjectWorkspaceManager:
         main_before = _run_git(repo, ["rev-parse", "main"], check=False).stdout.strip()
         main_advanced = bool(base_sha and main_before and main_before != base_sha)
 
+        union_merged_files: list[str] = []
         if has_commits:
             _run_git(repo, ["checkout", "main"])
             merge = _run_git(
@@ -612,11 +673,32 @@ class ProjectWorkspaceManager:
                 check=False,
             )
             if merge.returncode != 0:
-                conflict_detail = (merge.stdout or merge.stderr or "").strip()[:500]
-                _run_git(repo, ["merge", "--abort"], check=False)
-                raise RuntimeError(
-                    f"Merge conflict khi tích hợp nhánh `{branch}` vào `main` (đã hủy merge an toàn, không dùng `-X theirs`): {conflict_detail}"
-                )
+                unmerged = [
+                    ln.strip()
+                    for ln in (_run_git(repo, ["diff", "--name-only", "--diff-filter=U"], check=False).stdout or "").splitlines()
+                    if ln.strip()
+                ]
+                auto_list_files = {"requirements.txt", ".gitignore"}
+                if unmerged and all(Path(f).name in auto_list_files and "/" not in f for f in unmerged):
+                    for rel_f in unmerged:
+                        base_t = _run_git(repo, ["show", f":1:{rel_f}"], check=False).stdout or ""
+                        ours_t = _run_git(repo, ["show", f":2:{rel_f}"], check=False).stdout or ""
+                        theirs_t = _run_git(repo, ["show", f":3:{rel_f}"], check=False).stdout or ""
+                        resolved_t = self.union_merge_list_file(base_t, ours_t, theirs_t)
+                        (repo / rel_f).write_text(resolved_t, encoding="utf-8")
+                        _run_git(repo, ["add", rel_f], check=False)
+                        union_merged_files.append(rel_f)
+                    fin = _run_git(repo, ["commit", "--no-edit"], check=False)
+                    if fin.returncode != 0:
+                        _run_git(repo, ["merge", "--abort"], check=False)
+                        raise RuntimeError(f"Union merge commit thất bại cho `{branch}`: {(fin.stderr or fin.stdout)[:400]}")
+                else:
+                    conflict_detail = (merge.stdout or merge.stderr or "").strip()[:500]
+                    _run_git(repo, ["merge", "--abort"], check=False)
+                    raise RuntimeError(
+                        f"Merge conflict khi tích hợp nhánh `{branch}` vào `main` "
+                        f"(files={', '.join(unmerged) or 'unknown'}; đã hủy merge an toàn): {conflict_detail}"
+                    )
 
         # Preserve verified Flutter Web build artifact (`build/web`) into repo root when main didn't diverge,
         # so QA Playwright & Local Preview can reuse it immediately without rebuilding for 120s!
@@ -642,6 +724,7 @@ class ProjectWorkspaceManager:
             "head_sha": head_sha,
             "main_advanced": main_advanced,
             "synced_web_build": synced_web_build,
+            "union_merged": union_merged_files,
             "changed_files": changed_files,
             "diff_text": diff_text,
             "file_tree": self.list_files(project_id),
@@ -690,6 +773,289 @@ class ProjectWorkspaceManager:
         if not str(target).startswith(str(repo.resolve())) or not target.is_file():
             raise FileNotFoundError(f"Không tìm thấy file: {norm}")
         return target.read_text(encoding="utf-8", errors="replace")
+
+    def read_file_preview(
+        self,
+        project_id: str,
+        rel_path: str,
+        *,
+        offset: int = 1,
+        limit: int = 400,
+        prefer_worktree: bool = True,
+        if_mtime: float | None = None,
+        mode: str = "content",
+    ) -> dict[str, Any]:
+        """Worktree-aware, binary-safe, windowed file preview & diff (O(1) memory for tail mode)."""
+        repo = self.project_dir(project_id).resolve()
+        raw_clean = str(rel_path or "").strip().replace("\\", "/")
+        if raw_clean.startswith("./"):
+            raw_clean = raw_clean[2:]
+        norm = normalize_rel_path(raw_clean)
+        eff_mode = "diff" if str(mode or "").lower() == "diff" else "content"
+
+        def _safe_file(root: Path, rel: str) -> Path | None:
+            cand = (root / rel).resolve()
+            root_s = str(root.resolve())
+            if (str(cand) == root_s or str(cand).startswith(root_s + os.sep)) and cand.is_file():
+                return cand
+            return None
+
+        def _find_by_suffix(root: Path, needle: str) -> tuple[str, Path] | None:
+            if not root.is_dir():
+                return None
+            base = needle.split("/")[-1]
+            suffix = "/" + needle
+            best_rel = ""
+            best_path: Path | None = None
+            best_mtime = -1.0
+            for p in root.rglob(base):
+                if not p.is_file():
+                    continue
+                try:
+                    rel_parts = p.relative_to(root).parts
+                except ValueError:
+                    continue
+                if any(part in SKIP_DIRS for part in rel_parts):
+                    continue
+                rel_posix = "/".join(rel_parts)
+                if rel_posix == needle or rel_posix.endswith(suffix) or (base == needle and len(rel_parts) <= 6):
+                    try:
+                        mt = p.stat().st_mtime
+                    except OSError:
+                        continue
+                    score = 1_000_000.0 if rel_posix.endswith(suffix) else 0.0
+                    if score + mt > best_mtime:
+                        best_mtime = score + mt
+                        best_rel = rel_posix
+                        best_path = p
+            return (best_rel, best_path) if best_path else None
+
+        main_path = _safe_file(repo, norm)
+        resolved_rel = norm
+        wt_candidates: list[tuple[float, str, Path, Path, str]] = []
+        wt_root = repo / ".worktrees"
+        if wt_root.is_dir():
+            for wt_dir in wt_root.iterdir():
+                if not wt_dir.is_dir():
+                    continue
+                wp = _safe_file(wt_dir, norm)
+                if wp is not None:
+                    try:
+                        mt = wp.stat().st_mtime
+                    except OSError:
+                        continue
+                    wt_label = re.sub(r"__[0-9a-f]{6,}$", "", wt_dir.name)
+                    wt_candidates.append((mt, wt_label, wt_dir, wp, norm))
+
+        # Suffix/basename fallback if exact path not found in main or worktrees
+        if main_path is None and not wt_candidates:
+            m_fb = _find_by_suffix(repo, norm)
+            if m_fb is not None:
+                resolved_rel, main_path = m_fb
+            if wt_root.is_dir():
+                for wt_dir in wt_root.iterdir():
+                    if not wt_dir.is_dir():
+                        continue
+                    w_fb = _find_by_suffix(wt_dir, norm)
+                    if w_fb is not None:
+                        w_rel, wp = w_fb
+                        try:
+                            mt = wp.stat().st_mtime
+                        except OSError:
+                            continue
+                        wt_label = re.sub(r"__[0-9a-f]{6,}$", "", wt_dir.name)
+                        wt_candidates.append((mt, wt_label, wt_dir, wp, w_rel))
+
+        wt_candidates.sort(key=lambda item: item[0], reverse=True)
+        chosen: Path | None = main_path
+        chosen_root: Path = repo
+        source = "main"
+        if wt_candidates:
+            wt_mt, wt_label, wt_dir, wp, w_rel = wt_candidates[0]
+            main_mt = main_path.stat().st_mtime if main_path else -1.0
+            if main_path is None or (prefer_worktree and wt_mt > main_mt + 0.001):
+                chosen = wp
+                chosen_root = wt_dir
+                resolved_rel = w_rel
+                source = f"worktree:{wt_label}"
+
+        if chosen is None:
+            raise FileNotFoundError(f"Không tìm thấy file: {norm}")
+
+        stat = chosen.stat()
+        mtime = round(float(stat.st_mtime), 3)
+        size_bytes = int(stat.st_size)
+        exists_in_main = main_path is not None
+
+        if if_mtime is not None and eff_mode == "content":
+            try:
+                if abs(mtime - float(if_mtime)) < 0.002:
+                    return {
+                        "unchanged": True,
+                        "path": resolved_rel,
+                        "source": source,
+                        "mtime": mtime,
+                        "size_bytes": size_bytes,
+                    }
+            except (TypeError, ValueError):
+                pass
+
+        # Binary check
+        is_binary = chosen.suffix.lower() in BINARY_PREVIEW_EXTS
+        if not is_binary and size_bytes > 0:
+            try:
+                with chosen.open("rb") as fb:
+                    is_binary = b"\x00" in fb.read(2048)
+            except OSError:
+                is_binary = False
+        if is_binary:
+            return {
+                "path": resolved_rel,
+                "source": source,
+                "mode": eff_mode,
+                "is_binary": True,
+                "content": "",
+                "total_lines": 0,
+                "start_line": 1,
+                "end_line": 0,
+                "has_more": False,
+                "truncated_bytes": False,
+                "size_bytes": size_bytes,
+                "mtime": mtime,
+                "exists_in_main": exists_in_main,
+                "has_diff": False,
+                "unchanged": False,
+            }
+
+        has_diff = False
+        if source.startswith("worktree:"):
+            if main_path is None:
+                has_diff = True
+            else:
+                try:
+                    m_stat = main_path.stat()
+                    if m_stat.st_size != size_bytes:
+                        has_diff = True
+                    else:
+                        has_diff = main_path.read_bytes() != chosen.read_bytes()
+                except OSError:
+                    has_diff = True
+
+        if eff_mode == "diff":
+            diff_text = ""
+            if (chosen_root / ".git").exists():
+                try:
+                    proc = _run_git(chosen_root, ["diff", "--no-color", "--", resolved_rel], check=False)
+                    if proc.returncode == 0 and proc.stdout.strip():
+                        diff_text = proc.stdout
+                except Exception:
+                    diff_text = ""
+            if not diff_text and source.startswith("worktree:"):
+                try:
+                    old_lines = (
+                        main_path.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
+                        if main_path is not None
+                        else []
+                    )
+                    new_lines = chosen.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
+                    from_name = f"main/{resolved_rel}" if main_path is not None else "/dev/null"
+                    diff_text = "".join(
+                        difflib.unified_diff(old_lines, new_lines, fromfile=from_name, tofile=f"{source}/{resolved_rel}")
+                    )
+                except OSError:
+                    diff_text = ""
+            truncated = len(diff_text) > MAX_PREVIEW_BYTES
+            if truncated:
+                diff_text = diff_text[:MAX_PREVIEW_BYTES] + "\n… [Diff đã cắt gọn ở 160 KB]"
+            d_lines = diff_text.splitlines() if diff_text else []
+            return {
+                "path": resolved_rel,
+                "source": source,
+                "mode": "diff",
+                "content": diff_text,
+                "start_line": 1,
+                "end_line": len(d_lines),
+                "total_lines": len(d_lines),
+                "has_more": False,
+                "truncated_bytes": truncated,
+                "size_bytes": size_bytes,
+                "mtime": mtime,
+                "is_binary": False,
+                "exists_in_main": exists_in_main,
+                "has_diff": has_diff,
+                "unchanged": False,
+            }
+
+        eff_limit = max(50, min(1200, int(limit or 400)))
+        eff_offset = int(offset if offset is not None else 1)
+        hit_byte_cap = False
+        collected: list[str] = []
+        actual_start = 1
+        actual_end = 0
+        total_lines = 0
+
+        if eff_offset == -1:
+            tail_buf: deque[tuple[int, str]] = deque(maxlen=eff_limit)
+            with chosen.open("r", encoding="utf-8", errors="replace") as fh:
+                for line_no, line in enumerate(fh, start=1):
+                    total_lines = line_no
+                    tail_buf.append((line_no, line))
+            if tail_buf:
+                actual_start = tail_buf[0][0]
+                used_b = 0
+                for line_no, line in tail_buf:
+                    lb = len(line.encode("utf-8", errors="replace"))
+                    if used_b + lb > MAX_PREVIEW_BYTES and collected:
+                        hit_byte_cap = True
+                        break
+                    collected.append(line)
+                    used_b += lb
+                    actual_end = line_no
+            else:
+                actual_start = 1
+                actual_end = 0
+        else:
+            start_at = max(1, eff_offset)
+            end_at = start_at + eff_limit - 1
+            used_b = 0
+            actual_start = start_at
+            with chosen.open("r", encoding="utf-8", errors="replace") as fh:
+                for line_no, line in enumerate(fh, start=1):
+                    total_lines = line_no
+                    if line_no < start_at:
+                        continue
+                    if line_no <= end_at and not hit_byte_cap:
+                        lb = len(line.encode("utf-8", errors="replace"))
+                        if used_b + lb > MAX_PREVIEW_BYTES and collected:
+                            hit_byte_cap = True
+                            continue
+                        collected.append(line)
+                        used_b += lb
+                        actual_end = line_no
+            if total_lines == 0:
+                actual_start = 1
+                actual_end = 0
+            elif actual_end == 0 and start_at > total_lines:
+                actual_start = total_lines
+                actual_end = total_lines
+
+        return {
+            "path": resolved_rel,
+            "content": "".join(collected),
+            "source": source,
+            "mode": "content",
+            "start_line": actual_start,
+            "end_line": actual_end,
+            "total_lines": total_lines,
+            "has_more": actual_end < total_lines,
+            "truncated_bytes": hit_byte_cap,
+            "size_bytes": size_bytes,
+            "mtime": mtime,
+            "is_binary": False,
+            "exists_in_main": exists_in_main,
+            "has_diff": has_diff,
+            "unchanged": False,
+        }
 
     def get_repo_snapshot(self, project_id: str, *, max_total_chars: int = 26000) -> dict[str, Any]:
         files = self.list_files(project_id)

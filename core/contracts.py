@@ -14,6 +14,7 @@ from .diagram_standards import (
     evaluate_diagram_quality,
     sanitize_mermaid,
 )
+from .harness_gates import DEFAULT_PROTECTED_PATHS, find_protected_path_conflicts
 
 
 class MermaidDiagram(BaseModel):
@@ -478,12 +479,16 @@ def build_wave_dag_mermaid(tasks: list[TaskContractItem], waves: list[list[str]]
 def validate_architect_bundle(
     envelope: ArchitectResponseEnvelope,
     requirement_data: dict[str, Any] | None,
+    *,
+    expected_stack: str | None = None,
 ) -> dict[str, Any]:
-    """Validate DAG, serialize file collisions, check FR coverage, and enforce Diagram Standards."""
+    """Validate DAG, serialize file collisions, check FR coverage, protected paths, stack lock, and Diagram Standards."""
     errors: list[str] = []
     warnings: list[str] = []
     diagram_quality_issues: list[str] = []
     waves: list[list[str]] = []
+    protected_path_conflicts: list[str] = []
+    stack_mismatch = False
 
     try:
         waves, wave_warnings = _compute_waves(envelope.task_plan.tasks)
@@ -496,6 +501,47 @@ def validate_architect_bundle(
             norm = raw_path.replace("\\", "/").strip()
             if norm.startswith("/") or ".." in norm.split("/"):
                 errors.append(f"{task.id}: đường dẫn không an toàn ({raw_path})")
+        for hit in find_protected_path_conflicts(task.allowed_files, DEFAULT_PROTECTED_PATHS):
+            protected_path_conflicts.append(f"{task.id}:{hit}")
+            errors.append(
+                f"{task.id}: allowed_files chứa tệp bị PreMergeGate khóa cứng ({hit}) "
+                "— KHÔNG được giao Coding tạo/sửa; nếu cần cấu hình pytest hãy dùng pyproject.toml hoặc cờ CLI"
+            )
+        if "pytest.ini" in (task.objective or "").lower():
+            warnings.append(
+                f"{task.id}: objective nhắc tới pytest.ini (thuộc protected_paths) — nên chuyển sang pyproject.toml"
+            )
+
+    if expected_stack:
+        exp = str(expected_stack).strip().lower()
+        corpus_parts: list[str] = [
+            envelope.adr.stack_summary or "",
+            *(envelope.adr.folder_structure or []),
+        ]
+        for task in envelope.task_plan.tasks:
+            corpus_parts.extend(task.allowed_files or [])
+            corpus_parts.extend(task.verify_commands or [])
+        corpus = " ".join(corpus_parts).lower()
+        has_py = any(tok in corpus for tok in (".py", "fastapi", "uvicorn", "pytest", "requirements.txt", "python"))
+        has_node = any(
+            tok in corpus for tok in ("package.json", ".tsx", ".jsx", ".ts", "express", "nestjs", "next.js", "vite", "npm ", "node ")
+        )
+        has_flutter = any(tok in corpus for tok in ("pubspec.yaml", ".dart", "lib/", "flutter"))
+        if exp == "python-fastapi" and (not has_py) and has_node:
+            stack_mismatch = True
+            errors.append(
+                "Thiết kế lệch stack: dự án đã khóa `python-fastapi` nhưng Architect lại thiết kế Node/JS mà không có mã nguồn Python FastAPI"
+            )
+        elif exp == "node-react-vite" and (not has_node) and has_py:
+            stack_mismatch = True
+            errors.append(
+                "Thiết kế lệch stack: dự án đã khóa `node-react-vite` nhưng Architect lại thiết kế Python thay vì Node/JS/TS"
+            )
+        elif exp == "flutter-mobile" and (not has_flutter):
+            stack_mismatch = True
+            errors.append(
+                "Thiết kế lệch stack: dự án đã khóa `flutter-mobile` nhưng thiết kế không có cấu trúc Flutter/Dart"
+            )
 
     expected_frs = {r.get("id") for r in (requirement_data or {}).get("requirements", []) if r.get("id")}
     covered_frs = {fr for t in envelope.task_plan.tasks for fr in t.requirement_ids}
@@ -534,6 +580,8 @@ def validate_architect_bundle(
         "fr_coverage_percent": coverage_pct,
         "uncovered_frs": uncovered_frs,
         "diagram_count": valid_diagrams,
+        "protected_path_conflicts": protected_path_conflicts,
+        "stack_mismatch": stack_mismatch,
     }
 
 

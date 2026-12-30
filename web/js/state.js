@@ -452,9 +452,201 @@ function formatMessageHtml(text) {
 window.renderMarkdown = renderMarkdown;
 window.formatInlineMd = formatInlineMd;
 
+const fpState = {
+  projectId: '',
+  path: '',
+  mode: 'content',
+  offset: 1,
+  limit: 400,
+  startLine: 1,
+  endLine: 0,
+  totalLines: 0,
+  mtime: null,
+  source: '',
+  content: '',
+  hasMore: false,
+  hasDiff: false,
+  linesHint: '',
+  timer: null,
+};
+
+function stopFilePreviewAuto() {
+  if (fpState.timer) {
+    clearInterval(fpState.timer);
+    fpState.timer = null;
+  }
+}
+
+function fmtBytesKb(bytes) {
+  const b = Number(bytes || 0);
+  if (b < 1024) return `${b} B`;
+  if (b < 1024 * 1024) return `${(b / 1024).toFixed(1)} KB`;
+  return `${(b / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function buildGutterText(startLine, endLine) {
+  if (!endLine || endLine < startLine) return '';
+  const count = endLine - startLine + 1;
+  const nums = new Array(count);
+  for (let i = 0; i < count; i += 1) nums[i] = String(startLine + i);
+  return nums.join('\n');
+}
+
+function parseLinesHintOffset(linesHint) {
+  const m = String(linesHint || '').match(/(\d+)/);
+  if (!m) return 1;
+  const n = Number(m[1]);
+  return Number.isFinite(n) && n > 1 ? Math.max(1, n - 15) : 1;
+}
+
+function syncFilePreviewControls() {
+  const badge = $('#filePreviewSourceBadge');
+  const btnContent = $('#filePreviewModeContent');
+  const btnDiff = $('#filePreviewModeDiff');
+  const autoWrap = $('#filePreviewAutoWrap');
+  const pager = $('#filePreviewPager');
+  const pagerInfo = $('#filePreviewPagerInfo');
+  const moreBtn = $('#filePreviewMoreBtn');
+  const tailBtn = $('#filePreviewTailBtn');
+  const isWt = String(fpState.source || '').startsWith('worktree:');
+
+  if (badge) {
+    if (!fpState.source) {
+      badge.hidden = true;
+    } else if (isWt) {
+      const wtName = fpState.source.slice('worktree:'.length);
+      badge.hidden = false;
+      badge.className = 'tag worktree';
+      badge.textContent = `● Worktree ${wtName} · đang viết`;
+    } else {
+      badge.hidden = false;
+      badge.className = 'tag ok';
+      badge.textContent = 'Nhánh main';
+    }
+  }
+  if (btnContent && btnDiff) {
+    const showModes = Boolean(fpState.hasDiff);
+    btnContent.hidden = !showModes;
+    btnDiff.hidden = !showModes;
+    btnContent.classList.toggle('primary', fpState.mode === 'content');
+    btnDiff.classList.toggle('primary', fpState.mode === 'diff');
+  }
+  if (autoWrap) {
+    autoWrap.hidden = !isWt || fpState.mode !== 'content';
+    if (autoWrap.hidden) {
+      const chk = $('#filePreviewAutoChk');
+      if (chk) chk.checked = false;
+      stopFilePreviewAuto();
+    }
+  }
+  if (pager && pagerInfo && moreBtn && tailBtn) {
+    const showPager = fpState.mode === 'content' && (fpState.hasMore || fpState.startLine > 1);
+    pager.hidden = !showPager;
+    if (showPager) {
+      pagerInfo.textContent = `Đang hiển thị dòng ${fpState.startLine}–${fpState.endLine} / ${fpState.totalLines}`;
+      moreBtn.hidden = !fpState.hasMore;
+      tailBtn.hidden = fpState.endLine >= fpState.totalLines;
+    }
+  }
+}
+
+async function loadFilePreview({ append = false, offsetOverride = null, silent = false } = {}) {
+  const dlg = $('#filePreviewDialog');
+  const gutterEl = $('#filePreviewGutter');
+  const codeEl = $('#filePreviewCode');
+  if (!dlg || !codeEl || !fpState.projectId || !fpState.path) return;
+
+  const reqOffset = offsetOverride !== null ? offsetOverride : (append ? fpState.endLine + 1 : fpState.offset);
+  const qs = new URLSearchParams({
+    path: fpState.path,
+    offset: String(reqOffset),
+    limit: String(fpState.limit),
+    mode: fpState.mode,
+    prefer_worktree: 'true',
+  });
+  if (silent && fpState.mode === 'content' && fpState.mtime != null && !append) {
+    qs.set('if_mtime', String(fpState.mtime));
+  }
+  if (!silent && !append) {
+    $('#filePreviewMeta').textContent = 'Đang tải từ Git Workspace / Worktree…';
+    codeEl.textContent = 'Đang đọc tệp…';
+    if (gutterEl) { gutterEl.textContent = ''; gutterEl.hidden = true; }
+  }
+  try {
+    const res = await api(`projects/${encodeURIComponent(fpState.projectId)}/workspace/files?${qs.toString()}`);
+    if (res.unchanged) return;
+
+    fpState.path = res.path || fpState.path;
+    fpState.source = res.source || 'main';
+    fpState.mtime = res.mtime ?? null;
+    fpState.hasDiff = Boolean(res.has_diff);
+    fpState.totalLines = Number(res.total_lines || 0);
+    fpState.hasMore = Boolean(res.has_more);
+    $('#filePreviewTitle').textContent = fpState.linesHint ? `${fpState.path} · ${fpState.linesHint}` : fpState.path;
+
+    if (res.is_binary) {
+      fpState.content = '';
+      fpState.startLine = 1;
+      fpState.endLine = 0;
+      dlg.dataset.rawContent = '';
+      if (gutterEl) { gutterEl.textContent = ''; gutterEl.hidden = true; }
+      codeEl.textContent = `Tệp nhị phân (${fmtBytesKb(res.size_bytes)}) — không thể xem dạng văn bản.`;
+      $('#filePreviewMeta').textContent = `${fpState.path} · Nhị phân · ${fmtBytesKb(res.size_bytes)}`;
+      syncFilePreviewControls();
+      return;
+    }
+
+    if (fpState.mode === 'diff') {
+      const diffTxt = String(res.content ?? '');
+      fpState.content = diffTxt;
+      dlg.dataset.rawContent = diffTxt;
+      if (gutterEl) { gutterEl.textContent = ''; gutterEl.hidden = true; }
+      if (typeof renderColoredUnifiedDiff === 'function' && diffTxt) {
+        codeEl.innerHTML = renderColoredUnifiedDiff(diffTxt);
+      } else {
+        codeEl.textContent = diffTxt || '(Không có khác biệt so với nhánh main)';
+      }
+      $('#filePreviewMeta').textContent = `${fpState.path} · Unified Diff · ${fmtBytesKb(res.size_bytes)}${res.truncated_bytes ? ' · Đã cắt gọn' : ''}`;
+      syncFilePreviewControls();
+      return;
+    }
+
+    const chunk = String(res.content ?? '');
+    if (append && fpState.content) {
+      const sep = fpState.content.endsWith('\n') ? '' : '\n';
+      fpState.content = fpState.content + sep + chunk;
+      fpState.endLine = Number(res.end_line || fpState.endLine);
+    } else {
+      fpState.content = chunk;
+      fpState.startLine = Number(res.start_line || 1);
+      fpState.endLine = Number(res.end_line || 0);
+      fpState.offset = fpState.startLine;
+    }
+    dlg.dataset.rawContent = fpState.content;
+    if (gutterEl) {
+      gutterEl.hidden = fpState.endLine === 0;
+      gutterEl.textContent = buildGutterText(fpState.startLine, fpState.endLine);
+    }
+    codeEl.textContent = fpState.content || '(Tệp rỗng)';
+    const truncNote = res.truncated_bytes ? ' · Đã cắt gọn 160 KB' : '';
+    $('#filePreviewMeta').textContent = `${fpState.path} · Dòng ${fpState.startLine}–${fpState.endLine}/${fpState.totalLines} · ${fmtBytesKb(res.size_bytes)}${truncNote}`;
+    syncFilePreviewControls();
+  } catch (err) {
+    if (silent) return;
+    if (gutterEl) { gutterEl.textContent = ''; gutterEl.hidden = true; }
+    $('#filePreviewMeta').textContent = 'Không đọc được tệp';
+    codeEl.textContent = `Không tìm thấy tệp "${fpState.path}" trong Git Workspace hoặc Worktree.\nChi tiết: ${err.message}`;
+    syncFilePreviewControls();
+  }
+}
+
 async function openWorkspaceFilePreview(fileRef, linesHint = '') {
   const dlg = $('#filePreviewDialog');
   if (!dlg || !snapshot?.project?.id) return;
+  stopFilePreviewAuto();
+  const autoChk = $('#filePreviewAutoChk');
+  if (autoChk) autoChk.checked = false;
+
   const srcArt = (snapshot.artifacts || []).find((a) => a.kind === 'source_code');
   const tree = (srcArt?.data_json?.file_tree) || [];
   const normRef = String(fileRef || '').trim().replace(/^\.\//, '');
@@ -463,22 +655,24 @@ async function openWorkspaceFilePreview(fileRef, linesHint = '') {
     const bySuffix = tree.find((f) => f === normRef || f.endsWith('/' + normRef) || f.split('/').pop() === normRef.split('/').pop());
     if (bySuffix) targetPath = bySuffix;
   }
+  fpState.projectId = snapshot.project.id;
+  fpState.path = targetPath;
+  fpState.mode = 'content';
+  fpState.offset = parseLinesHintOffset(linesHint);
+  fpState.startLine = fpState.offset;
+  fpState.endLine = 0;
+  fpState.totalLines = 0;
+  fpState.mtime = null;
+  fpState.source = '';
+  fpState.content = '';
+  fpState.hasMore = false;
+  fpState.hasDiff = false;
+  fpState.linesHint = linesHint || '';
+
   $('#filePreviewTitle').textContent = linesHint ? `${targetPath} · ${linesHint}` : targetPath;
-  $('#filePreviewMeta').textContent = 'Đang tải nội dung từ Git Workspace (chỉ đọc)…';
-  $('#filePreviewCode').textContent = 'Đang đọc tệp…';
   dlg.dataset.rawContent = '';
   if (!dlg.open) dlg.showModal();
-  try {
-    const res = await api(`projects/${encodeURIComponent(snapshot.project.id)}/workspace/files?path=${encodeURIComponent(targetPath)}`);
-    const content = String(res.content ?? '');
-    dlg.dataset.rawContent = content;
-    const totalLines = content ? content.split('\n').length : 0;
-    $('#filePreviewMeta').textContent = `${res.path || targetPath} · ${totalLines} dòng · Chỉ đọc`;
-    $('#filePreviewCode').textContent = content || '(Tệp rỗng)';
-  } catch (err) {
-    $('#filePreviewMeta').textContent = 'Không đọc được tệp';
-    $('#filePreviewCode').textContent = `Không tìm thấy tệp "${targetPath}" trong Git Workspace.\nChi tiết: ${err.message}`;
-  }
+  await loadFilePreview({ append: false, offsetOverride: fpState.offset });
 }
 window.openWorkspaceFilePreview = openWorkspaceFilePreview;
 
@@ -503,7 +697,45 @@ document.addEventListener('click', (e) => {
   }
 });
 
-$('#closeFilePreviewDialog')?.addEventListener('click', () => $('#filePreviewDialog')?.close());
+$('#closeFilePreviewDialog')?.addEventListener('click', () => {
+  stopFilePreviewAuto();
+  $('#filePreviewDialog')?.close();
+});
+$('#filePreviewDialog')?.addEventListener('close', stopFilePreviewAuto);
+$('#refreshFilePreviewBtn')?.addEventListener('click', () => {
+  fpState.mtime = null;
+  loadFilePreview({ append: false, offsetOverride: fpState.mode === 'content' ? fpState.startLine : 1 });
+});
+$('#filePreviewModeContent')?.addEventListener('click', () => {
+  if (fpState.mode === 'content') return;
+  fpState.mode = 'content';
+  fpState.mtime = null;
+  loadFilePreview({ append: false, offsetOverride: fpState.startLine || 1 });
+});
+$('#filePreviewModeDiff')?.addEventListener('click', () => {
+  if (fpState.mode === 'diff') return;
+  fpState.mode = 'diff';
+  loadFilePreview({ append: false, offsetOverride: 1 });
+});
+$('#filePreviewMoreBtn')?.addEventListener('click', () => {
+  loadFilePreview({ append: true, offsetOverride: fpState.endLine + 1 });
+});
+$('#filePreviewTailBtn')?.addEventListener('click', () => {
+  fpState.mtime = null;
+  loadFilePreview({ append: false, offsetOverride: -1 });
+});
+$('#filePreviewAutoChk')?.addEventListener('change', (e) => {
+  stopFilePreviewAuto();
+  if (e.target.checked) {
+    fpState.timer = setInterval(() => {
+      if (!$('#filePreviewDialog')?.open) {
+        stopFilePreviewAuto();
+        return;
+      }
+      loadFilePreview({ append: false, offsetOverride: fpState.startLine || 1, silent: true });
+    }, 3000);
+  }
+});
 $('#copyFilePreviewBtn')?.addEventListener('click', () => {
   const raw = $('#filePreviewDialog')?.dataset?.rawContent || '';
   if (raw && navigator.clipboard) {
@@ -580,8 +812,32 @@ function closeSSE() {
   if (eventSource) { eventSource.close(); eventSource = null; }
 }
 
+let snapshotInFlight = null;
+let snapshotInFlightPid = '';
+let snapshotQueued = false;
+let sseDebounceTimer = null;
+
+function scheduleSnapshotRefresh(projectId, delayMs = 300) {
+  clearTimeout(sseDebounceTimer);
+  sseDebounceTimer = setTimeout(() => {
+    sseDebounceTimer = null;
+    if (activeProjectId !== projectId) return;
+    const nearBottom = isChatNearBottom(140);
+    loadProjectSnapshot(projectId, false)
+      .then(() => {
+        if (activeTab === 'workspace' && nearBottom) {
+          scrollChatToBottom(true);
+        } else {
+          updateScrollBottomBtn();
+        }
+      })
+      .catch(() => {});
+  }, delayMs);
+}
+
 function openSSE(projectId) {
   closeSSE();
+  if (sseDebounceTimer) { clearTimeout(sseDebounceTimer); sseDebounceTimer = null; }
   if (!projectId) {
     setSseStatus('offline');
     return;
@@ -592,7 +848,7 @@ function openSSE(projectId) {
   es.onopen = () => {
     setSseStatus('live');
     if (openedOnce) {
-      loadProjectSnapshot(projectId, false).catch(() => {});
+      scheduleSnapshotRefresh(projectId, 150);
     }
     openedOnce = true;
   };
@@ -602,18 +858,15 @@ function openSSE(projectId) {
   es.onerror = () => {
     setSseStatus(es.readyState === EventSource.CLOSED ? 'offline' : 'reconnecting');
   };
-  es.addEventListener('domain_event', async (e) => {
+  es.addEventListener('domain_event', (e) => {
     setSseStatus('live');
     try {
       const ev = JSON.parse(e.data);
       if (ev.seq && ev.seq > lastEventSeq) lastEventSeq = ev.seq;
-      const nearBottom = isChatNearBottom(140);
-      await loadProjectSnapshot(projectId, false);
-      if (activeTab === 'workspace' && nearBottom) {
-        scrollChatToBottom(true);
-      } else {
-        updateScrollBottomBtn();
-      }
+      // Live reasoning stream (`ai.activity`) is updated smoothly in-place by `patchLiveReasoningInChat()`.
+      // Never rebuild the entire workspace chat DOM on every streaming token/tool tick!
+      if (ev.event_type === 'ai.activity') return;
+      scheduleSnapshotRefresh(projectId, 300);
     } catch { /* ignore */ }
   });
   eventSource = es;
@@ -667,15 +920,40 @@ async function loadProjects() {
 }
 
 async function loadProjectSnapshot(projectId, reconnectSSE = false) {
-  snapshot = await api('projects/' + projectId);
-  const seqs = (snapshot.events || []).map((e) => Number(e.seq || 0));
-  lastEventSeq = seqs.length ? Math.max(...seqs) : 0;
-  if (reconnectSSE) {
-    selectedArtifactVersion = null;
-    openSSE(projectId);
+  if (!reconnectSSE && snapshotInFlight && snapshotInFlightPid === projectId) {
+    snapshotQueued = true;
+    return snapshotInFlight;
   }
-  updateNavBadges();
-  renderAllViews();
+  const runFetch = (async () => {
+    const data = await api('projects/' + projectId);
+    if (projectId !== activeProjectId && !reconnectSSE) return data;
+    snapshot = data;
+    const seqs = (snapshot.events || []).map((e) => Number(e.seq || 0));
+    lastEventSeq = seqs.length ? Math.max(...seqs) : 0;
+    if (reconnectSSE) {
+      selectedArtifactVersion = null;
+      openSSE(projectId);
+    }
+    updateNavBadges();
+    renderAllViews();
+    return data;
+  })();
+  snapshotInFlight = runFetch;
+  snapshotInFlightPid = projectId;
+  try {
+    return await runFetch;
+  } finally {
+    if (snapshotInFlight === runFetch) {
+      snapshotInFlight = null;
+      snapshotInFlightPid = '';
+      if (snapshotQueued && activeProjectId === projectId) {
+        snapshotQueued = false;
+        setTimeout(() => loadProjectSnapshot(projectId, false).catch(() => {}), 80);
+      } else {
+        snapshotQueued = false;
+      }
+    }
+  }
 }
 
 function renderProjectSwitcher() {

@@ -364,14 +364,29 @@ def register_delivery_routes(
         return info
 
     @router.get("/projects/{project_id}/workspace/files")
-    def workspace_files(project_id: str, path: str = ""):
+    def workspace_files(
+        project_id: str,
+        path: str = "",
+        offset: int = 1,
+        limit: int = 400,
+        mode: str = "content",
+        if_mtime: float | None = None,
+        prefer_worktree: bool = True,
+    ):
         require_project(project_id)
         if path.strip():
             try:
-                content = engine.workspace_mgr.read_file(project_id, path.strip())
+                return engine.workspace_mgr.read_file_preview(
+                    project_id,
+                    path.strip(),
+                    offset=offset,
+                    limit=limit,
+                    prefer_worktree=prefer_worktree,
+                    if_mtime=if_mtime,
+                    mode=mode,
+                )
             except (FileNotFoundError, ValueError) as exc:
                 raise HTTPException(404, str(exc)) from exc
-            return {"path": path.strip(), "content": content}
         return {"files": engine.workspace_mgr.list_files(project_id)}
 
     @router.get("/projects/{project_id}/workspace/download")
@@ -609,7 +624,11 @@ def register_delivery_routes(
                 labels = ["Nhận lệnh", "Agentic Code", "17 Gate & Sandbox", "PR Review", "Merge main"]
                 if status == "pending":
                     idx = 0
-                elif "merge" in ev_blob and "pre_merge" not in ev_blob:
+                elif (
+                    any(k in ev_blob for k in ("worktree.merged", "đang merge", "merge vào main", "merged into main", "5/5"))
+                    and "premerge" not in ev_blob
+                    and "pre_merge" not in ev_blob
+                ):
                     idx = 4
                 elif any(k in ev_blob for k in ("pr review", "pr_review", "pr_owner", "pr_lead")):
                     idx = 3
@@ -675,16 +694,35 @@ def register_delivery_routes(
             jid = j.get("id")
             tid = str(j.get("task_id") or "")
             raw_tid = re.sub(r"^(?:CODE|BUGFIX)-", "", tid, flags=re.I)
+            job_since = str(j.get("started_at") or j.get("created_at") or "")
             j_evs = [
                 e for e in events
                 if (e.get("payload_json") or {}).get("job_id") == jid
-                or (tid and tid in str(e.get("summary") or ""))
-                or (raw_tid and raw_tid != tid and raw_tid in str(e.get("summary") or ""))
+                or (
+                    not (e.get("payload_json") or {}).get("job_id")
+                    and (not job_since or str(e.get("created_at") or "") >= job_since)
+                    and (
+                        (tid and tid in str(e.get("summary") or ""))
+                        or (raw_tid and raw_tid != tid and raw_tid in str(e.get("summary") or ""))
+                    )
+                )
             ]
             mod_files = _scan_worktree_files(tid) if j.get("role") == "Coding" else []
             steps, cur_label = _build_steps(j, mod_files, j_evs)
             # store.list_events() returns newest-first (ORDER BY seq DESC), so index 0 is the latest event!
             latest_ev = j_evs[0] if j_evs else None
+            raw_lt = getattr(engine, "_live_traces", {}).get(jid)
+            live_trace_out = (
+                {
+                    "active": bool(raw_lt.get("active", True)),
+                    "status": str(raw_lt.get("status") or ""),
+                    "chars_received": int(raw_lt.get("chars_received") or 0),
+                    "updated_at": float(raw_lt.get("updated_at") or 0.0),
+                    "items": list(raw_lt.get("items") or [])[-25:],
+                }
+                if isinstance(raw_lt, dict)
+                else None
+            )
             active_out.append(
                 {
                     "id": jid,
@@ -702,6 +740,7 @@ def register_delivery_routes(
                     "steps": steps,
                     "modified_files": mod_files,
                     "modified_count": len(mod_files),
+                    "live_trace": live_trace_out,
                     "latest_event": {
                         "summary": latest_ev.get("summary") or latest_ev.get("event_type") or "",
                         "created_at": latest_ev.get("created_at") or "",

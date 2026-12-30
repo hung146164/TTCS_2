@@ -318,3 +318,123 @@ def test_claude_probe_and_account_and_models_mocked(monkeypatch):
     assert '--no-session-persistence' in probe_cmd
     assert '--tools' in probe_cmd and probe_cmd[probe_cmd.index('--tools') + 1] == ''
     assert '--model' in probe_cmd and probe_cmd[probe_cmd.index('--model') + 1] == 'sonnet'
+
+
+def test_parse_antigravity_output_supports_json_and_stream_json():
+    single = worker.parse_antigravity_output(json.dumps({
+        'status': 'SUCCESS',
+        'response': 'OK',
+        'conversation_id': 'conv-1',
+    }))
+    assert single['status'] == 'SUCCESS'
+    assert single['conversation_id'] == 'conv-1'
+
+    ndjson = '\n'.join([
+        json.dumps({'event': 'init', 'conversation_id': 'conv-stream-1', 'init': {}}),
+        json.dumps({'event': 'step_update', 'step_update': {'step_type': 'agent_response', 'text_delta': 'OK'}}),
+        json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'response': 'OK\n', 'num_turns': 1, 'usage': {'total_tokens': 42}}}),
+    ])
+    parsed = worker.parse_antigravity_output(ndjson)
+    assert parsed['status'] == 'SUCCESS'
+    assert parsed['conversation_id'] == 'conv-stream-1'
+    assert parsed['response'] == 'OK\n'
+    assert parsed['usage']['total_tokens'] == 42
+
+
+def test_parse_claude_json_supports_stream_json_ndjson():
+    ndjson = '\n'.join([
+        json.dumps({'type': 'system', 'subtype': 'init', 'session_id': 'sess-1'}),
+        json.dumps({'type': 'stream_event', 'event': {'type': 'content_block_delta', 'delta': {'type': 'text_delta', 'text': 'hi'}}}),
+        json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False, 'result': 'OK', 'session_id': 'sess-1', 'num_turns': 2, 'usage': {'input_tokens': 10, 'output_tokens': 5}}),
+    ])
+    obj, text, sid, usage, turns = worker.parse_claude_json(ndjson)
+    assert obj is not None
+    assert text == 'OK'
+    assert sid == 'sess-1'
+    assert turns == 2
+    assert usage['total_tokens'] == 15
+
+
+def test_process_stream_line_extracts_live_activity_for_all_providers():
+    # Codex: reasoning, read cmd, shell cmd, file_change, agent_message section
+    c_trace = worker._init_live_trace('t-codex', 'codex', 'gpt-6.1-sol', 'agentic_workspace')
+    c_state = {}
+    worker._process_stream_line('codex', json.dumps({'type': 'item.completed', 'item': {'type': 'reasoning', 'text': '**Checking database schema**'}}), c_trace, c_state)
+    worker._process_stream_line('codex', json.dumps({'type': 'item.started', 'item': {'type': 'command_execution', 'command': "/bin/bash -lc 'cat app/main.py'"}}), c_trace, c_state)
+    worker._process_stream_line('codex', json.dumps({'type': 'item.started', 'item': {'type': 'command_execution', 'command': 'pytest -q'}}), c_trace, c_state)
+    worker._process_stream_line('codex', json.dumps({'type': 'item.completed', 'item': {'type': 'file_change', 'changes': [{'path': '/workspaces/proj/.worktrees/t1/app/main.py', 'kind': 'update'}]}}), c_trace, c_state)
+    worker._process_stream_line('codex', json.dumps({'type': 'item.completed', 'item': {'type': 'agent_message', 'text': '{"requirements": [{"id": "FR-01"}]}'}}), c_trace, c_state)
+    c_pairs = [(it['verb'], it['target']) for it in c_trace['items']]
+    assert ('Thinking', '') in c_pairs
+    assert ('Analyzed', 'cat app/main.py') in c_pairs
+    assert ('Ran', 'pytest -q') in c_pairs
+    assert ('Edited', 'app/main.py') in c_pairs
+    assert any(it['verb'] == 'Writing' and 'Đặc tả yêu cầu' in it['text'] for it in c_trace['items'])
+
+    # Claude: tool_use Read/Edit/Bash + thinking_delta + text_delta
+    l_trace = worker._init_live_trace('t-claude', 'claude', 'opus', 'agentic_workspace')
+    l_state = {}
+    worker._process_stream_line('claude', json.dumps({'type': 'stream_event', 'event': {'type': 'content_block_delta', 'delta': {'type': 'thinking_delta', 'thinking': '**Planning API routes**'}}}), l_trace, l_state)
+    worker._process_stream_line('claude', json.dumps({'type': 'assistant', 'message': {'content': [
+        {'type': 'tool_use', 'name': 'Read', 'input': {'file_path': '/workspaces/proj/app/db.py'}},
+        {'type': 'tool_use', 'name': 'Edit', 'input': {'file_path': '/workspaces/proj/app/db.py'}},
+        {'type': 'tool_use', 'name': 'Bash', 'input': {'command': 'pytest tests/test_app.py'}},
+    ]}}), l_trace, l_state)
+    worker._process_stream_line('claude', json.dumps({'type': 'stream_event', 'event': {'type': 'content_block_delta', 'delta': {'type': 'text_delta', 'text': '{"diagrams": []}'}}}), l_trace, l_state)
+    l_verbs = [(it['verb'], it['target']) for it in l_trace['items']]
+    assert ('Analyzed', 'app/db.py') in l_verbs
+    assert ('Edited', 'app/db.py') in l_verbs
+    assert ('Ran', 'pytest tests/test_app.py') in l_verbs
+    assert any(it['verb'] == 'Writing' and 'Sơ đồ Mermaid' in it['text'] for it in l_trace['items'])
+
+    # Antigravity: text_delta + real tool_info.parameters + meta tools
+    a_trace = worker._init_live_trace('t-agy', 'antigravity', 'gemini-4-neon-xhigh', 'run')
+    a_state = {}
+    worker._process_stream_line('antigravity', json.dumps({'event': 'step_update', 'step_update': {'step_type': 'tool', 'tool_name': 'read_file'}}), a_trace, a_state)
+    worker._process_stream_line('antigravity', json.dumps({'event': 'step_update', 'step_update': {'step_type': 'tool', 'tool_name': 'read_file', 'tool_info': {'name': 'read_file', 'parameters': {'Path': '/workspaces/proj/.worktrees/T-01__abc123/app/routes.py', 'StartLine': 1, 'EndLine': 40}}}}), a_trace, a_state)
+    worker._process_stream_line('antigravity', json.dumps({'event': 'step_update', 'step_update': {'step_type': 'tool', 'tool_name': 'write_file', 'tool_info': {'name': 'write_file', 'parameters': {'Path': '/workspaces/proj/.worktrees/T-01__abc123/app/new_mod.py'}}}}), a_trace, a_state)
+    worker._process_stream_line('antigravity', json.dumps({'event': 'step_update', 'step_update': {'step_type': 'tool', 'tool_name': 'edit_file', 'tool_info': {'name': 'edit_file', 'parameters': {'Path': '/workspaces/proj/.worktrees/T-01__abc123/app/db.py'}}}}), a_trace, a_state)
+    worker._process_stream_line('antigravity', json.dumps({'event': 'step_update', 'step_update': {'step_type': 'tool', 'tool_name': 'run_command', 'tool_info': {'name': 'run_command', 'parameters': {'CommandLine': 'pytest -q tests/foundation'}}}}), a_trace, a_state)
+    worker._process_stream_line('antigravity', json.dumps({'event': 'step_update', 'step_update': {'step_type': 'tool', 'tool_name': 'exit_plan_mode', 'tool_info': {'name': 'exit_plan_mode', 'parameters': {}}}}), a_trace, a_state)
+    worker._process_stream_line('antigravity', json.dumps({'event': 'step_update', 'step_update': {'step_type': 'tool', 'tool_name': 'update_focus', 'tool_info': {'name': 'update_focus', 'parameters': {'focus': 'Designing database schema'}}}}), a_trace, a_state)
+    worker._process_stream_line('antigravity', json.dumps({'event': 'step_update', 'step_update': {'step_type': 'tool', 'tool_name': 'update_steps', 'tool_info': {'name': 'update_steps', 'parameters': {'steps': [{'title': 'Wire auth routes', 'status': 'in_progress'}]}}}}) , a_trace, a_state)
+    worker._process_stream_line('antigravity', json.dumps({'event': 'step_update', 'step_update': {'step_type': 'agent_response', 'text_delta': '{"tasks": [{"id": "T-01"}]}'}}), a_trace, a_state)
+    a_verbs = [(it['verb'], it['target']) for it in a_trace['items']]
+    assert ('Analyzed', 'app/routes.py') in a_verbs
+    assert ('Analyzed', 'read_file') not in a_verbs
+    assert ('Created', 'app/new_mod.py') in a_verbs
+    assert ('Edited', 'app/db.py') in a_verbs
+    assert ('Ran', 'pytest -q tests/foundation') in a_verbs
+    assert not any(it['target'] == 'exit_plan_mode' for it in a_trace['items'])
+    assert any(it['verb'] == 'Thinking' and 'Wire auth routes' in it['text'] for it in a_trace['items'])
+    assert any(it['verb'] == 'Writing' and 'Task DAG' in it['text'] for it in a_trace['items'])
+
+    # Cleanup test traces
+    for k in ('t-codex', 't-claude', 't-agy'):
+        worker.live_traces.pop(k, None)
+
+
+def test_worker_stall_timeout_kills_hung_process(monkeypatch):
+    """_run_subprocess_streaming must abort hung processes with HTTP 504 once idle exceeds WORKER_STALL_TIMEOUT_SECONDS."""
+    import asyncio
+    import sys
+    from fastapi import HTTPException
+
+    monkeypatch.setenv('WORKER_STALL_TIMEOUT_SECONDS', '1')
+    with pytest.raises(HTTPException) as exc_info:
+        asyncio.run(
+            worker._run_subprocess_streaming(
+                args=[sys.executable, '-c', 'import time; time.sleep(15)'],
+                cwd='.',
+                env=None,
+                input_bytes=b'',
+                timeout_seconds=10,
+                provider='codex',
+                model='test',
+                mode='run',
+                execution_id='stall-test-1',
+                timeout_label='CLI',
+            )
+        )
+    assert exc_info.value.status_code == 504
+    assert 'đứng hình' in str(exc_info.value.detail)

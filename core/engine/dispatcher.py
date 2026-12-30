@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 from typing import Any, Callable
 
@@ -70,6 +71,7 @@ class OrchestrationEngine(
         self._active_job_ids: set[str] = set()
         self._job_tasks: dict[str, asyncio.Task[Any]] = {}
         self._git_locks: dict[str, asyncio.Lock] = {}
+        self._live_traces: dict[str, dict[str, Any]] = {}
         self._stop = False
 
     async def cancel_running_job(self, job_id: str, *, role: str = "", execution_id: str = "") -> bool:
@@ -130,6 +132,13 @@ class OrchestrationEngine(
         return reconciled
 
     def start(self) -> None:
+        if hasattr(self.sandbox, "cleanup_orphan_ephemeral_containers"):
+            try:
+                cleaned = self.sandbox.cleanup_orphan_ephemeral_containers()
+                if cleaned:
+                    logger.info("Removed %d orphan ephemeral sandbox container(s) on startup", cleaned)
+            except Exception as exc:
+                logger.warning("Orphan sandbox cleanup skipped: %s", exc)
         reconciled = self._reconcile_git_db_on_startup()
         if reconciled:
             logger.info("Reconciled %d already-merged Coding job(s) on startup", reconciled)
@@ -164,8 +173,14 @@ class OrchestrationEngine(
             except asyncio.CancelledError:
                 pass
             self._task = None
+        if self._active_tasks:
+            try:
+                await asyncio.wait(list(self._active_tasks), timeout=4.0)
+            except Exception:
+                pass
         for task in list(self._active_tasks):
-            task.cancel()
+            if not task.done():
+                task.cancel()
         if self._active_tasks:
             await asyncio.gather(*self._active_tasks, return_exceptions=True)
             self._active_tasks.clear()
@@ -191,8 +206,17 @@ class OrchestrationEngine(
         return online
 
     async def _loop(self) -> None:
+        last_stale_sweep = time.monotonic()
         while not self._stop:
             try:
+                if (time.monotonic() - last_stale_sweep) >= 60.0:
+                    last_stale_sweep = time.monotonic()
+                    try:
+                        swept = await asyncio.to_thread(self.store.recover_stale_jobs)
+                        if swept:
+                            logger.info("Periodic stale-lease sweep recovered %d job(s)", swept)
+                    except Exception as sweep_exc:
+                        logger.warning("Periodic stale-lease sweep skipped: %s", sweep_exc)
                 allow_network_wait = True
                 if hasattr(self.store, "has_due_network_wait_jobs") and await asyncio.to_thread(
                     self.store.has_due_network_wait_jobs
@@ -282,7 +306,7 @@ class OrchestrationEngine(
         project_id = job["project_id"]
         job_id = job["id"]
         lease_token = job.get("lease_token")
-        execution_id = str(job.get("execution_id") or "")
+        execution_id = str(job.get("execution_id") or job_id)
         self._active_job_ids.add(job_id)
         # Immediately record the assigned worker/model so Live Flight Tracker displays live ownership from second 0
         try:
@@ -305,8 +329,17 @@ class OrchestrationEngine(
             self._lease_heartbeat(job_id, lease_token, current_task, role=role, execution_id=execution_id)
         )
         cb_token = None
+        exec_token = None
+        trace_token = None
+        seen_trace_keys: set[tuple[str, str, str]] = set()
+        persisted_trace_count = 0
+        last_soft_persist_ts = 0.0
         try:
-            from ..llm_runner import ACTIVE_WORKER_CALLBACK
+            from ..llm_runner import (
+                ACTIVE_EXECUTION_ID,
+                ACTIVE_LIVE_TRACE_CALLBACK,
+                ACTIVE_WORKER_CALLBACK,
+            )
 
             def _on_live_worker(w_name: str, w_model: str, idx: int, reason: str) -> None:
                 if hasattr(self.store, "set_job_runtime_info"):
@@ -326,9 +359,79 @@ class OrchestrationEngine(
                     except Exception:
                         pass
 
+            def _on_live_trace(trace_data: dict[str, Any]) -> None:
+                nonlocal persisted_trace_count, last_soft_persist_ts
+                if not isinstance(trace_data, dict):
+                    return
+                items = list(trace_data.get("items") or [])[-30:]
+                self._live_traces[job_id] = {
+                    "execution_id": str(trace_data.get("execution_id") or execution_id),
+                    "active": bool(trace_data.get("active", True)),
+                    "status": str(trace_data.get("status") or ""),
+                    "chars_received": int(trace_data.get("chars_received") or 0),
+                    "updated_at": float(trace_data.get("updated_at") or time.time()),
+                    "items": items,
+                }
+                if persisted_trace_count >= 25 or not items:
+                    return
+                now_ts = time.monotonic()
+                for item in items:
+                    if not isinstance(item, dict) or persisted_trace_count >= 25:
+                        break
+                    kind = str(item.get("kind") or "cmd")
+                    verb = str(item.get("verb") or "")
+                    target = str(item.get("target") or "")
+                    text = str(item.get("text") or target or "")
+                    if not text and not target:
+                        continue
+                    is_soft = kind in ("write", "think")
+                    if is_soft and (now_ts - last_soft_persist_ts) < 2.5:
+                        continue
+                    milestone_text = (
+                        re.sub(r"\s*·\s*[0-9.,]+k?\s*ký tự.*$", "", text).strip()
+                        if verb == "Writing"
+                        else text
+                    )
+                    dedup_key = (verb, target, milestone_text[:80] if is_soft else text)
+                    if dedup_key in seen_trace_keys:
+                        continue
+                    seen_trace_keys.add(dedup_key)
+                    if is_soft:
+                        last_soft_persist_ts = now_ts
+                    if verb in ("Analyzed", "Edited", "Created", "Ran", "Tool") and target:
+                        summary = f"{verb} {target}"
+                    elif verb == "Thinking":
+                        summary = f"Thinking: {text}"
+                    elif verb == "Writing":
+                        summary = milestone_text or text
+                    else:
+                        summary = text or f"{verb} {target}".strip()
+                    try:
+                        self.store.add_event(
+                            project_id,
+                            role,
+                            "ai.activity",
+                            summary[:220],
+                            {
+                                "job_id": job_id,
+                                "task_id": job.get("task_id"),
+                                "kind": kind,
+                                "verb": verb,
+                                "target": target,
+                                "detail": text,
+                            },
+                        )
+                        persisted_trace_count += 1
+                    except Exception:
+                        pass
+
             cb_token = ACTIVE_WORKER_CALLBACK.set(_on_live_worker)
+            exec_token = ACTIVE_EXECUTION_ID.set(execution_id)
+            trace_token = ACTIVE_LIVE_TRACE_CALLBACK.set(_on_live_trace)
         except Exception:
             cb_token = None
+            exec_token = None
+            trace_token = None
         try:
             if role == "PM":
                 await self._run_pm_job(job)
@@ -398,6 +501,11 @@ class OrchestrationEngine(
                         )
                     return
             updated = self.store.fail_job(job["id"], error=err, block=is_non_retryable, lease_token=lease_token)
+            if is_quota and updated:
+                try:
+                    self.store.update_job_metrics(job["id"], {"block_reason": "quota"})
+                except Exception:
+                    pass
             if updated and updated["status"] in ("failed", "blocked"):
                 hint = (
                     "\n\nGợi ý: Tài khoản/worker đang hết hạn mức (quota). Hãy sang tab **Đội ngũ AI** đổi sang worker/API khác rồi bấm **Thử lại** ở Bảng việc."
@@ -412,10 +520,19 @@ class OrchestrationEngine(
                     actions=[f"job.{updated['status']}({job['task_id']})"],
                 )
         finally:
-            if cb_token is not None:
+            if cb_token is not None or exec_token is not None or trace_token is not None:
                 try:
-                    from ..llm_runner import ACTIVE_WORKER_CALLBACK
-                    ACTIVE_WORKER_CALLBACK.reset(cb_token)
+                    from ..llm_runner import (
+                        ACTIVE_EXECUTION_ID,
+                        ACTIVE_LIVE_TRACE_CALLBACK,
+                        ACTIVE_WORKER_CALLBACK,
+                    )
+                    if cb_token is not None:
+                        ACTIVE_WORKER_CALLBACK.reset(cb_token)
+                    if exec_token is not None:
+                        ACTIVE_EXECUTION_ID.reset(exec_token)
+                    if trace_token is not None:
+                        ACTIVE_LIVE_TRACE_CALLBACK.reset(trace_token)
                 except Exception:
                     pass
             hb_task.cancel()
@@ -423,6 +540,7 @@ class OrchestrationEngine(
                 await hb_task
             except asyncio.CancelledError:
                 pass
+            self._live_traces.pop(job_id, None)
             self._active_job_ids.discard(job_id)
             self._job_tasks.pop(job_id, None)
 

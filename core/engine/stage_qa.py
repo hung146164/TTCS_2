@@ -442,6 +442,8 @@ class QAStageMixin:
                     browser_qa_run = {
                         "ok": True,
                         "skipped": True,
+                        "infra_missing_image": True,
+                        "missing_image": "ai-orchestrator-sandbox-qa:latest",
                         "reason": "Chưa build image `ai-orchestrator-sandbox-qa:latest` (chạy `docker compose --profile images build sandbox-qa`).",
                         "issues": [],
                         "pages": [],
@@ -481,6 +483,8 @@ class QAStageMixin:
             "browser_qa_run": {
                 "ok": browser_qa_run.get("ok", True),
                 "skipped": browser_qa_run.get("skipped", True),
+                "reason": browser_qa_run.get("reason", ""),
+                "infra_missing_image": bool(browser_qa_run.get("infra_missing_image")),
                 "pages": browser_qa_run.get("pages") or [],
                 "interactions": browser_qa_run.get("interactions") or {},
                 "issues": browser_qa_run.get("issues") or [],
@@ -496,6 +500,14 @@ class QAStageMixin:
                 max_chars=2000,
             ),
         }
+
+        if browser_qa_run.get("infra_missing_image"):
+            context["infra_notice"] = (
+                "BrowserEnv Playwright bị bỏ qua do máy chủ chưa build image `ai-orchestrator-sandbox-qa:latest` "
+                "(lỗi hạ tầng, KHÔNG phải lỗi code của Dev). TUYỆT ĐỐI KHÔNG tạo bug severity critical/high hay đánh fail FR "
+                "chỉ vì thiếu ảnh chụp trình duyệt; nếu `sandbox_test_run.ok == true`, hãy chấm `passed=true` dựa trên kết quả kiểm thử tự động "
+                "và ghi khuyến nghị chạy `docker compose --profile images build sandbox-qa` vào `recommendations`."
+            )
 
         prev_visual_score = prev_test_data.get("visual_ux_score")
         prev_visual_fails = int(prev_test_data.get("visual_fail_count") or 0)
@@ -817,7 +829,24 @@ class QAStageMixin:
         self.store.update_project(project_id, stage=max(4, proj["stage"]))
         mode = proj.get("oversight_mode", "steer")
         max_qa_cycles = max(0, min(2, int(policy.get("max_qa_bugfix_cycles", 1))))
-        prior_bugfixes = sum(1 for j in self.store.list_jobs(project_id) if j["task_id"].startswith("BUGFIX-"))
+        prior_bugfix_jobs = [j for j in self.store.list_jobs(project_id) if str(j.get("task_id") or "").startswith("BUGFIX-")]
+        cycle_keys: set[str] = set()
+        for bfj in prior_bugfix_jobs:
+            bfp = bfj.get("payload_json") or {}
+            if bfp.get("bugfix_cycle") is not None:
+                cycle_keys.add(f"c:{bfp['bugfix_cycle']}")
+            else:
+                created_raw = str(bfj.get("created_at") or "")
+                bucket = ""
+                if created_raw:
+                    try:
+                        from datetime import datetime
+                        dt = datetime.fromisoformat(created_raw.replace("Z", "+00:00"))
+                        bucket = f"t:{int(dt.timestamp() // 15)}"
+                    except ValueError:
+                        bucket = f"s:{created_raw[:19]}"
+                cycle_keys.add(bucket or f"id:{bfj.get('id')}")
+        prior_bugfixes = len(cycle_keys)
 
         gate3_note = ""
         if effective_passed and mode in ("semi_auto", "autonomous"):

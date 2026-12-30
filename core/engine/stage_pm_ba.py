@@ -518,6 +518,11 @@ class PMBAStageMixin:
             "previous_requirement": prev_req["data_json"] if prev_req else None,
         }
 
+        self._emit_progress(
+            project_id,
+            job,
+            "1/3 Đang phân tích đề bài & soạn đặc tả Requirement (FR/AC + Sơ đồ Mermaid)…",
+        )
         envelope, meta = await self.runner.invoke_json(
             role="BA",
             system_prompt=BA_SYSTEM_PROMPT,
@@ -815,7 +820,12 @@ class PMBAStageMixin:
             actions.append("clarify_blocking_questions()")
         elif auto_gate1:
             self.store.approve_artifact(project_id, "requirement", auto_mode=mode)
-            default_tech = proj["tech_constraints"] or "Python FastAPI + SQLite + Web UI nhẹ (chạy mượt trong Docker Sandbox)"
+            cur_tc = (proj.get("tech_constraints") or "").strip()
+            default_tech = (
+                cur_tc
+                if (cur_tc and "tự đề xuất" not in cur_tc.lower())
+                else stack_spec_ba.default_tech_constraints
+            )
             self.store.update_project(project_id, stage=max(2, proj["stage"]), tech_constraints=default_tech)
             actions.append(f"gate.auto_approved(GATE-1, mode={mode})")
             if not self.store.has_active_job(project_id, "Architect"):

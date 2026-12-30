@@ -46,9 +46,12 @@ from ..contracts import (
 )
 from ..context_slicer import build_surgical_repo_context
 from ..harness_gates import (
+    AUTO_HEALABLE_PROTECTED_PATHS,
     DEFAULT_PROTECTED_PATHS,
     check_pre_merge_paths,
+    classify_protected_hits,
     distill_failure_summary,
+    find_protected_path_conflicts,
     run_static_micro_gates,
     slice_sandbox_error,
 )
@@ -579,6 +582,15 @@ class CodingStageMixin:
                         )
 
         allowed_files = ["*"] if is_bugfix else list(task_info.get("allowed_files") or ["*"])
+        if allowed_files != ["*"]:
+            fallback_scope = (
+                ["lib/*", "test/*"]
+                if stack_spec.supports_flutter
+                else (["src/*", "tests/*"] if stack_spec.id == "node-react-vite" else ["app/*", "tests/*"])
+            )
+            allowed_files = [
+                p for p in allowed_files if not find_protected_path_conflicts([p], DEFAULT_PROTECTED_PATHS)
+            ] or fallback_scope
         all_contract_tasks = list(((task_art.get("data_json") or {}).get("tasks") or [])) if task_art else []
         is_solo_final_integration = (not is_bugfix) and is_solo_final_integration_task(task_info, all_contract_tasks)
         enforce_task_scope = (not is_bugfix) and (not is_solo_final_integration)
@@ -605,6 +617,22 @@ class CodingStageMixin:
                 execution_id=execution_id,
                 resume_checkpoint=resumed_from_checkpoint,
             )
+            if resumed_from_checkpoint:
+                cp_changed = await asyncio.to_thread(self.workspace_mgr.get_changed_files_since, wt_dir, base_sha)
+                _, cp_healable = classify_protected_hits(
+                    find_protected_path_conflicts(cp_changed, DEFAULT_PROTECTED_PATHS)
+                )
+                if cp_healable:
+                    await asyncio.to_thread(
+                        self.workspace_mgr.revert_paths_to_base, wt_dir, base_sha, cp_healable
+                    )
+                    self.store.add_event(
+                        project_id,
+                        "Coding",
+                        "coding.checkpoint_sanitized",
+                        f"Tự gỡ tệp khóa khỏi Checkpoint của {task_id}: {', '.join(cp_healable)}",
+                        {"job_id": job["id"], "task_id": task_id, "reverted": cp_healable},
+                    )
             file_tree = await asyncio.to_thread(self.workspace_mgr.list_dir_files, wt_dir)
             ctx_budget = 9000 if policy.get("context_budget") == "compact" else 16000
             repo_snapshot = await asyncio.to_thread(
@@ -760,6 +788,10 @@ class CodingStageMixin:
             if allow_net
             else "Đang chặn cài gói mạng (network_install=block): chỉ dùng thư viện có sẵn trong Sandbox."
         )
+        context["protected_paths_policy"] = (
+            f"TUYỆT ĐỐI KHÔNG tạo/chỉnh sửa các đường dẫn được PreMergeGate bảo vệ: {list(DEFAULT_PROTECTED_PATHS)}. "
+            "Kể cả khi mô tả task cũ nhắc tới `pytest.ini`, hãy đặt cấu hình pytest trong `pyproject.toml` (`[tool.pytest.ini_options]`) hoặc cờ CLI."
+        )
         acc_usage = _merge_usage(None, None)
         llm_calls = 0
         autofix_rounds_used = 0
@@ -872,7 +904,7 @@ class CodingStageMixin:
                 f"- Mục tiêu task: {task_info.get('title', task_id)}",
                 f"- Phạm vi được phép (allowed_files): {', '.join(allowed_files[:14])}",
                 f"- Lệnh verify bắt buộc: {' && '.join(cmds or default_verify)}",
-                "- Quy tắc cứng: chỉ mở & sửa đúng tệp gây lỗi, chạy lại lệnh verify để xác nhận PASS 100%, NGHIÊM CẤM xóa test hoặc chạm `tests_contract/`.",
+                f"- Quy tắc cứng: chỉ mở & sửa đúng tệp gây lỗi, chạy lại lệnh verify để xác nhận PASS 100%, NGHIÊM CẤM xóa test hoặc chạm vào {', '.join(DEFAULT_PROTECTED_PATHS)} (nếu cần cấu hình pytest hãy dùng `pyproject.toml`).",
             ]
             if lessons_block:
                 fix_parts.extend([
@@ -1485,31 +1517,257 @@ class CodingStageMixin:
                     f"Docker Sandbox verify thất bại cho {task_id} (exit {sandbox_res['exit_code']}){extra_stop}:\n{sandbox_res['logs'][-1500:]}"
                 )
 
-            # Unified PreMergeGate (enforced identically for BOTH Agentic CLI and File/Patch paths)
-            # Solo final-wave integration tasks (no parallel sibling worktrees) relax `enforce_scope`
-            # so cross-module wiring mismatches can be fixed while `DEFAULT_PROTECTED_PATHS` stays locked.
-            final_changed = await asyncio.to_thread(self.workspace_mgr.get_changed_files_since, wt_dir, base_sha)
-            path_gate = check_pre_merge_paths(
-                final_changed,
-                allowed_files=allowed_files,
-                protected_paths=DEFAULT_PROTECTED_PATHS,
-                enforce_scope=enforce_task_scope,
-                extra_allowed_files=sorted(all_extra_patch_files),
-            )
-            if not path_gate["ok"]:
+            # Unified Self-Healing PreMergeGate helper (enforced identically for Agentic CLI, File/Patch, and PR-review re-gate)
+            async def _enforce_or_self_heal_path_gate(stage_tag: str) -> list[str]:
+                nonlocal sandbox_res, code_res, verify_cmds, acc_usage, llm_calls, patches_applied_total
+                cur_changed = await asyncio.to_thread(self.workspace_mgr.get_changed_files_since, wt_dir, base_sha)
+                pg = check_pre_merge_paths(
+                    cur_changed,
+                    allowed_files=allowed_files,
+                    protected_paths=DEFAULT_PROTECTED_PATHS,
+                    enforce_scope=enforce_task_scope,
+                    extra_allowed_files=sorted(all_extra_patch_files),
+                )
+                if pg["ok"]:
+                    return cur_changed
+
+                sacred_hits, healable_hits = classify_protected_hits(pg["protected_hits"])
+                scope_hits = list(pg["scope_violations"])
+                if sacred_hits:
+                    self.store.add_event(
+                        project_id,
+                        "Coding",
+                        "coding.pre_merge_blocked",
+                        pg["summary"],
+                        {
+                            "job_id": job["id"],
+                            "task_id": task_id,
+                            "stage": stage_tag,
+                            "protected_hits": pg["protected_hits"],
+                            "scope_violations": scope_hits,
+                        },
+                    )
+                    raise RuntimeError(pg["summary"])
+
+                to_revert = sorted(set(healable_hits + scope_hits))
+                removed_pytest_ini_snippet = ""
+                if "pytest.ini" in to_revert:
+                    p_ini = wt_dir / "pytest.ini"
+                    if p_ini.is_file():
+                        try:
+                            removed_pytest_ini_snippet = p_ini.read_text(encoding="utf-8", errors="replace")[:1200]
+                        except OSError:
+                            removed_pytest_ini_snippet = ""
+
+                # Pass 1: 0-token auto-revert + Sandbox re-verify
+                await asyncio.to_thread(self.workspace_mgr.revert_paths_to_base, wt_dir, base_sha, to_revert)
+                cur_changed = await asyncio.to_thread(self.workspace_mgr.get_changed_files_since, wt_dir, base_sha)
+                re_pg = check_pre_merge_paths(
+                    cur_changed,
+                    allowed_files=allowed_files,
+                    protected_paths=DEFAULT_PROTECTED_PATHS,
+                    enforce_scope=enforce_task_scope,
+                    extra_allowed_files=sorted(all_extra_patch_files),
+                )
+                if cur_changed and re_pg["ok"]:
+                    self._emit_progress(
+                        project_id,
+                        job,
+                        f"4.8/5 Self-healing PreMerge Guard: tự hoàn tác tệp vi phạm ({', '.join(to_revert[:5])}) và chạy lại Docker Sandbox verify…",
+                    )
+                    sandbox_res = await _execute_verify(verify_cmds)
+                    if sandbox_res["ok"]:
+                        self.store.add_event(
+                            project_id,
+                            "Coding",
+                            "coding.pre_merge_self_healed",
+                            f"Self-healing PreMerge Guard (0-token) đã tự gỡ {', '.join(to_revert)} và verify PASS cho {task_id}",
+                            {
+                                "job_id": job["id"],
+                                "task_id": task_id,
+                                "stage": stage_tag,
+                                "reverted": to_revert,
+                                "used_ai_heal": False,
+                            },
+                        )
+                        return cur_changed
+
+                # Pass 2: 1 bounded AI self-heal turn (only if Pass 1 failed verify or left 0 changed files)
+                self._emit_progress(
+                    project_id,
+                    job,
+                    f"4.9/5 Self-healing PreMerge Guard: gọi 1 lượt AI vá lại đúng phạm vi allowed_files…",
+                )
+                heal_parts = [
+                    f"PreMerge Guard đã tự hoàn tác các tệp vi phạm: {', '.join(to_revert)}.",
+                    f"CẤM tạo hoặc sửa lại bất kỳ tệp nào trong: {', '.join(DEFAULT_PROTECTED_PATHS)}.",
+                ]
+                if removed_pytest_ini_snippet:
+                    heal_parts.append(
+                        "Nội dung `pytest.ini` vừa bị gỡ — hãy chuyển cấu hình cần thiết sang `pyproject.toml` dưới mục `[tool.pytest.ini_options]`:\n"
+                        + removed_pytest_ini_snippet
+                    )
+                if not sandbox_res.get("ok"):
+                    heal_parts.append(
+                        "Kết quả Docker Sandbox verify sau khi gỡ tệp:\n"
+                        + distill_failure_summary(
+                            str(sandbox_res.get("logs") or ""),
+                            exit_code=int(sandbox_res.get("exit_code") or 1),
+                            commands=verify_cmds,
+                        )
+                    )
+                elif not cur_changed:
+                    heal_parts.append(
+                        "Sau khi gỡ tệp vi phạm, worktree không còn thay đổi nào hợp lệ — hãy triển khai thay đổi cần thiết đúng trong `allowed_files`."
+                    )
+                heal_note = "\n\n".join(heal_parts)
+
+                try:
+                    if agentic_mode:
+                        heal_out, heal_meta = await _call_agentic(
+                            prompt_txt=_build_agentic_fix_mission(heal_note, cmds=verify_cmds),
+                            seat_name=active_seat,
+                            timeout_s=300,
+                        )
+                        acc_usage = _merge_usage(acc_usage, heal_meta.get("usage"))
+                        llm_calls += int(heal_meta.get("llm_calls") or 1)
+                        if heal_out:
+                            code_res = CodingTaskResponseEnvelope(summary=(heal_out or code_res.summary)[:1200])
+                    else:
+                        live_tree = await asyncio.to_thread(self.workspace_mgr.list_dir_files, wt_dir)
+                        live_snapshot = await asyncio.to_thread(
+                            build_surgical_repo_context,
+                            wt_dir,
+                            live_tree,
+                            target_files=allowed_files,
+                            budget_chars=ctx_budget,
+                        )
+                        heal_ctx = {
+                            **context,
+                            "repo_snapshot": live_snapshot,
+                            "instruction": heal_note,
+                        }
+                        heal_res, heal_meta = await self._invoke_coding(
+                            user_prompt=json.dumps(heal_ctx, ensure_ascii=False, indent=2),
+                            timeout_seconds=240,
+                            seat=active_seat,
+                            execution_id=execution_id,
+                        )
+                        acc_usage = _merge_usage(acc_usage, heal_meta.get("usage"))
+                        llm_calls += int(heal_meta.get("llm_calls") or 1)
+                        safe_patches = [
+                            p.model_dump(mode="json")
+                            for p in heal_res.patches
+                            if not find_protected_path_conflicts([p.path], DEFAULT_PROTECTED_PATHS)
+                        ]
+                        safe_writes = [
+                            f.model_dump(mode="json")
+                            for f in heal_res.files_to_write
+                            if not find_protected_path_conflicts([f.path], DEFAULT_PROTECTED_PATHS)
+                        ]
+                        safe_deletes = [
+                            d
+                            for d in heal_res.files_to_delete
+                            if not find_protected_path_conflicts([d], DEFAULT_PROTECTED_PATHS)
+                        ]
+                        if safe_patches:
+                            patch_out = await asyncio.to_thread(
+                                self.workspace_mgr.apply_patches,
+                                wt_dir,
+                                allowed_files=allowed_files,
+                                patches=safe_patches,
+                                enforce_scope=not is_bugfix,
+                                extra_allowed_files=sorted(all_extra_patch_files),
+                            )
+                            patches_applied_total += len(patch_out["patched"])
+                        if safe_writes or safe_deletes:
+                            await asyncio.to_thread(
+                                self.workspace_mgr.apply_changes,
+                                wt_dir,
+                                allowed_files=allowed_files,
+                                files_to_write=safe_writes,
+                                files_to_delete=safe_deletes,
+                                enforce_scope=not is_bugfix,
+                            )
+                        code_res = heal_res
+                        verify_cmds = _compose_verify_commands(heal_res.verify_commands_override)
+                except Exception as heal_exc:
+                    logger.warning("PreMerge Guard AI self-heal error on %s: %s", task_id, heal_exc)
+
+                cur_changed = await asyncio.to_thread(self.workspace_mgr.get_changed_files_since, wt_dir, base_sha)
+                re_pg = check_pre_merge_paths(
+                    cur_changed,
+                    allowed_files=allowed_files,
+                    protected_paths=DEFAULT_PROTECTED_PATHS,
+                    enforce_scope=enforce_task_scope,
+                    extra_allowed_files=sorted(all_extra_patch_files),
+                )
+                post_sacred, post_healable = classify_protected_hits(re_pg["protected_hits"])
+                if post_sacred:
+                    self.store.add_event(
+                        project_id,
+                        "Coding",
+                        "coding.pre_merge_blocked",
+                        re_pg["summary"],
+                        {
+                            "job_id": job["id"],
+                            "task_id": task_id,
+                            "stage": stage_tag,
+                            "protected_hits": re_pg["protected_hits"],
+                            "scope_violations": re_pg["scope_violations"],
+                        },
+                    )
+                    raise RuntimeError(re_pg["summary"])
+                if post_healable or re_pg["scope_violations"]:
+                    extra_rev = sorted(set(post_healable + list(re_pg["scope_violations"])))
+                    await asyncio.to_thread(self.workspace_mgr.revert_paths_to_base, wt_dir, base_sha, extra_rev)
+                    cur_changed = await asyncio.to_thread(self.workspace_mgr.get_changed_files_since, wt_dir, base_sha)
+                    re_pg = check_pre_merge_paths(
+                        cur_changed,
+                        allowed_files=allowed_files,
+                        protected_paths=DEFAULT_PROTECTED_PATHS,
+                        enforce_scope=enforce_task_scope,
+                        extra_allowed_files=sorted(all_extra_patch_files),
+                    )
+                sandbox_res = await _execute_verify(verify_cmds)
+                if sandbox_res["ok"] and re_pg["ok"] and cur_changed:
+                    self.store.add_event(
+                        project_id,
+                        "Coding",
+                        "coding.pre_merge_self_healed",
+                        f"Self-healing PreMerge Guard (AI 1 lượt) đã gỡ {', '.join(to_revert)} và verify PASS cho {task_id}",
+                        {
+                            "job_id": job["id"],
+                            "task_id": task_id,
+                            "stage": stage_tag,
+                            "reverted": to_revert,
+                            "used_ai_heal": True,
+                        },
+                    )
+                    return cur_changed
+
+                fail_msg = re_pg["summary"] if not re_pg["ok"] else (
+                    f"{pg['summary']} (Self-healing thất bại: verify exit {sandbox_res.get('exit_code')})"
+                )
                 self.store.add_event(
                     project_id,
                     "Coding",
                     "coding.pre_merge_blocked",
-                    path_gate["summary"],
+                    fail_msg,
                     {
                         "job_id": job["id"],
                         "task_id": task_id,
-                        "protected_hits": path_gate["protected_hits"],
-                        "scope_violations": path_gate["scope_violations"],
+                        "stage": stage_tag,
+                        "protected_hits": re_pg["protected_hits"],
+                        "scope_violations": re_pg["scope_violations"],
+                        "self_heal_attempted": True,
                     },
                 )
-                raise RuntimeError(path_gate["summary"])
+                raise RuntimeError(fail_msg)
+
+            # Solo final-wave integration tasks (no parallel sibling worktrees) relax `enforce_scope`
+            # so cross-module wiring mismatches can be fixed while `DEFAULT_PROTECTED_PATHS` stays locked.
+            final_changed = await _enforce_or_self_heal_path_gate("premerge")
 
             final_mg = await asyncio.to_thread(
                 run_static_micro_gates,
@@ -1802,16 +2060,7 @@ class CodingStageMixin:
                                     raise RuntimeError(
                                         f"Verify thất bại sau khi vá lỗi PR Review cho {task_id} (exit {sandbox_res['exit_code']}):\n{sandbox_res['logs'][-1200:]}"
                                     )
-                                final_changed = await asyncio.to_thread(self.workspace_mgr.get_changed_files_since, wt_dir, base_sha)
-                                re_gate = check_pre_merge_paths(
-                                    final_changed,
-                                    allowed_files=allowed_files,
-                                    protected_paths=DEFAULT_PROTECTED_PATHS,
-                                    enforce_scope=enforce_task_scope,
-                                    extra_allowed_files=sorted(all_extra_patch_files),
-                                )
-                                if not re_gate["ok"]:
-                                    raise RuntimeError(re_gate["summary"])
+                                final_changed = await _enforce_or_self_heal_path_gate("pr_review")
                                 # Auto-learn from every CRITICAL PR Review catch into Company Memory!
                                 if hasattr(self.store, "add_company_lesson"):
                                     for cf in crit_findings[:2]:
@@ -1842,22 +2091,99 @@ class CodingStageMixin:
                 f"5/5 Docker Sandbox PASS ({sandbox_res['duration_s']}s) + PreMergeGate PASS — đang commit & merge vào nhánh main",
                 sandbox_res["logs"][-2000:],
             )
+            merge_kw: dict[str, Any] = {"execution_id": execution_id}
+            merged: dict[str, Any] | None = None
+            conflict_exc: RuntimeError | None = None
             async with self._git_lock(project_id):
                 if not self.store.verify_job_lease(job["id"], job.get("lease_token")):
                     raise RuntimeError(
                         f"Mất quyền sở hữu lease cho {task_id} trước khi merge — từ chối publish vào nhánh main."
                     )
                 sig_merge = inspect.signature(self.workspace_mgr.commit_and_merge_worktree)
-                merge_kw: dict[str, Any] = {"execution_id": execution_id}
                 if "base_sha" in sig_merge.parameters:
                     merge_kw["base_sha"] = base_sha
-                merged = await asyncio.to_thread(
-                    self.workspace_mgr.commit_and_merge_worktree,
+                try:
+                    merged = await asyncio.to_thread(
+                        self.workspace_mgr.commit_and_merge_worktree,
+                        project_id,
+                        task_id,
+                        f"{task_id}: {code_res.summary[:90]}",
+                        **merge_kw,
+                    )
+                except RuntimeError as m_exc:
+                    if "Merge conflict" not in str(m_exc):
+                        raise
+                    conflict_exc = m_exc
+
+            if merged is None and conflict_exc is not None:
+                # 1 bounded conflict-resolution turn outside _git_lock using Coding:lead (or active seat)
+                self._emit_progress(
                     project_id,
-                    task_id,
-                    f"{task_id}: {code_res.summary[:90]}",
-                    **merge_kw,
+                    job,
+                    f"4.95/5 Phát hiện Git Merge Conflict — gọi 1 lượt hòa giải & verify lại trước khi merge `{task_id}`…",
                 )
+                await asyncio.to_thread(_run_git_cmd, wt_dir, ["add", "-A"], check=False)
+                await asyncio.to_thread(_run_git_cmd, wt_dir, ["commit", "-m", f"{task_id}: pre-conflict-resolve"], check=False)
+                await asyncio.to_thread(_run_git_cmd, wt_dir, ["merge", "--no-edit", "main"], check=False)
+                unmerged_wt = await asyncio.to_thread(
+                    _run_git_cmd, wt_dir, ["diff", "--name-only", "--diff-filter=U"], check=False
+                )
+                conflict_files = [ln.strip() for ln in (unmerged_wt.stdout or "").splitlines() if ln.strip()]
+                if conflict_files:
+                    conflict_note = (
+                        f"Nhánh `main` đã tiến lên khi `{task_id}` đang chạy song song và gây merge conflict ở: {', '.join(conflict_files)}.\n"
+                        "Hãy mở các file có dấu conflict markers (`<<<<<<<`, `=======`, `>>>>>>>`), giữ ĐẦY ĐỦ thay đổi của cả `main` và task hiện tại, "
+                        "gỡ sạch marker, rồi chạy lại lệnh verify để PASS 100%."
+                    )
+                    if agentic_mode:
+                        await _call_agentic(
+                            prompt_txt=_build_agentic_fix_mission(conflict_note, cmds=verify_cmds),
+                            seat_name="lead",
+                            timeout_s=300,
+                        )
+                    else:
+                        live_tree = await asyncio.to_thread(self.workspace_mgr.list_dir_files, wt_dir)
+                        live_snapshot = await asyncio.to_thread(
+                            build_surgical_repo_context, wt_dir, live_tree, target_files=conflict_files, budget_chars=ctx_budget
+                        )
+                        c_res, _c_meta = await self._invoke_coding(
+                            user_prompt=json.dumps({**context, "repo_snapshot": live_snapshot, "instruction": conflict_note}, ensure_ascii=False, indent=2),
+                            timeout_seconds=240,
+                            seat="lead",
+                            execution_id=execution_id,
+                        )
+                        if c_res.files_to_write:
+                            await asyncio.to_thread(
+                                self.workspace_mgr.apply_changes,
+                                wt_dir,
+                                allowed_files=["*"],
+                                files_to_write=[f.model_dump(mode="json") for f in c_res.files_to_write],
+                                enforce_scope=False,
+                            )
+                re_v = await _execute_verify(verify_cmds)
+                if not re_v["ok"]:
+                    raise conflict_exc
+                sandbox_res = re_v
+                async with self._git_lock(project_id):
+                    if not self.store.verify_job_lease(job["id"], job.get("lease_token")):
+                        raise RuntimeError(f"Mất quyền sở hữu lease cho {task_id} trước khi merge lại.")
+                    merged = await asyncio.to_thread(
+                        self.workspace_mgr.commit_and_merge_worktree,
+                        project_id,
+                        task_id,
+                        f"{task_id}: {code_res.summary[:90]}",
+                        **merge_kw,
+                    )
+                    self.store.add_event(
+                        project_id,
+                        "Coding",
+                        "coding.merge_conflict_resolved",
+                        f"Đã tự hòa giải Git Merge Conflict cho {task_id}: {', '.join(conflict_files[:6])}",
+                        {"job_id": job["id"], "task_id": task_id, "files": conflict_files},
+                    )
+
+            assert merged is not None
+            async with self._git_lock(project_id):
 
                 # Atomic read-modify-write of `source_code` artifact + `module_ownership` INSIDE `_git_lock`
                 # so 2-3 parallel Dev seats finishing simultaneously NEVER clobber each other's completed_tasks!
@@ -1945,6 +2271,19 @@ class CodingStageMixin:
             if isinstance(exc, asyncio.CancelledError):
                 await asyncio.to_thread(self.workspace_mgr.clear_task_checkpoint, project_id, task_id)
             else:
+                try:
+                    cp_changed_save = await asyncio.to_thread(
+                        self.workspace_mgr.get_changed_files_since, wt_dir, base_sha
+                    )
+                    cp_heal_save = find_protected_path_conflicts(
+                        cp_changed_save, AUTO_HEALABLE_PROTECTED_PATHS
+                    )
+                    if cp_heal_save:
+                        await asyncio.to_thread(
+                            self.workspace_mgr.revert_paths_to_base, wt_dir, base_sha, cp_heal_save
+                        )
+                except Exception:
+                    pass
                 try:
                     saved_cp_sha = await asyncio.to_thread(
                         self.workspace_mgr.save_task_checkpoint,
@@ -2074,6 +2413,9 @@ class CodingStageMixin:
                 next_note += "\n\n⏳ Các Dev song song khác vẫn đang hoàn tất phần sửa lỗi của module mình — QA Retest sẽ chạy ngay khi tất cả merge xong."
             elif payload.get("skip_full_qa"):
                 actions.append("qa.retest_skipped(standalone_bugfix)")
+            elif str(job.get("task_id") or "").startswith("BUGFIX-") and proj["stage"] >= 5 and dep_art:
+                actions.append("qa.retest_skipped(stage5_handed_over)")
+                next_note += "\n\n*(Dự án đã duyệt sang Giai đoạn 5 Bàn giao nên không tự phóng QA-RETEST thừa; bạn có thể bấm **Chạy lại QA** nếu muốn kiểm tra lại.)*"
             elif not self.store.has_active_job(project_id, "QA"):
                 self.store.enqueue_job(
                     project_id,
