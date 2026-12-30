@@ -76,37 +76,33 @@ for arg in "$@"; do
   esac
 done
 
+export DOCKER_BUILDKIT=1
+
 if [ "$BUILD_SANDBOXES" = "1" ] || [ "$FORCE_REBUILD" = "1" ]; then
-  echo "▶ [1/3] Build đầy đủ các ảnh CLI Worker, Web & QA Sandbox (--profile images)..."
-  docker compose --profile images build codex antigravity claude sandbox sandbox-node sandbox-qa
+  echo "▶ [1/3] Build song song đầy đủ 7 ảnh CLI Worker, Web, QA & Mobile (--profile images --profile mobile)..."
+  docker compose --profile images --profile mobile build codex antigravity claude sandbox sandbox-node sandbox-qa sandbox-flutter
 else
-  MISSING_CORE=()
+  MISSING_ALL=()
   for pair in \
     "codex:ai-orchestrator-codex:latest" \
     "antigravity:ai-orchestrator-antigravity:latest" \
     "claude:ai-orchestrator-claude:latest" \
     "sandbox:ai-orchestrator-sandbox:latest" \
     "sandbox-node:ai-orchestrator-sandbox-node:latest" \
-    "sandbox-qa:ai-orchestrator-sandbox-qa:latest"; do
+    "sandbox-qa:ai-orchestrator-sandbox-qa:latest" \
+    "sandbox-flutter:ai-orchestrator-sandbox-flutter:latest"; do
     svc="${pair%%:*}"
     img="${pair#*:}"
     if ! docker image inspect "$img" >/dev/null 2>&1; then
-      MISSING_CORE+=("$svc")
+      MISSING_ALL+=("$svc")
     fi
   done
-  if [ "${#MISSING_CORE[@]}" -gt 0 ]; then
-    echo "▶ [1/3] Lần chạy đầu: đang build các ảnh Worker, Web & QA Sandbox (${MISSING_CORE[*]})..."
-    docker compose --profile images build "${MISSING_CORE[@]}"
+  if [ "${#MISSING_ALL[@]}" -gt 0 ]; then
+    echo "▶ [1/3] Lần chạy đầu: đang build song song các ảnh (${MISSING_ALL[*]})..."
+    docker compose --profile images --profile mobile build "${MISSING_ALL[@]}"
   else
-    echo "▶ [1/3] Đã có sẵn các ảnh Worker, Web & QA Sandbox cục bộ (bỏ qua bước tải/build)."
+    echo "▶ [1/3] Đã có sẵn đủ 7 ảnh Worker, Web, QA & Mobile Sandbox cục bộ (bỏ qua bước tải/build)."
   fi
-fi
-
-if [ "$BUILD_SANDBOXES" = "1" ] || [ "$FORCE_REBUILD" = "1" ] || ! docker image inspect "ai-orchestrator-sandbox-flutter:latest" >/dev/null 2>&1; then
-  echo "▶ [1b/3] Lần chạy đầu / Rebuild: đang build ảnh Sandbox Mobile/App (Flutter + Android SDK)..."
-  docker compose --profile mobile build sandbox-flutter
-else
-  echo "▶ [1b/3] Đã có sẵn ảnh Sandbox Mobile/App (sandbox-flutter) cục bộ (bỏ qua bước tải/build)."
 fi
 
 NEED_SVC_BUILD="$FORCE_REBUILD"

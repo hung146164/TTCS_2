@@ -4,6 +4,7 @@ setlocal enabledelayedexpansion
 cd /d "%~dp0"
 
 set FORCE_REBUILD=0
+set DOCKER_BUILDKIT=1
 if /i "%~1"=="--rebuild" set FORCE_REBUILD=1
 
 echo ============================================================
@@ -31,6 +32,21 @@ if errorlevel 1 (
     exit /b 1
 )
 
+set MEM_BYTES=
+for /f "tokens=*" %%m in ('docker info --format "{{.MemTotal}}" 2^>nul') do set MEM_BYTES=%%m
+if defined MEM_BYTES (
+    set MEM_MB=!MEM_BYTES:~0,-6!
+    if defined MEM_MB if !MEM_MB! LSS 3800 (
+        echo [CANH BAO] Docker/WSL2 chi duoc cap ~!MEM_MB! MB RAM ^(nen dat toi thieu 6GB^).
+        echo           Neu build Flutter/Android bi cham hoac treo, hay them vao "%USERPROFILE%\.wslconfig":
+        echo             [wsl2]
+        echo             memory=6GB
+        echo             processors=4
+        echo           Sau do Restart Docker Desktop roi chay lai start-windows.bat.
+        echo.
+    )
+)
+
 if not exist ".env" (
     if exist ".env.example" (
         copy /y ".env.example" ".env" >nul
@@ -47,51 +63,31 @@ if "%WEB_PORT%"=="" if exist ".env" (
 )
 if "%WEB_PORT%"=="" set WEB_PORT=8040
 
-set MISSING_CORE=
+set MISSING_ALL=
 if "!FORCE_REBUILD!"=="1" (
-    set MISSING_CORE=codex antigravity claude sandbox sandbox-node sandbox-qa
+    set MISSING_ALL=codex antigravity claude sandbox sandbox-node sandbox-qa sandbox-flutter
 ) else (
-    docker image inspect ai-orchestrator-codex:latest >nul 2>&1 || set MISSING_CORE=!MISSING_CORE! codex
-    docker image inspect ai-orchestrator-antigravity:latest >nul 2>&1 || set MISSING_CORE=!MISSING_CORE! antigravity
-    docker image inspect ai-orchestrator-claude:latest >nul 2>&1 || set MISSING_CORE=!MISSING_CORE! claude
-    docker image inspect ai-orchestrator-sandbox:latest >nul 2>&1 || set MISSING_CORE=!MISSING_CORE! sandbox
-    docker image inspect ai-orchestrator-sandbox-node:latest >nul 2>&1 || set MISSING_CORE=!MISSING_CORE! sandbox-node
-    docker image inspect ai-orchestrator-sandbox-qa:latest >nul 2>&1 || set MISSING_CORE=!MISSING_CORE! sandbox-qa
+    docker image inspect ai-orchestrator-codex:latest >nul 2>&1 || set MISSING_ALL=!MISSING_ALL! codex
+    docker image inspect ai-orchestrator-antigravity:latest >nul 2>&1 || set MISSING_ALL=!MISSING_ALL! antigravity
+    docker image inspect ai-orchestrator-claude:latest >nul 2>&1 || set MISSING_ALL=!MISSING_ALL! claude
+    docker image inspect ai-orchestrator-sandbox:latest >nul 2>&1 || set MISSING_ALL=!MISSING_ALL! sandbox
+    docker image inspect ai-orchestrator-sandbox-node:latest >nul 2>&1 || set MISSING_ALL=!MISSING_ALL! sandbox-node
+    docker image inspect ai-orchestrator-sandbox-qa:latest >nul 2>&1 || set MISSING_ALL=!MISSING_ALL! sandbox-qa
+    docker image inspect ai-orchestrator-sandbox-flutter:latest >nul 2>&1 || set MISSING_ALL=!MISSING_ALL! sandbox-flutter
 )
 
-if defined MISSING_CORE (
-    echo [0/3] Lan chay dau / Rebuild: dang build anh CLI Worker, Web ^& QA Sandbox:!MISSING_CORE!...
-    docker compose --profile images build !MISSING_CORE!
+if defined MISSING_ALL (
+    echo [0/3] Lan chay dau / Rebuild: dang build song song cac anh Worker, Web, QA ^& Mobile:!MISSING_ALL!...
+    docker compose --profile images --profile mobile build !MISSING_ALL!
     if errorlevel 1 (
         echo.
-        echo [LOI] Khong the build anh Worker/Web/QA Sandbox. Kiem tra ket noi mang va chay lai.
+        echo [LOI] Khong the build anh Worker/Web/QA/Mobile Sandbox. Kiem tra ket noi mang va chay lai.
         echo Cua so nay KHONG tu dong tat. Nhan phim bat ky hoac nut X de dong.
         pause
         exit /b 1
     )
 ) else (
-    echo [0/3] Da co san anh Worker, Web ^& QA Sandbox cuc bo ^(bo qua buoc tai/build^).
-)
-
-set MISSING_MOBILE=
-if "!FORCE_REBUILD!"=="1" (
-    set MISSING_MOBILE=sandbox-flutter
-) else (
-    docker image inspect ai-orchestrator-sandbox-flutter:latest >nul 2>&1 || set MISSING_MOBILE=sandbox-flutter
-)
-
-if defined MISSING_MOBILE (
-    echo [0b/3] Lan chay dau / Rebuild: dang build anh Sandbox Mobile/App ^(Flutter + Android SDK^)...
-    docker compose --profile mobile build !MISSING_MOBILE!
-    if errorlevel 1 (
-        echo.
-        echo [LOI] Khong the build anh Sandbox Mobile/App ^(sandbox-flutter^). Kiem tra ket noi mang va chay lai.
-        echo Cua so nay KHONG tu dong tat. Nhan phim bat ky hoac nut X de dong.
-        pause
-        exit /b 1
-    )
-) else (
-    echo [0b/3] Da co san anh Sandbox Mobile/App ^(sandbox-flutter^) cuc bo ^(bo qua buoc tai/build^).
+    echo [0/3] Da co san du 7 anh Worker, Web, QA ^& Mobile Sandbox cuc bo ^(bo qua buoc tai/build^).
 )
 
 set NEED_SVC_BUILD=!FORCE_REBUILD!
