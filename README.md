@@ -38,12 +38,14 @@ bash scripts/setup.sh      # Khởi chạy 4 dịch vụ nền (postgres, docker
 bash scripts/stop-all.sh   # Dừng hệ thống (giữ nguyên dữ liệu trong Docker volume)
 ```
 
-- **Dựng thêm image Worker & Sandbox** *(khi chạy sinh mã và kiểm thử tự động)*:
+- **Dựng thêm image Worker & Sandbox** *(chạy 1 lần đầu khi muốn dùng CLI Worker và chạy kiểm thử thật trong Sandbox; `start-windows.bat` chỉ dựng 4 dịch vụ nền cho nhẹ)*:
 
 ```bash
-docker compose --profile images build codex antigravity sandbox sandbox-node sandbox-qa
-# Tùy chọn thêm cho dự án Flutter Mobile:
-docker compose --profile images build sandbox-flutter
+# Cho dự án Web (Python/Node) & CLI Worker (Codex, Antigravity):
+docker compose --profile images build
+
+# Thêm cho dự án Mobile Flutter:
+docker compose --profile mobile build sandbox-flutter
 ```
 
 ### Địa chỉ dịch vụ (chỉ lắng nghe nội bộ `127.0.0.1`)
