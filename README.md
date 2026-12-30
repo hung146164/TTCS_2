@@ -10,80 +10,98 @@
 
 ![AI Orchestrator Workspace](web/docs_assets/01-workspace.png)
 
-![AI Orchestrator Workflow](web/docs_assets/00-workflow.png)
+```mermaid
+flowchart LR
+    A[GĐ 0-1: PM & BA] --> G1{Cổng 1}
+    G1 --> B[GĐ 2: Architect & Spec-Kit]
+    B --> G2{Cổng 2}
+    G2 --> C[GĐ 3: 2-3 Dev Song song<br/>Git Worktree & 17 Gates]
+    C --> D[GĐ 4: QA Độc lập<br/>Sandbox & Playwright]
+    D --> G3{Cổng 3}
+    G3 --> E[GĐ 5: Docker Preview<br/>CI APK & Handover ZIP]
+```
 
 ---
 
-## 1. Triển khai
+## 1. Triển khai từng bước
 
-### Yêu cầu
-- **Hệ điều hành:** Windows 10/11 (WSL2), Linux hoặc macOS.
-- **Docker:** Docker Engine 24+ / Docker Desktop kèm Docker Compose v2 (`docker compose version`).
-- **Tài nguyên:** Tối thiểu 8 GB RAM (khuyến nghị 16 GB khi chạy nhiều Worker và Playwright QA).
+### Chuẩn bị trước khi chạy
+- **Docker:** Cài sẵn **Docker Desktop** (Windows/macOS) hoặc **Docker Engine + Compose v2** (Linux).
+- **Phần cứng:** Tối thiểu **8 GB RAM** (khuyến nghị 16 GB nếu chạy nhiều Worker và Playwright QA) và **10 GB** ổ cứng trống.
 
-### Cài đặt & Khởi chạy
-
+### Bước 1: Tải mã nguồn về máy
 ```bash
 git clone https://github.com/hung146164/TTCS_2.git
 cd TTCS_2
-cp .env.example .env      # Windows: copy .env.example .env
 ```
+*(Nếu dùng gói `.zip`, chỉ cần giải nén ra thư mục không có dấu tiếng Việt, ví dụ `C:\ai-orchestrator` hoặc `~/ai-orchestrator`.)*
 
-- **Windows:** Mở Docker Desktop rồi nhấp đúp **`start-windows.bat`** (tắt bằng **`stop-windows.bat`**).
-- **Linux / macOS:**
+### Bước 2: Khởi chạy hệ thống
+Lần chạy đầu script sẽ **tự tạo tệp `.env` từ `.env.example`**, tự build sẵn 3 ảnh lõi (`codex`, `antigravity`, `sandbox`) và khởi động 4 dịch vụ nền (`postgres`, `docker-proxy`, `manager`, `web`). Quá trình build lần đầu mất khoảng **3 đến 8 phút** tùy tốc độ mạng (các lần bật lại sau chỉ mất **~5 giây**).
 
+- **Trên Windows:**
+  1. Mở **Docker Desktop** và chờ biểu tượng Docker báo **Running**.
+  2. Nhấp đúp tệp **`start-windows.bat`** trong thư mục gốc.
+  3. Khi muốn dừng hệ thống (giữ nguyên dữ liệu): nhấp đúp **`stop-windows.bat`**.
+
+- **Trên Linux / macOS:**
 ```bash
 chmod +x scripts/*.sh cli-login.sh
-bash scripts/setup.sh      # Khởi chạy 4 dịch vụ nền (postgres, docker-proxy, manager, web)
-bash scripts/stop-all.sh   # Dừng hệ thống (giữ nguyên dữ liệu trong Docker volume)
+bash scripts/setup.sh
 ```
 
 > [!TIP]
-> **Gặp lỗi `permission denied` với `/var/run/docker.sock` trên Linux?**
-> Chạy ngay bằng quyền quản trị:
+> **Gặp lỗi `permission denied` với `/var/run/docker.sock` trên Linux (thường gặp khi cài Docker qua Snap hoặc chưa thêm nhóm `docker`)?**
+> Chạy ngay bằng lệnh:
 > ```bash
 > sudo bash scripts/setup.sh
 > ```
-> *(Hoặc làm theo lệnh cấp quyền nhóm `docker` mà `setup.sh` tự nhận diện cho Docker Engine / Snap Docker / Docker Desktop.)*
+> *(Khi muốn dừng hệ thống: `bash scripts/stop-all.sh` hoặc `sudo bash scripts/stop-all.sh`.)*
 
-- **Dựng thêm ảnh Worker & Sandbox nâng cao** *(lần chạy đầu `setup.sh` và `start-windows.bat` đã tự động build sẵn `codex`, `antigravity` và `sandbox` Python; chạy thêm lệnh sau nếu cần thêm `claude`, Node.js, Playwright QA hoặc Flutter)*:
+### Bước 3: Kiểm tra hệ thống đã chạy thành công
+Mở trình duyệt truy cập các địa chỉ cục bộ (chỉ mở trên `127.0.0.1`, không mở ra mạng ngoài):
 
+| Dịch vụ | Địa chỉ | Kết quả khi chạy đúng |
+|---|---|---|
+| **Web Dashboard** | `http://127.0.0.1:8040` | Hiện giao diện chính 7 tab, hỗ trợ chuyển Sáng/Tối |
+| **Worker Manager** | `http://127.0.0.1:8060` | Hiện giao diện quản lý CLI Worker & GitHub CI |
+| **Tài liệu offline** | `http://127.0.0.1:8040/docs` | Hiện hướng dẫn vận hành tích hợp (tìm nhanh `Ctrl+K`) |
+| **Local Preview** | `http://127.0.0.1:8100-8199` | Tự mở khi chạy xem trước ứng dụng Web ở Giai đoạn 5 |
+
+*(Tùy chọn nâng cao: nếu cần thêm Claude Code, Node.js, Playwright QA hoặc Flutter Mobile, chạy thêm lệnh sau:)*
 ```bash
-# Đủ toàn bộ CLI Worker (thêm Claude Code) & Sandbox Web/Node/Playwright QA:
-docker compose --profile images build
-
-# Thêm cho dự án Mobile Flutter:
-docker compose --profile mobile build sandbox-flutter
+docker compose --profile images build                # Thêm claude, sandbox-node, sandbox-qa
+docker compose --profile mobile build sandbox-flutter # Thêm cho dự án Flutter Mobile
 ```
 
-### Địa chỉ dịch vụ (chỉ lắng nghe nội bộ `127.0.0.1`)
+---
 
-| Dịch vụ | Địa chỉ | Chức năng |
-|---|---|---|
-| Web Dashboard | `http://127.0.0.1:8040` | Giao diện điều phối 5 giai đoạn, Kanban, Git Diff & `/docs` |
-| Worker Manager | `http://127.0.0.1:8060` | Quản lý container CLI Worker, đăng nhập OAuth & GitHub CI |
-| Local Preview | `http://127.0.0.1:8100-8199` | Container chạy thử sản phẩm Web sau Giai đoạn 5 |
+## 2. Hướng dẫn sử dụng từng bước
+
+### Bước 1: Dùng thử ngay trong 10 giây (không cần API Key)
+1. Mở **`http://127.0.0.1:8040`**.
+2. Bấm **Tạo dự án mới** (hoặc thanh hướng dẫn đầu trang) → chọn **Nạp Dự án Mẫu (0 cần API Key)**.
+3. Mở lần lượt các tab bên trái (**Hồ sơ & Sơ đồ**, **Bảng việc**, **Sự kiện**, **Bộ nhớ Công ty**) để xem trọn bộ dữ liệu mẫu 5 giai đoạn, sơ đồ Mermaid cục bộ và báo cáo kiểm thử QA.
+
+### Bước 2: Tạo & đăng nhập CLI Worker (để chạy sinh mã thật)
+1. Mở **`http://127.0.0.1:8060`**, bấm **Tạo Worker**, đặt tên và chọn nhà cung cấp (**OpenAI Codex** hoặc **Google Antigravity**).
+2. Bấm **Đăng nhập** ngay trên thẻ Worker vừa tạo và làm theo hướng dẫn OAuth hiện trong cửa sổ terminal.
+3. Chọn mô hình muốn sử dụng cho Worker đó và kiểm tra trạng thái chuyển sang **Sẵn sàng (OK)**.
+
+### Bước 3: Phân công Đội ngũ AI cho 6 phòng ban
+1. Quay lại **`http://127.0.0.1:8040`** → mở tab **Đội ngũ AI**.
+2. Bấm **Đồng bộ Worker** để nạp danh sách Worker từ cổng `:8060` (hoặc nhập thêm **API Key**; hệ thống tự mã hóa Fernet trước khi lưu).
+3. Gán tài khoản cho 6 vai trò (**PM**, **BA**, **Architect**, **Coding**, **QA**, **Deploy**):
+   - Muốn bật **Phản biện chéo Cross-AI**: ghép 2 họ khác nhau giữa vai trò viết và vai trò phản biện/QA (ví dụ Codex viết mã, Antigravity thẩm định/QA).
+   - Muốn chạy song song nhiều Dev: bật thêm ghế `Coding:dev_1..dev_3` và kéo thả thứ tự dự phòng failover.
+
+### Bước 4: Tạo dự án và vận hành trọn 5 giai đoạn
+1. **Khởi tạo & Duyệt Cổng 1 (GĐ 0-1):** Bấm **Tạo dự án mới**, chọn 1 trong 4 mẫu stack (`FastAPI`, `React/Vite`, `Fullstack`, `Flutter`) hoặc **Nhập kho Git có sẵn**; chọn mức tự chủ (`Steer`, `Semi-Auto`, `Autonomous`). Trao đổi chốt yêu cầu với **PM**, xem hồ sơ `Requirement` tại tab **Hồ sơ & Sơ đồ** và bấm **Phê duyệt Cổng 1**.
+2. **Thiết kế kiến trúc & Duyệt Cổng 2 (GĐ 2):** Kiểm tra bộ `ADR`, `API Contract`, `Task Contract (Wave DAG)` cùng điểm độ phủ **Spec-Kit** (0-100), sau đó bấm **Phê duyệt Cổng 2** để mở khóa thi công.
+3. **Theo dõi thi công song song & Xem Git Diff (GĐ 3):** Quan sát tiến độ trực tiếp trên thanh **Live Flight Tracker** và tab **Bảng việc (Kanban)**; bấm trực tiếp vào mã commit trong hồ sơ `Source Code` để xem **Git Commit Diff** tô màu xanh/đỏ ngay trên trình duyệt.
+4. **Kiểm thử tự động & Duyệt Cổng 3 (GĐ 4):** Mở hồ sơ `Test Result` để xem kết quả unit test trong Sandbox khóa mạng (`--network none`), ảnh chụp Playwright trên 4 kích thước màn hình và Phiếu nghiệm thu Tầng 3, rồi bấm **Phê duyệt Cổng 3**.
+5. **Xem trước & Bàn giao sản phẩm (GĐ 5):** Bấm **Khởi chạy Preview** (mở ứng dụng Web tại `http://127.0.0.1:81xx`), **Build APK CI** (với dự án Flutter) hoặc **Tải Handover ZIP** để xuất trọn bộ mã nguồn sạch kèm hồ sơ kỹ thuật.
 
 ---
 
-## 2. Hướng dẫn sử dụng
-
-### Bước 1: Xem nhanh trong 10 giây (không cần API Key)
-1. Mở **`http://127.0.0.1:8040`**, bấm **Tạo dự án mới** → **Nạp Dự án Mẫu (0 cần API Key)**.
-2. Mở lần lượt các tab **Hồ sơ & Sơ đồ**, **Bảng việc**, **Sự kiện** và **Bộ nhớ Công ty** để xem trọn bộ dữ liệu mẫu 5 giai đoạn.
-
-### Bước 2: Kết nối tài khoản AI & Phân công 6 vai trò
-1. Mở **`http://127.0.0.1:8060`**, tạo CLI Worker (`Codex`, `Antigravity` hoặc `Claude Code`), đăng nhập OAuth và chọn mô hình.
-2. Tại **`http://127.0.0.1:8040`** → tab **Đội ngũ AI**, bấm **Đồng bộ Worker** (hoặc thêm API Key, tự mã hóa Fernet) rồi gán cho 6 vai trò (`PM`, `BA`, `Architect`, `Coding`, `QA`, `Deploy`).
-3. Ghép 2 họ mô hình khác nhau giữa tác giả và người phản biện để bật **Cross-AI Review**, đồng thời có thể bật 2 đến 3 ghế Coding song song (`dev_1..dev_3`) và chuỗi dự phòng failover.
-
-### Bước 3: Chạy dự án thực tế qua 5 giai đoạn
-1. **Khởi tạo & Cổng 1 (GĐ 0-1):** Tạo dự án từ 4 mẫu stack (`FastAPI`, `React/Vite`, `Fullstack`, `Flutter`) hoặc **Nhập kho Git có sẵn**; chọn mức tự chủ (`Steer`, `Semi-Auto`, `Autonomous`), trao đổi với PM và duyệt `Requirement` tại Cổng 1.
-2. **Thiết kế & Cổng 2 (GĐ 2):** Kiểm tra `ADR`, `API Contract`, `Task Contract (Wave DAG)` cùng điểm phủ `Spec-Kit` rồi duyệt Cổng 2 để mở khóa thi công.
-3. **Thi công song song (GĐ 3):** Theo dõi tiến trình trên thanh **Live Flight Tracker** và **Kanban**; bấm thẳng mã commit trong `Source Code` để xem **Git Commit Diff** tô màu ngay trên trình duyệt.
-4. **Kiểm thử & Cổng 3 (GĐ 4):** Đọc `Test Result` gồm unit test trong Sandbox khóa mạng (`--network none`), ảnh chụp Playwright 4 kích thước và Phiếu nghiệm thu Tầng 3, sau đó duyệt Cổng 3.
-5. **Xem trước & Bàn giao (GĐ 5):** Bấm **Khởi chạy Preview** (`:81xx`), **Build APK CI** (với Flutter) hoặc **Tải Handover ZIP** để xuất mã nguồn sạch kèm toàn bộ hồ sơ.
-
----
-
-Tài liệu kỹ thuật khác: [PROJECT_MAP.md](PROJECT_MAP.md) · [AGENTS.md](AGENTS.md) · [DOCKER_GUIDE.md](DOCKER_GUIDE.md) · Cổng tài liệu offline tại `http://127.0.0.1:8040/docs`.
+Tài liệu kỹ thuật tham khảo thêm: [PROJECT_MAP.md](PROJECT_MAP.md) · [AGENTS.md](AGENTS.md) · [DOCKER_GUIDE.md](DOCKER_GUIDE.md) · Cổng tài liệu offline tại `http://127.0.0.1:8040/docs`.
