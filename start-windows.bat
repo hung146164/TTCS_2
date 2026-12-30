@@ -37,6 +37,20 @@ if not exist "studio_vault\00_INBOX_THA_VAO_DAY" (
 
 if "%WEB_PORT%"=="" set WEB_PORT=8040
 
+set NEED_BUILD=0
+docker image inspect ai-orchestrator-codex:latest >nul 2>&1 || set NEED_BUILD=1
+docker image inspect ai-orchestrator-antigravity:latest >nul 2>&1 || set NEED_BUILD=1
+docker image inspect ai-orchestrator-sandbox:latest >nul 2>&1 || set NEED_BUILD=1
+if "!NEED_BUILD!"=="1" (
+    echo [0/3] Lan chay dau: dang tu dong build anh CLI Worker va Sandbox loi...
+    docker compose --profile images build codex antigravity sandbox
+    if errorlevel 1 (
+        echo [LOI] Khong the build anh Worker/Sandbox. Kiem tra ket noi mang va chay lai.
+        pause
+        exit /b 1
+    )
+)
+
 echo [1/3] Dang dung va khoi dong cac dich vu nen tang (Postgres, Orchestrator, Manager)...
 docker compose up -d --build
 if errorlevel 1 (

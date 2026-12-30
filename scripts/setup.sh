@@ -68,10 +68,23 @@ fi
 mkdir -p studio_vault/00_INBOX_THA_VAO_DAY
 
 if [ "$BUILD_SANDBOXES" = "1" ] || [ "${1:-}" = "--with-sandboxes" ]; then
-  echo "▶ [1/3] Build sẵn các ảnh Sandbox & Worker (--profile images)..."
-  docker compose --profile images build
+  echo "▶ [1/3] Build đầy đủ các ảnh CLI Worker & Sandbox (--profile images)..."
+  docker compose --profile images build codex antigravity sandbox sandbox-node sandbox-qa
 else
-  echo "▶ [1/3] Bỏ qua build ảnh Sandbox nặng (có thể chạy sau: bash scripts/setup.sh --with-sandboxes)"
+  MISSING_CORE=()
+  for pair in "codex:ai-orchestrator-codex:latest" "antigravity:ai-orchestrator-antigravity:latest" "sandbox:ai-orchestrator-sandbox:latest"; do
+    svc="${pair%%:*}"
+    img="${pair#*:}"
+    if ! docker image inspect "$img" >/dev/null 2>&1; then
+      MISSING_CORE+=("$svc")
+    fi
+  done
+  if [ "${#MISSING_CORE[@]}" -gt 0 ]; then
+    echo "▶ [1/3] Lần chạy đầu: đang tự động build các ảnh cần thiết (${MISSING_CORE[*]})..."
+    docker compose --profile images build "${MISSING_CORE[@]}"
+  else
+    echo "▶ [1/3] Đã có sẵn các ảnh Worker & Sandbox lõi (thêm --with-sandboxes để build thêm Node/Playwright QA)."
+  fi
 fi
 
 echo "▶ [2/3] Khởi động cụm dịch vụ chính (Postgres 17, Orchestrator :${WEB_PORT}, Worker Manager :8060)..."

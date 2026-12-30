@@ -217,7 +217,14 @@ def create(body: Create):
     with lock:
         wid = uuid.uuid4().hex
         image, directory, _ = TEMPLATES[body.provider]
-        client.images.get(image)
+        try:
+            client.images.get(image)
+        except docker.errors.ImageNotFound:
+            raise HTTPException(
+                409,
+                f'Chưa build ảnh Docker cho {body.provider} ({image}). '
+                f'Hãy chạy: docker compose --profile images build {body.provider} (thêm sudo trên Linux nếu cần) rồi thử lại.',
+            )
         volume_name = 'ai-worker-' + wid + '-auth'
         volume = client.volumes.create(volume_name, labels={LABEL: wid})
         obj = None
