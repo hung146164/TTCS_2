@@ -24,6 +24,13 @@ if errorlevel 1 (
     exit /b 1
 )
 
+if not exist ".env" (
+    if exist ".env.example" (
+        copy /y ".env.example" ".env" >nul
+        echo [OK] Da tu tao tep .env tu .env.example
+    )
+)
+
 if not exist "studio_vault\00_INBOX_THA_VAO_DAY" (
     mkdir "studio_vault\00_INBOX_THA_VAO_DAY" >nul 2>&1
 )

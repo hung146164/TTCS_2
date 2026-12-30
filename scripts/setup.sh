@@ -21,12 +21,41 @@ if ! docker compose version >/dev/null 2>&1; then
 fi
 
 if ! docker info >/dev/null 2>&1; then
+  DOCKER_BIN="$(command -v docker || true)"
+  DOCKER_ERR="$(docker info 2>&1 || true)"
   echo "❌ Chưa kết nối được Docker Daemon." >&2
-  echo "   • Windows/macOS: hãy mở Docker Desktop." >&2
-  echo "   • Linux (lỗi permission denied với docker.sock): chạy 2 lệnh sau rồi chạy lại:" >&2
-  echo "       sudo systemctl enable --now docker && sudo usermod -aG docker \"\$USER\"" >&2
-  echo "       newgrp docker" >&2
+
+  if [[ "$(uname -s)" == "Darwin" ]]; then
+    echo "   • macOS: Hãy mở ứng dụng Docker Desktop và đợi biểu tượng sẵn sàng rồi chạy lại." >&2
+  elif [[ "$DOCKER_BIN" == *"/snap/"* ]] || (command -v snap >/dev/null 2>&1 && snap list docker >/dev/null 2>&1); then
+    echo "   • Phát hiện Docker cài qua Snap ($DOCKER_BIN)." >&2
+    echo "   • Chạy 4 lệnh sau để cấp quyền nhóm docker rồi chạy lại bash scripts/setup.sh:" >&2
+    echo "       sudo addgroup --system docker" >&2
+    echo "       sudo adduser \"\$USER\" docker" >&2
+    echo "       sudo snap disable docker && sudo snap enable docker" >&2
+    echo "       newgrp docker" >&2
+    echo "   • Hoặc chạy nhanh ngay bằng quyền root: sudo bash scripts/setup.sh" >&2
+  elif command -v systemctl >/dev/null 2>&1 && systemctl --user list-unit-files docker-desktop.service >/dev/null 2>&1; then
+    echo "   • Phát hiện Docker Desktop for Linux chưa bật. Chạy:" >&2
+    echo "       systemctl --user start docker-desktop" >&2
+  elif command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files docker.service >/dev/null 2>&1; then
+    echo "   • Phát hiện Docker Engine (systemd)." >&2
+    echo "   • Chạy 2 lệnh sau để bật Docker và cấp quyền cho user hiện tại:" >&2
+    echo "       sudo systemctl enable --now docker && sudo usermod -aG docker \"\$USER\"" >&2
+    echo "       newgrp docker" >&2
+  else
+    echo "   • Không tìm thấy dịch vụ Docker Engine đang chạy ($DOCKER_ERR)." >&2
+    echo "   • Nếu dùng Ubuntu/Debian, cài Docker Engine bản chuẩn:" >&2
+    echo "       sudo apt update && sudo apt install -y docker.io docker-compose-v2" >&2
+    echo "       sudo systemctl enable --now docker && sudo usermod -aG docker \"\$USER\" && newgrp docker" >&2
+  fi
   exit 1
+fi
+
+# Auto-create .env from .env.example on first run
+if [ ! -f .env ] && [ -f .env.example ]; then
+  cp .env.example .env
+  echo "▶ Đã tự tạo tệp .env từ .env.example"
 fi
 
 # Check RAM recommendation (non-blocking warning)
