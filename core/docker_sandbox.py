@@ -304,6 +304,7 @@ class DockerSandboxRunner:
             image=image or self.sandbox_image,
             network_mode="bridge",
             timeout_seconds=timeout_seconds,
+            env_extra=["NPM_CONFIG_CACHE=/tmp/.npm", "PIP_CACHE_DIR=/tmp/.pip"],
         )
 
     def scaffold_flutter_project(self, *, project_id: str, timeout_seconds: int = 60) -> dict[str, Any]:

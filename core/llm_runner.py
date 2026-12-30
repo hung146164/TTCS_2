@@ -774,6 +774,7 @@ class RoleLLMRunner:
         seat: str | None = None,
         execution_id: str = "",
         session_id: str = "",
+        allow_network: bool = False,
     ) -> tuple[str, dict[str, Any]]:
         """Run a multi-turn Agentic CLI coding session inside an isolated worktree, with failover across managed fallbacks."""
         chain = self.resolve_failover_chain(role, seat)
@@ -817,6 +818,7 @@ class RoleLLMRunner:
                             "workdir_rel": workdir_rel,
                             "timeout_seconds": timeout_seconds,
                             "execution_id": execution_id,
+                            "allow_network": bool(allow_network),
                         }
                         if session_id and idx == 0:
                             agentic_payload["session_id"] = session_id

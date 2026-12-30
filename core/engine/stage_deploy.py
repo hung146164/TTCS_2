@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
 from typing import Any
 
@@ -153,6 +154,30 @@ class DeployStageMixin:
                         )
                     except Exception as fb_exc:
                         flutter_build_res = {"ok": False, "exit_code": 1, "logs": str(fb_exc), "duration_s": 0.0}
+
+        if not is_flutter and policy.get("network_install") == "allow" and self.sandbox.enabled and hasattr(self.sandbox, "run_install"):
+            try:
+                ws_dir_dep = self.workspace_mgr.project_dir(project_id)
+                safe_pid_dep = re.sub(r"[^A-Za-z0-9._-]", "_", project_id)
+                dep_cmds: list[str] = []
+                if (ws_dir_dep / "requirements.txt").is_file() and not (ws_dir_dep / ".py_deps").is_dir():
+                    dep_cmds.append(
+                        f"mkdir -p /workspaces/{safe_pid_dep}/.py_deps && pip install --no-cache-dir --upgrade --target /workspaces/{safe_pid_dep}/.py_deps -r requirements.txt"
+                    )
+                if (ws_dir_dep / "package.json").is_file() and not (ws_dir_dep / "node_modules").is_dir():
+                    dep_cmds.append("npm install --no-audit --no-fund")
+                if dep_cmds:
+                    self._emit_progress(project_id, job, "2.6/3 Đang cài gói phụ thuộc (Pha 1 có mạng) trước khi mở Local Preview…")
+                    await asyncio.to_thread(
+                        self.sandbox.run_install,
+                        project_id=project_id,
+                        workdir_rel=safe_pid_dep,
+                        commands=dep_cmds,
+                        timeout_seconds=120,
+                        image=stack_spec.sandbox_image,
+                    )
+            except Exception:
+                pass
 
         if self.sandbox.enabled:
             try:

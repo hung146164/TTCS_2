@@ -115,7 +115,7 @@ DOM_AUDIT_JS = r"""(label) => {
     }
     return document.documentElement.dataset.theme === 'dark' ? { r: 11, g: 13, b: 16, a: 1 } : { r: 255, g: 255, b: 255, a: 1 };
   };
-  const contrastTargets = scope.querySelectorAll('.msg-block.user .msg-text, .stage-review-banner, .blueprint-head, .blueprint-zone, .decision-card h3, .card-surface > strong');
+  const contrastTargets = scope.querySelectorAll('.msg-block.user .msg-text, .stage-review-banner, .blueprint-head, .blueprint-zone, .decision-card h3, .card-surface > strong, .role-pool-code, .tour-popover, .reasoning-card > summary, .md-body h3, .md-body h4, .md-body h5');
   for (const el of contrastTargets) {
     const r = el.getBoundingClientRect();
     if (r.width === 0 || r.height === 0) continue;
@@ -151,7 +151,7 @@ def run_audit() -> int:
             page.on("console", lambda m: console_errors.append(f"[{vp_name}] {m.text}") if m.type == "error" else None)
             page.on("response", lambda r: http_errors.append(f"[{vp_name}] HTTP {r.status} {r.url}") if r.status >= 400 else None)
 
-            page.goto(BASE_URL, wait_until="domcontentloaded", timeout=20000)
+            page.goto(f"{BASE_URL}/?tour=0", wait_until="domcontentloaded", timeout=20000)
             page.wait_for_timeout(1800)
 
             def check(name: str):
@@ -168,6 +168,28 @@ def run_audit() -> int:
                 if theme_val != "dark":
                     report.append({"label": f"{vp_name}::dark_theme_toggle", "issue_count": 1, "issues": [{"kind": "theme_switch_failed", "selector": "#themeSegmented", "detail": f"expected dark, got {theme_val}"}]})
                 check("tab_workspace_dark")
+                # Check policy-grid selects are not overly narrow/clipped when expanded
+                pol_sum = page.locator('.context-drawer details.drawer-collapse summary')
+                if pol_sum.is_visible():
+                    pol_sum.click()
+                    page.wait_for_timeout(150)
+                    pol_narrow = page.evaluate("() => [...document.querySelectorAll('.policy-grid select')].filter(s => s.getBoundingClientRect().width > 0 && s.getBoundingClientRect().width < 180).length")
+                    if pol_narrow > 0:
+                        report.append({"label": f"{vp_name}::policy_grid_width", "issue_count": 1, "issues": [{"kind": "policy_select_clipped", "selector": ".policy-grid select", "detail": f"{pol_narrow} selects narrower than 180px"}]})
+                    pol_sum.click()
+                    page.wait_for_timeout(100)
+                # Replay Guided Tour check on desktop
+                if vp_name == "desktop_1280" and page.locator('#startGuidedTourBtn').is_visible():
+                    page.click('#startGuidedTourBtn')
+                    page.wait_for_timeout(300)
+                    if not page.locator('#orchTourRoot').is_visible():
+                        report.append({"label": f"{vp_name}::tour_open", "issue_count": 1, "issues": [{"kind": "tour_not_visible", "selector": "#orchTourRoot", "detail": "Tour did not open"}]})
+                    else:
+                        check("workspace_guided_tour_dark")
+                        page.click('#tourNextBtn')
+                        page.wait_for_timeout(220)
+                        page.click('#tourSkipBtn')
+                        page.wait_for_timeout(150)
                 page.locator('#themeSegmented [data-theme-set="light"]').click()
                 page.wait_for_timeout(150)
 
@@ -234,13 +256,33 @@ def run_audit() -> int:
                     btn.click()
                     page.wait_for_timeout(650)
                     check(f"tab_{tab_id}")
+                    if tab_id == "ai" and page.locator('#themeSegmented [data-theme-set="dark"]').is_visible():
+                        page.locator('#themeSegmented [data-theme-set="dark"]').click()
+                        page.wait_for_timeout(180)
+                        check("tab_ai_dark")
+                        if not page.locator('#autoAssignRolesBtn').is_visible():
+                            report.append({"label": f"{vp_name}::tab_ai_auto_assign", "issue_count": 1, "issues": [{"kind": "missing_control", "selector": "#autoAssignRolesBtn", "detail": "Auto-assign button not visible"}]})
+                        page.locator('#themeSegmented [data-theme-set="light"]').click()
+                        page.wait_for_timeout(120)
 
-            # Worker Manager (:8060) on desktop
+            # Worker Manager (:8060) on desktop (both dark & light + SVG picker + guided tour)
             if vp_name == "desktop_1280":
                 try:
-                    page.goto(MANAGER_URL, wait_until="domcontentloaded", timeout=10000)
+                    page.goto(f"{MANAGER_URL}/?theme=dark&tour=0", wait_until="domcontentloaded", timeout=10000)
                     page.wait_for_timeout(1200)
-                    check("worker_manager_8060")
+                    svg_cnt = page.evaluate("() => document.querySelectorAll('#providerPicker svg').length")
+                    if svg_cnt < 3:
+                        report.append({"label": "worker_manager_8060_svgs", "issue_count": 1, "issues": [{"kind": "missing_brand_svg", "selector": "#providerPicker svg", "detail": f"expected >=3 SVGs, got {svg_cnt}"}]})
+                    check("worker_manager_8060_dark")
+                    if page.locator('#mgrTourBtn').is_visible():
+                        page.click('#mgrTourBtn')
+                        page.wait_for_timeout(300)
+                        check("worker_manager_8060_tour")
+                        page.click('#mTourSkip')
+                        page.wait_for_timeout(150)
+                    page.goto(f"{MANAGER_URL}/?theme=light&tour=0", wait_until="domcontentloaded", timeout=10000)
+                    page.wait_for_timeout(900)
+                    check("worker_manager_8060_light")
                 except Exception as exc:
                     report.append({"label": "worker_manager_8060", "issue_count": 1, "issues": [{"kind": "unreachable", "selector": MANAGER_URL, "detail": str(exc)}]})
 

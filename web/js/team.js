@@ -4,18 +4,65 @@
  * LoadedBy: web/index.html (6/6)
  */
 /* ==================== TAB 5: LIVE AI MANAGEMENT ==================== */
-function getWorkerQuotaShort(conn) {
-  if (!conn || conn.provider !== 'managed' || !Array.isArray(liveWorkers)) return '';
+/* ==================== PROVIDER BRAND SVG HELPERS (100% OFFLINE) ==================== */
+let activeRoleFilter = 'all';
+
+function getProviderBrand(connOrProvider, modelHint = '') {
+  const conn = typeof connOrProvider === 'object' && connOrProvider ? connOrProvider : null;
+  let rawProv = String(conn ? (conn.cli_tool || conn.provider || '') : (connOrProvider || '')).toLowerCase();
+  const model = String(conn ? (conn.model || modelHint || '') : modelHint).toLowerCase();
+  if (conn && conn.provider === 'managed' && Array.isArray(liveWorkers)) {
+    const w = liveWorkers.find((x) => x.id === conn.endpoint);
+    if (w && w.provider) rawProv = String(w.provider).toLowerCase();
+  }
+  if (rawProv.includes('codex') || rawProv.includes('openai') || model.startsWith('gpt-') || model.startsWith('o1') || model.startsWith('o3') || model.startsWith('o4')) {
+    return {
+      key: 'openai',
+      label: 'OpenAI',
+      family: 'openai',
+      svg: '<svg class="prov-svg" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3.2c2.2 0 4.1 1.2 5.1 3a5.7 5.7 0 0 1 3.7 7.1 5.7 5.7 0 0 1-4.8 7.5 5.7 5.7 0 0 1-7.8 0 5.7 5.7 0 0 1-4.8-7.5 5.7 5.7 0 0 1 3.7-7.1c1-1.8 2.9-3 5.1-3z"/><circle cx="12" cy="12" r="2.6"/></svg>',
+    };
+  }
+  if (rawProv.includes('antigravity') || rawProv.includes('gemini') || rawProv.includes('google') || model.includes('gemini')) {
+    return {
+      key: 'google',
+      label: 'Google',
+      family: 'google',
+      svg: '<svg class="prov-svg" viewBox="0 0 24 24" width="15" height="15" fill="currentColor" aria-hidden="true"><path d="M12 2.2c.4 4.8 4.4 8.8 9.2 9.8-4.8 1-8.8 5-9.2 9.8-.4-4.8-4.4-8.8-9.2-9.8 4.8-1 8.8-5 9.2-9.8z"/></svg>',
+    };
+  }
+  if (rawProv.includes('claude') || rawProv.includes('anthropic') || model.includes('claude')) {
+    return {
+      key: 'anthropic',
+      label: 'Anthropic',
+      family: 'anthropic',
+      svg: '<svg class="prov-svg" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M12 3v18M3 12h18M5.6 5.6l12.8 12.8M18.4 5.6L5.6 18.4"/></svg>',
+    };
+  }
+  return {
+    key: 'api',
+    label: rawProv.includes('groq') ? 'Groq' : 'API',
+    family: rawProv || 'api',
+    svg: '<svg class="prov-svg" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 2L4.5 13H11l-1 9L19.5 11H13l1-9z"/></svg>',
+  };
+}
+
+function getWorkerQuotaValue(conn) {
+  if (!conn || conn.provider !== 'managed' || !Array.isArray(liveWorkers)) return null;
   const w = liveWorkers.find((x) => x.id === conn.endpoint);
-  if (!w) return '';
+  if (!w) return null;
   const limits = w.account?.quota?.limits || [];
   const first = limits[0];
-  if (!first) return '';
+  if (!first) return null;
   const rem = typeof first.remaining_percent === 'number'
     ? first.remaining_percent
     : (typeof first.used_percent === 'number' ? 100 - first.used_percent : null);
-  if (rem === null) return '';
-  return ` · ${Math.round(Math.max(0, Math.min(100, rem)))}%`;
+  return rem === null ? null : Math.round(Math.max(0, Math.min(100, rem)));
+}
+
+function getWorkerQuotaShort(conn) {
+  const val = getWorkerQuotaValue(conn);
+  return val === null ? '' : ` · ${val}%`;
 }
 
 function renderLiveSidebars() {
@@ -173,7 +220,76 @@ function updateRolesSaveControls() {
     badge.hidden = !dirty;
     badge.className = 'tag warn';
   }
-  if (saveBtn) saveBtn.disabled = !dirty;
+  if (saveBtn) {
+    saveBtn.disabled = !dirty;
+    saveBtn.className = dirty ? 'btn sm btn-brand-cta' : 'btn sm primary';
+  }
+  const stickyBar = $('#stickyRolesSaveBar');
+  if (stickyBar) stickyBar.hidden = !dirty;
+}
+
+function autoAssignOptimalRoles() {
+  if (!aiState || !draftRolePools) return;
+  const healthy = (aiState.connections || []).filter((c) => c.status === 'ok');
+  const pool = healthy.length ? healthy : (aiState.connections || []).filter((c) => c.status !== 'error');
+  if (!pool.length) {
+    toast('Chưa có kết nối AI nào khả dụng. Hãy tạo/đăng nhập Worker hoặc thêm API Key trước.');
+    return;
+  }
+  const byFamily = new Map();
+  for (const c of pool) {
+    const fam = getProviderBrand(c).family;
+    if (!byFamily.has(fam)) byFamily.set(fam, []);
+    byFamily.get(fam).push(c);
+  }
+  const families = [...byFamily.keys()];
+  const famA = byFamily.get(families[0]) || [];
+  const famB = families.length > 1 ? byFamily.get(families[1]) : [];
+
+  const pickWithFallback = (primaryPool, altPool, maxFb = 2) => {
+    const ordered = [...primaryPool, ...altPool.filter((c) => !primaryPool.some((x) => x.id === c.id))];
+    const main = ordered[0];
+    const fbs = ordered.slice(1, 1 + maxFb).map((c) => c.id);
+    return { main: main ? main.id : '', fbs };
+  };
+
+  for (const role of (aiState.roles || [])) {
+    const spec = getRoleSpec(role);
+    const target = draftRolePools[role];
+    if (!target) continue;
+    if (role === 'Coding') {
+      const devCount = Math.min(spec.max_active || 3, Math.max(1, Math.min(2, pool.length)));
+      const ordered = [...famA, ...famB, ...pool.filter((c) => !famA.includes(c) && !famB.includes(c))];
+      const unique = [];
+      for (const c of ordered) {
+        if (!unique.some((u) => u.id === c.id)) unique.push(c);
+      }
+      target.active_limit = devCount;
+      const actives = unique.slice(0, devCount).map((c) => c.id);
+      const fallbacks = unique.slice(devCount, devCount + 2).map((c) => c.id);
+      target.slots = [...actives, ...fallbacks];
+    } else if (role === 'QA' || role === 'Architect') {
+      // Cross-AI preference: pick a distinct model family from Coding primary when available
+      const pref = famB.length ? famB : famA;
+      const alt = famB.length ? famA : [];
+      const res = pickWithFallback(pref, alt, 2);
+      target.active_limit = 1;
+      target.slots = [res.main, ...res.fbs];
+    } else {
+      const pref = role === 'PM' && famB.length ? famB : famA;
+      const alt = role === 'PM' && famB.length ? famA : famB;
+      const res = pickWithFallback(pref, alt, 2);
+      target.active_limit = 1;
+      target.slots = [res.main, ...res.fbs];
+    }
+  }
+  clearRolesError();
+  renderAI();
+  toast(
+    families.length >= 2
+      ? `Đã tự động phân công tối ưu (${families.join(' ↔ ')} Cross-AI). Kiểm tra rồi bấm Lưu cấu hình.`
+      : 'Đã tự động phân công đều các kết nối hiện có. Kiểm tra rồi bấm Lưu cấu hình.'
+  );
 }
 
 function pickUnusedHealthyConnection(role) {
@@ -318,6 +434,10 @@ function renderRoleSlotRow(role, idx, cid, pool, spec, dupSet) {
     isDead ? 'is-dead' : '',
   ].filter(Boolean).join(' ');
 
+  const connBrand = conn ? getProviderBrand(conn) : null;
+  const quotaVal = conn ? getWorkerQuotaValue(conn) : null;
+  const quotaCls = quotaVal === null ? '' : (quotaVal <= 15 ? 'critical' : quotaVal <= 35 ? 'low' : 'ok');
+
   return `
     <div class="${rowClasses}" draggable="true" data-slot-row="1" data-role="${esc(role)}" data-index="${idx}">
       <div class="slot-drag-handle" title="Kéo thả để sắp xếp thứ tự hoặc kéo qua ranh giới" aria-label="Kéo thả">⋮⋮</div>
@@ -326,11 +446,15 @@ function renderRoleSlotRow(role, idx, cid, pool, spec, dupSet) {
         <span class="slot-badge-sub">${esc(badgeSub)}</span>
       </div>
       <div class="slot-select-wrap">
-        <select data-pool-select="1" data-role="${esc(role)}" data-index="${idx}">
-          ${renderConnectionOptions(cid, isFallback ? 'Chọn model dự phòng…' : 'Chưa gắn AI')}
-        </select>
-        ${isDead ? '<div class="slot-warn-note danger">⚠ Kết nối đang lỗi — hãy đổi model khác hoặc bấm Kiểm tra lại.</div>' : ''}
-        ${!isDead && isDup ? '<div class="slot-warn-note">⚠ Trùng kết nối trong cùng vai trò — nên chọn model khác để chạy song song / dự phòng thực sự.</div>' : ''}
+        <div class="slot-select-line">
+          ${connBrand ? `<span class="prov-badge prov-${esc(connBrand.key)}" title="${esc(connBrand.label)}">${connBrand.svg}</span>` : '<span class="prov-badge prov-empty" aria-hidden="true">○</span>'}
+          <select data-pool-select="1" data-role="${esc(role)}" data-index="${idx}">
+            ${renderConnectionOptions(cid, isFallback ? 'Chọn model dự phòng…' : 'Chưa gắn AI')}
+          </select>
+          ${quotaVal !== null ? `<span class="slot-quota-pill ${quotaCls}" title="Hạn mức còn lại">${quotaVal}%</span>` : ''}
+        </div>
+        ${isDead ? '<div class="slot-warn-note danger">⚠ Kết nối đang lỗi: hãy đổi model khác hoặc bấm Kiểm tra lại.</div>' : ''}
+        ${!isDead && isDup ? '<div class="slot-warn-note">⚠ Trùng kết nối trong cùng vai trò: nên chọn model khác để chạy song song / dự phòng thực sự.</div>' : ''}
       </div>
       <div style="display:grid;place-items:center">${statusDot(conn?.status || '')}</div>
       <div class="slot-actions">
@@ -408,7 +532,7 @@ function renderRolePoolCard(role) {
       <div class="role-pool-head">
         <div class="role-pool-title-wrap">
           <div class="role-pool-title-row">
-            <span class="role-pool-code ${role === 'Coding' ? 'coding' : ''}">${esc(role)}</span>
+            <span class="role-pool-code role-code-${esc(role.toLowerCase())}">${esc(role)}</span>
             <strong>${esc(spec.title || role)}</strong>
           </div>
           <p class="role-pool-desc">${esc(spec.description || ROLE_DESC[role] || '')}</p>
@@ -599,6 +723,84 @@ function wireRolePoolEvents() {
   });
 }
 
+function renderTeamHealthBanner() {
+  const host = $('#teamHealthBanner');
+  if (!host || !aiState || !draftRolePools) return;
+  const roles = aiState.roles || [];
+  const conns = aiState.connections || [];
+  const okConns = conns.filter((c) => c.status === 'ok');
+  const errConns = conns.filter((c) => c.status === 'error');
+  const assignedRoles = roles.filter((r) => (draftRolePools[r]?.slots || []).slice(0, draftRolePools[r]?.active_limit || 1).some(Boolean));
+
+  const famSet = new Set();
+  const famLabels = new Map();
+  for (const r of roles) {
+    const firstCid = (draftRolePools[r]?.slots || [])[0];
+    const c = conns.find((x) => x.id === firstCid);
+    if (c) {
+      const b = getProviderBrand(c);
+      famSet.add(b.family);
+      famLabels.set(b.family, b.label);
+    }
+  }
+  const codingCid = (draftRolePools.Coding?.slots || [])[0];
+  const qaCid = (draftRolePools.QA?.slots || [])[0];
+  const codingConn = conns.find((x) => x.id === codingCid);
+  const qaConn = conns.find((x) => x.id === qaCid);
+  const crossPairOk = codingConn && qaConn && getProviderBrand(codingConn).family !== getProviderBrand(qaConn).family;
+  const crossTxt = crossPairOk
+    ? `✓ Phản biện khác họ: ${getProviderBrand(codingConn).label} ↔ ${getProviderBrand(qaConn).label}`
+    : (famSet.size >= 2
+      ? `● Đã có ${famSet.size} họ AI (${[...famLabels.values()].join(' · ')}): bấm Tự động phân công để ghép chéo Coding ↔ QA`
+      : '⚠ Đang dùng 1 họ AI duy nhất (nên thêm họ AI khác để Cross-AI Review)');
+
+  host.innerHTML = `
+    <div class="team-health-grid">
+      <div class="th-stat ${assignedRoles.length === roles.length ? 'is-ok' : 'is-warn'}">
+        <span class="th-label">Vai trò đã gắn</span>
+        <strong>${assignedRoles.length}/${roles.length}</strong>
+        <small>${assignedRoles.length === roles.length ? 'Đủ đội hình 6 vai trò' : 'Còn vai trò chưa gắn AI'}</small>
+      </div>
+      <div class="th-stat ${errConns.length ? 'is-err' : (okConns.length ? 'is-ok' : 'is-warn')}">
+        <span class="th-label">Kết nối sẵn sàng</span>
+        <strong>${okConns.length}/${conns.length}</strong>
+        <small>${errConns.length ? `${errConns.length} kết nối lỗi cần kiểm tra` : 'Tất cả kết nối ổn định'}</small>
+      </div>
+      <div class="th-cross ${crossPairOk ? 'is-ok' : (famSet.size >= 2 ? 'is-info' : 'is-warn')}">
+        <div class="th-label">Phản biện chéo (Cross-AI)</div>
+        <div class="th-cross-text">${esc(crossTxt)}</div>
+      </div>
+      <div class="th-actions">
+        <button type="button" class="btn sm btn-preview-cta" id="autoAssignRolesBtn" ${conns.length ? '' : 'disabled'}>⚡ Tự động phân công</button>
+      </div>
+    </div>`;
+  $('#autoAssignRolesBtn')?.addEventListener('click', autoAssignOptimalRoles);
+}
+
+function renderRoleFilterBar() {
+  const host = $('#roleFilterBar');
+  if (!host || !aiState || !draftRolePools) return;
+  const roles = aiState.roles || [];
+  if (activeRoleFilter !== 'all' && !roles.includes(activeRoleFilter)) activeRoleFilter = 'all';
+  const chips = [
+    `<button type="button" class="role-filter-chip ${activeRoleFilter === 'all' ? 'active' : ''}" data-role-filter="all">Tất cả (${roles.length})</button>`,
+    ...roles.map((r) => {
+      const p = draftRolePools[r];
+      const hasActive = (p?.slots || []).slice(0, p?.active_limit || 1).some(Boolean);
+      const hasErr = (p?.slots || []).some((cid) => aiState.connections.find((c) => c.id === cid && c.status === 'error'));
+      const dot = hasErr ? 'danger' : (hasActive ? 'ok' : 'warn');
+      return `<button type="button" class="role-filter-chip ${activeRoleFilter === r ? 'active' : ''}" data-role-filter="${esc(r)}"><span class="dot ${dot}"></span>${esc(r)}</button>`;
+    }),
+  ];
+  host.innerHTML = chips.join('');
+  host.querySelectorAll('[data-role-filter]').forEach((btn) => {
+    btn.onclick = () => {
+      activeRoleFilter = btn.dataset.roleFilter || 'all';
+      renderAI();
+    };
+  });
+}
+
 function renderAI() {
   if (!aiState) return;
   if (!draftRolePools) {
@@ -608,17 +810,21 @@ function renderAI() {
   $('#connections').innerHTML = aiState.connections.map((c) => {
     const waiting = busyConnections.has(c.id);
     const provName = aiState.catalog.find((p) => p.id === c.provider)?.name || c.provider;
+    const brand = getProviderBrand(c);
     const statusLabel = c.status === 'ok' ? 'Sẵn sàng' : (c.status === 'error' ? 'Lỗi / Chết' : 'Chưa kiểm tra');
     const statusCls = c.status === 'ok' ? 'ok' : (c.status === 'error' ? 'danger' : 'warn');
+    const qVal = getWorkerQuotaValue(c);
     return `
       <div class="conn-row">
-        <div style="padding-top:6px">${statusDot(waiting ? '' : c.status)}</div>
+        <div class="prov-badge prov-${esc(brand.key)}" title="${esc(brand.label)}">${brand.svg}</div>
         <div class="conn-copy">
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            ${statusDot(waiting ? '' : c.status)}
             <strong>${esc(c.name)}</strong>
             <span class="tag ${statusCls}" style="font-size:11px">${esc(statusLabel)}</span>
+            ${qVal !== null ? `<span class="slot-quota-pill ${qVal <= 15 ? 'critical' : qVal <= 35 ? 'low' : 'ok'}">${qVal}% quota</span>` : ''}
           </div>
-          <small>${esc(provName)} · <code>${esc(c.model || 'CLI default')}</code>${esc(getWorkerQuotaShort(c))}</small>
+          <small>${esc(brand.label)} · ${esc(provName)} · <code>${esc(c.model || 'CLI default')}</code></small>
           <small>${c.checked ? 'Kiểm tra: ' + new Date(c.checked * 1000).toLocaleString('vi-VN') : 'Chưa kiểm tra'} ${c.has_secret ? '· Key đã mã hóa' : ''}</small>
           ${c.status === 'error' ? `<details class="error-detail" open><summary>Chi tiết lỗi</summary>${esc(c.detail)}</details>` : ''}
         </div>
@@ -627,9 +833,17 @@ function renderAI() {
           <button class="btn sm ghost-danger" data-delete="${c.id}" ${waiting ? 'disabled' : ''}>Gỡ</button>
         </div>
       </div>`;
-  }).join('') || '<div class="muted" style="padding:12px 0">Chưa có kết nối nào. Hãy mở <b>Quản lý Worker &amp; API (:8060)</b> để tạo Worker hoặc thêm API Key, rồi bấm <b>Tải lại kết nối</b>.</div>';
+  }).join('') || `<div class="empty-ai-guide">
+    <strong>Chưa có kết nối AI nào</strong>
+    <p>Mở <b>Worker Manager (:8060)</b> để tạo &amp; đăng nhập CLI Worker (Codex, Antigravity, Claude Code) hoặc dán API Key, sau đó bấm <b>↻ Tải lại kết nối</b>.</p>
+    <a class="btn sm primary" href="${esc(aiState.manager_url || 'http://127.0.0.1:8060/')}" target="_blank" rel="noopener">Mở Worker Manager (:8060) ↗</a>
+  </div>`;
 
-  $('#roles').innerHTML = `<div class="role-pool-list">${aiState.roles.map((r) => renderRolePoolCard(r)).join('')}</div>`;
+  renderTeamHealthBanner();
+  renderRoleFilterBar();
+
+  const rolesToShow = activeRoleFilter === 'all' ? aiState.roles : aiState.roles.filter((r) => r === activeRoleFilter);
+  $('#roles').innerHTML = `<div class="role-pool-list">${rolesToShow.map((r) => renderRolePoolCard(r)).join('')}</div>`;
 
   $$('[data-test]').forEach((b) => { b.onclick = () => testConnection(b.dataset.test); });
   $$('[data-delete]').forEach((b) => { b.onclick = () => openRemoveDialog(b.dataset.delete); });
@@ -793,11 +1007,24 @@ $('#confirmRemove').onclick = async () => {
   }
 };
 
+$('#stickySaveRolesBtn')?.addEventListener('click', () => $('#saveRolesBtn')?.click());
+$('#stickyRevertRolesBtn')?.addEventListener('click', () => {
+  if (!aiState) return;
+  draftRolePools = buildDraftPoolsFromState(aiState);
+  clearRolesError();
+  renderAI();
+  toast('Đã hoàn tác thay đổi chưa lưu');
+});
+
 /* Live elapsed timer tick for active jobs (never resets or closes modals) */
 setInterval(() => {
   $$('[data-elapsed-since]').forEach((el) => {
     const iso = el.dataset.elapsedSince;
     if (!iso) return;
+    if (el.classList.contains('rt-timer')) {
+      el.textContent = elapsedSince(iso);
+      return;
+    }
     const prefix = el.id === 'activeJobTimer' ? 'Đang chạy · ' : 'Lượt này · ';
     el.textContent = prefix + elapsedSince(iso);
   });

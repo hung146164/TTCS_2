@@ -188,6 +188,20 @@ class PMBAStageMixin:
         if use_pm_resume:
             pm_invoke_kw["session_id"] = pm_sid
 
+        self.store.add_event(
+            project_id,
+            "PM",
+            "pm.thinking",
+            "Đang phân tích ngữ cảnh dự án và suy luận phản hồi...",
+            {
+                "job_id": job["id"],
+                "task_id": job["task_id"],
+                "files_read": list(workspace_key_files.keys()),
+                "evidence_count": len(evidences),
+                "stage": proj["stage"],
+                "resumed": use_pm_resume,
+            },
+        )
         pm_result, meta = await self.runner.invoke_json(**pm_invoke_kw)
         # Fencing check: if user cancelled this PM ticket while LLM was generating, do NOT post ghost reply or dispatch!
         if not self.store.verify_job_lease(job["id"], job.get("lease_token")):
@@ -202,7 +216,7 @@ class PMBAStageMixin:
             fresh_pol["pm_session"] = {"session_id": new_pm_sid, "worker_id": new_pm_wid}
             self.store.update_project(project_id, policy_json=fresh_pol)
 
-        actions = [f"{meta['connection_name']} · {meta['model']} · {elapsed}s", f"pm.intent={pm_result.intent}"]
+        actions = [f"{meta['connection_name']} · {meta['model']} · {elapsed}s", f"pm.intent={pm_result.intent}", f"job:{job['id']}"]
         if meta.get("resumed"):
             actions.append("pm.session_resumed")
         if pm_result.intent == "dispatch_ba":
@@ -307,6 +321,22 @@ class PMBAStageMixin:
         if pm_result.questions:
             reply_text += "\n\n" + "\n".join(f"{idx}. {q}" for idx, q in enumerate(pm_result.questions, start=1))
 
+        self.store.add_event(
+            project_id,
+            "PM",
+            "pm.completed",
+            f"PM hoàn tất trong {elapsed}s · {pm_result.intent}",
+            {
+                "job_id": job["id"],
+                "task_id": job["task_id"],
+                "intent": pm_result.intent,
+                "worker": meta["connection_name"],
+                "model": meta["model"],
+                "duration_s": elapsed,
+                "resumed": bool(meta.get("resumed")),
+                "usage": meta.get("usage") or {},
+            },
+        )
         self.store.add_message(
             project_id,
             sender="pm",

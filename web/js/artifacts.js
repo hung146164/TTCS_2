@@ -340,17 +340,11 @@ function renderSpecAnalysisView(data) {
 function formatDevSummary(text) {
   const raw = String(text || '').trim();
   if (!raw) return '';
-  const cleaned = raw
-    .replace(/\[([^\]]+)\]\(file:\/\/\/[^)]*?(?:#(L\d+(?:-L?\d+)?))?\)/g, (_, name, lines) => (
-      lines ? `\`${name}:${lines}\`` : `\`${name}\``
-    ))
-    .replace(/\/workspaces\/[a-f0-9]+\/\.worktrees\/[^/\s]+\//gi, '')
-    .replace(/\s+(\d+\.\s+)/g, '\n$1');
-  return esc(cleaned)
-    .replace(/`([^`\n]+)`/g, '<code>$1</code>')
-    .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
-    .replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s).,!?]|$)/g, '$1<em>$2</em>')
-    .replace(/\n/g, '<br>');
+  const cleaned = raw.replace(/\/workspaces\/[a-f0-9]+\/\.worktrees\/[^/\s]+\//gi, '');
+  if (typeof window.renderMarkdown === 'function') {
+    return `<div class="md-body md-compact">${window.renderMarkdown(cleaned)}</div>`;
+  }
+  return esc(cleaned).replace(/\n/g, '<br>');
 }
 
 function cleanSandboxLogs(logs) {

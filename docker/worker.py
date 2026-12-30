@@ -70,6 +70,7 @@ class RunAgenticTask(BaseModel):
     execution_id: str = Field(default='', max_length=64)
     session_id: str = Field(default='', max_length=128)
     reasoning_effort: str = Field(default='', max_length=24)
+    allow_network: bool = False
 
 
 WORKER_PROTOCOL_VERSION = '2.10'
@@ -1160,6 +1161,7 @@ async def run_agentic_task(body: RunAgenticTask):
             'PYTHONDONTWRITEBYTECODE': '1',
             'PYTHONUNBUFFERED': '1',
             'PYTHONPATH': f'.:/workspaces/{proj_root}/.py_deps',
+            'ALLOW_NETWORK_INSTALL': '1' if body.allow_network else '0',
         }
 
         async def _run_agentic_once(use_sid: str) -> tuple[int, bytes, bytes, str]:
@@ -1178,6 +1180,8 @@ async def run_agentic_task(body: RunAgenticTask):
                     ]
                     if eff_effort:
                         args.extend(['-c', f'model_reasoning_effort="{eff_effort}"'])
+                    if body.allow_network:
+                        args.extend(['-c', 'sandbox_workspace_write.network_access=true'])
                     if body.model:
                         args.extend(['--model', body.model])
                     args.extend([use_sid, '-'])
@@ -1189,6 +1193,8 @@ async def run_agentic_task(body: RunAgenticTask):
                     ]
                     if eff_effort:
                         args.extend(['-c', f'model_reasoning_effort="{eff_effort}"'])
+                    if body.allow_network:
+                        args.extend(['-c', 'sandbox_workspace_write.network_access=true'])
                     if body.model:
                         args.extend(['--model', body.model])
                     args.append('-')

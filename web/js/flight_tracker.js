@@ -205,6 +205,7 @@
         return;
       }
       _lastData = data;
+      window._lastFlightData = data;
       renderFlightTracker(data);
       clearTimeout(_pollTimer);
       if ((data.active_jobs || []).length > 0) {

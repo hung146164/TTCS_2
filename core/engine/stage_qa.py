@@ -136,6 +136,23 @@ class QAStageMixin:
                 FLUTTER_WEB_OFFLINE_FONT_CMD,
             ])
         else:
+            if policy.get("network_install") == "allow" and self.sandbox.enabled and hasattr(self.sandbox, "run_install"):
+                qa_install_cmds: list[str] = []
+                if "requirements.txt" in file_tree and not (repo_dir_check / ".py_deps").is_dir():
+                    qa_install_cmds.append(
+                        f"mkdir -p /workspaces/{safe_pid}/.py_deps && pip install --no-cache-dir --upgrade --target /workspaces/{safe_pid}/.py_deps -r requirements.txt"
+                    )
+                if has_pkg and not (repo_dir_check / "node_modules").is_dir():
+                    qa_install_cmds.append("npm install --no-audit --no-fund")
+                if qa_install_cmds:
+                    await asyncio.to_thread(
+                        self.sandbox.run_install,
+                        project_id=project_id,
+                        workdir_rel=safe_pid,
+                        commands=qa_install_cmds,
+                        timeout_seconds=120,
+                        image=stack_spec.sandbox_image,
+                    )
             if has_py:
                 qa_cmds.append("python3 -m compileall -q .")
             if has_py_tests:

@@ -2,7 +2,7 @@
 <script>
 (function(){try{var qs=new URLSearchParams(window.location.search).get('theme');if(qs==='system'||qs==='light'||qs==='dark'){localStorage.setItem('ai_orch_theme',qs);}var pref=localStorage.getItem('ai_orch_theme')||'system';var dark=pref==='dark'||(pref==='system'&&window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches);document.documentElement.dataset.themePref=pref;document.documentElement.dataset.theme=dark?'dark':'light';}catch(e){}})();
 </script>
-<style>*{box-sizing:border-box}body{margin:0;font:14px/1.55 system-ui;background:#f5f7fb;color:#243048}header{background:#fff;padding:14px 5%;border-bottom:1px solid #e1e5ef;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}header .hdr-nav{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.mgr-theme-seg{display:inline-flex;align-items:center;gap:2px;padding:2px;border-radius:999px;background:#eef1f7;border:1px solid #d9e0ec}.mgr-theme-opt{width:26px;height:24px;padding:0;border:0;border-radius:999px;background:transparent;color:#64748b;display:inline-grid;place-items:center}.mgr-theme-opt.active{background:#fff;color:#0f766e;box-shadow:0 1px 3px rgba(0,0,0,.14)}main{max-width:1240px;margin:auto;padding:24px 24px 40px}.mgr-tabs{display:flex;gap:8px;margin:18px 0 22px;border-bottom:1px solid #e1e5ef;padding-bottom:12px}.mgr-tab{background:#fff;border:1px solid #d9e0ec;padding:8px 16px;border-radius:8px;font-weight:600;color:#42526e}.mgr-tab.active{background:#625ce1;color:#fff;border-color:#625ce1}.api-layout{display:grid;grid-template-columns:minmax(320px,420px) 1fr;gap:22px;align-items:start}.api-form{display:flex;flex-direction:column;gap:12px;padding:0}.api-form label{display:grid;gap:5px;font-size:12px}.api-form input,.api-form select{width:100%;min-width:0}@media(max-width:860px){.api-layout{grid-template-columns:1fr}}h1{margin:0 0 6px;font-size:24px}h2{font-size:16px}p,small{color:#708098}button,input,select{font:inherit;border:1px solid #d9e0ec;padding:8px 12px;border-radius:8px;background:white}button{cursor:pointer}button:disabled{opacity:.5;cursor:wait}a{color:#625ce1}.primary{background:#625ce1;color:#fff;border-color:#625ce1}.danger{color:#b33344}form{display:flex;gap:10px;flex-wrap:wrap;padding:14px 0}label{display:grid;gap:4px;font-size:12px}label input{min-width:220px}.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(285px,1fr));gap:12px;align-items:start}.card{background:white;border:1px solid #e1e5ef;border-radius:12px;padding:16px;position:relative}.card h2{margin:0}.badge{display:inline-flex;align-items:center;gap:4px;background:#eef1f7;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:500;color:#42526e}.running{background:#ddf6e9;color:#176942}.actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:14px}.detail{overflow-wrap:anywhere;font-size:12px;white-space:pre-wrap}.detail-log{margin:8px 0 0;padding:8px 10px;border-radius:8px;background:#fff5f4;border:1px solid #f2dcd8;color:#9d2d37;font:11.5px/1.45 ui-monospace,monospace;max-height:150px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;user-select:text}.worker-note{margin:8px 0 0;padding:6px 9px;border-radius:7px;background:#f3f5fa;color:#42526e;font-size:11.5px;white-space:pre-wrap;overflow-wrap:anywhere}.worker-note.error{background:#fff5f4;border:1px solid #f2dcd8;color:#9d2d37}.worker-note.ok{background:#edf9f3;color:#176942}.status-error{color:#b33344}.status-ok{color:#176942}button[data-action="logs"]{opacity:1!important;cursor:pointer!important}
+<style>*{box-sizing:border-box}body{margin:0;font:14px/1.55 system-ui;background:#f5f7fb;color:#243048}header{background:#fff;padding:14px 5%;border-bottom:1px solid #e1e5ef;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}header .hdr-nav{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.mgr-theme-seg{display:inline-flex;align-items:center;gap:2px;padding:2px;border-radius:999px;background:#eef1f7;border:1px solid #d9e0ec}.mgr-theme-opt{width:26px;height:24px;padding:0;border:0;border-radius:999px;background:transparent;color:#64748b;display:inline-grid;place-items:center}.mgr-theme-opt.active{background:#fff;color:#0f766e;box-shadow:0 1px 3px rgba(0,0,0,.14)}main{max-width:1240px;margin:auto;padding:24px 24px 40px}.mgr-tabs{display:flex;gap:8px;margin:18px 0 22px;border-bottom:1px solid #e1e5ef;padding-bottom:12px}.mgr-tab{background:#fff;border:1px solid #d9e0ec;padding:8px 16px;border-radius:8px;font-weight:600;color:#42526e}.mgr-tab.active{background:#625ce1;color:#fff;border-color:#625ce1}.api-layout{display:grid;grid-template-columns:minmax(320px,420px) 1fr;gap:22px;align-items:start}.api-form{display:flex;flex-direction:column;gap:12px;padding:0}.api-form label{display:grid;gap:5px;font-size:12px}.api-form input,.api-form select{width:100%;min-width:0}@media(max-width:860px){.api-layout{grid-template-columns:1fr}}h1{margin:0 0 6px;font-size:24px}h2{font-size:16px}p,small{color:#708098}button,input,select{font:inherit;border:1px solid #d9e0ec;padding:8px 12px;border-radius:8px;background:white}button{cursor:pointer}button:disabled{opacity:.5;cursor:wait}a{color:#625ce1}.primary{background:#625ce1;color:#fff;border-color:#625ce1}.danger{color:#b33344}form{display:flex;gap:10px;flex-wrap:wrap;padding:14px 0}label{display:grid;gap:4px;font-size:12px}label input{min-width:220px}.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(310px,1fr));gap:12px;align-items:start}.card{background:white;border:1px solid #e1e5ef;border-radius:12px;padding:16px;position:relative}.card h2{margin:0}.badge{display:inline-flex;align-items:center;gap:4px;background:#eef1f7;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:500;color:#42526e}.running{background:#ddf6e9;color:#176942}.actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:14px}.detail{overflow-wrap:anywhere;font-size:12px;white-space:pre-wrap}.detail-log{margin:8px 0 0;padding:8px 10px;border-radius:8px;background:#fff5f4;border:1px solid #f2dcd8;color:#9d2d37;font:11.5px/1.45 ui-monospace,monospace;max-height:150px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;user-select:text}.worker-note{margin:8px 0 0;padding:6px 9px;border-radius:7px;background:#f3f5fa;color:#42526e;font-size:11.5px;white-space:pre-wrap;overflow-wrap:anywhere}.worker-note.error{background:#fff5f4;border:1px solid #f2dcd8;color:#9d2d37}.worker-note.ok{background:#edf9f3;color:#176942}.status-error{color:#b33344}.status-ok{color:#176942}button[data-action="logs"]{opacity:1!important;cursor:pointer!important}
 /* Compact Worker & API Card Layout + Overflow (...) Menu */
 .w-card{background:#fff;border:1px solid #e1e5ef;border-radius:12px;padding:13px 14px;position:relative;display:flex;flex-direction:column;gap:9px;transition:border-color .15s,box-shadow .15s}
 .w-card:hover{border-color:#cfd7e8;box-shadow:0 2px 10px rgba(36,48,72,.05)}
@@ -86,18 +86,120 @@ dialog{width:min(850px,calc(100% - 24px));max-height:90vh;padding:24px;border:1p
 [data-theme="dark"] .mgr-theme-opt{color:#9ca3af}
 [data-theme="dark"] .mgr-theme-opt.active{background:#0b0d10;color:#2dd4bf}
 [data-theme="dark"] #empty,[data-theme="dark"] #apiEmpty{border-color:#2e3748;color:#9ca3af}
-[data-theme="dark"] .danger,[data-theme="dark"] .status-error,[data-theme="dark"] #notice{color:#fb7185}
+[data-theme="dark"] .danger,[data-theme="dark"] .status-error,[data-theme="dark"] #notice.is-err{color:#fb7185}
+/* Brand SVG Picker, Smart Card CTA, Notices & Spotlight Guided Tour */
+.prov-picker{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;width:100%}
+@media(max-width:720px){.prov-picker{grid-template-columns:1fr}}
+.prov-opt{display:flex;align-items:flex-start;gap:11px;padding:12px 13px;border:1.5px solid #d9e0ec;border-radius:11px;background:#fff;text-align:left;cursor:pointer;transition:border-color .15s,background .15s,box-shadow .15s}
+.prov-opt:hover{border-color:#94a3b8;background:#f8fafc}
+.prov-opt.active{border-color:#625ce1;background:#f4f3ff;box-shadow:0 0 0 3px rgba(98,92,225,.14)}
+.prov-opt-icon,.w-prov-icon{width:34px;height:34px;border-radius:9px;display:inline-grid;place-items:center;flex:0 0 34px;border:1px solid #d9e0ec;background:#f1f5f9;color:#475569}
+.w-prov-icon{width:30px;height:30px;flex:0 0 30px;border-radius:8px}
+.prov-opt-icon.openai,.w-prov-icon.openai{color:#059669;background:rgba(16,163,127,.12);border-color:rgba(16,163,127,.35)}
+.prov-opt-icon.google,.w-prov-icon.google{color:#2563eb;background:rgba(59,130,246,.12);border-color:rgba(59,130,246,.35)}
+.prov-opt-icon.anthropic,.w-prov-icon.anthropic{color:#c2410c;background:rgba(217,119,87,.14);border-color:rgba(217,119,87,.35)}
+.prov-opt-icon.api,.w-prov-icon.api{color:#7c3aed;background:rgba(139,92,246,.12);border-color:rgba(139,92,246,.35)}
+.prov-opt-body{min-width:0;display:flex;flex-direction:column;gap:2px}
+.prov-opt-title{font-size:13.5px;font-weight:700;color:#1e2a3f;display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.prov-opt-desc{font-size:11.5px;color:#64748b;line-height:1.4}
+.prov-auth-pill{font-size:10px;font-weight:700;padding:1px 6px;border-radius:999px;background:#eef2f7;color:#475569;border:1px solid #d8e0eb}
+.create-shell{background:#fff;border:1px solid #e1e5ef;border-radius:13px;padding:16px;margin:14px 0 18px;display:flex;flex-direction:column;align-items:stretch!important;gap:12px}
+#create.create-shell{align-items:stretch!important}
+.create-row{display:flex;gap:10px;align-items:flex-end;flex-wrap:wrap;width:100%}
+.create-row label{flex:1;min-width:240px}
+.quick-name-chips{display:flex;gap:6px;align-items:center;flex-wrap:wrap;font-size:11.5px;color:#64748b;width:100%}
+.name-chip{padding:3px 9px;border-radius:999px;border:1px solid #d9e0ec;background:#f8fafc;color:#334155;font-size:11.5px;font-weight:600;cursor:pointer}
+.name-chip:hover{border-color:#625ce1;color:#625ce1;background:#f4f3ff}
+.setup-steps-bar{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin-bottom:14px}
+@media(max-width:720px){.setup-steps-bar{grid-template-columns:1fr}}
+.setup-step{display:flex;align-items:center;gap:9px;padding:9px 12px;border-radius:9px;border:1px solid #e1e5ef;background:#fff;font-size:12.2px;color:#475569;line-height:1.4}
+.setup-step-num{width:22px;height:22px;border-radius:50%;display:inline-grid;place-items:center;background:#eef2ff;color:#625ce1;font-size:11.5px;font-weight:700;flex:0 0 22px}
+.setup-step span{min-width:0}
+.setup-step strong{color:#1e293b;font-weight:650;white-space:nowrap}
+.mgr-notice{padding:9px 12px;border-radius:9px;font-size:12.5px;margin:0 0 14px;white-space:pre-wrap}
+.mgr-notice:empty{display:none}
+.mgr-notice.is-ok{background:#edf9f3;border:1px solid #a7f3d0;color:#065f46;font-weight:600}
+.mgr-notice.is-err{background:#fff5f4;border:1px solid #f2dcd8;color:#9d2d37}
+.w-card-foot{display:flex;gap:6px;align-items:center;padding-top:6px;border-top:1px solid #eef1f7;flex-wrap:wrap}
+.w-cta-btn{flex:1;min-width:110px;padding:6px 10px;font-size:12px;font-weight:650;border-radius:7px;display:inline-flex;align-items:center;justify-content:center;gap:5px}
+.w-cta-btn.login-needed{background:#625ce1;color:#fff;border-color:#625ce1}
+.w-cta-btn.login-needed:hover:not(:disabled){background:#514bd1}
+.api-prov-grid{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px}
+.api-prov-chip{display:inline-flex;align-items:center;gap:7px;padding:7px 11px;border-radius:9px;border:1.5px solid #d9e0ec;background:#fff;color:#334155;font-size:12.5px;font-weight:600;cursor:pointer}
+.api-prov-chip.active{border-color:#625ce1;background:#f4f3ff;color:#4338ca}
+.mgr-tour-btn{background:#fff;border:1px solid #d9e0ec;color:#42526e;font-weight:600;padding:7px 11px;border-radius:8px;font-size:12.5px}
+.mgr-tour-btn:hover{border-color:#625ce1;color:#625ce1}
+.tour-root{position:fixed;inset:0;z-index:9990;pointer-events:none}
+.tour-root[hidden]{display:none!important}
+.tour-scrim{position:fixed;background:rgba(7,10,16,.62);pointer-events:auto;transition:top .18s ease,left .18s ease,width .18s ease,height .18s ease}
+.tour-ring{position:fixed;border-radius:10px;border:2px solid #2dd4bf;box-shadow:0 0 0 4px rgba(45,212,191,.24);pointer-events:none;transition:top .18s ease,left .18s ease,width .18s ease,height .18s ease}
+.tour-popover{position:fixed;width:min(365px,calc(100vw - 24px));background:#fff;color:#1e293b;border:1px solid #cbd5e1;border-top:3px solid #625ce1;border-radius:12px;padding:14px 15px;box-shadow:0 18px 46px rgba(0,0,0,.35);pointer-events:auto;display:flex;flex-direction:column;gap:8px}
+.tour-pop-head{display:flex;align-items:center;justify-content:space-between}
+.tour-step-badge{font-size:11px;font-weight:700;padding:2px 8px;border-radius:999px;background:#eef2ff;color:#4f46e5}
+.tour-dots{display:flex;gap:5px}
+.tour-dot{height:4px;flex:1;border-radius:999px;background:#e2e8f0}
+.tour-dot.done{background:#a5b4fc}
+.tour-dot.active{background:#625ce1}
+.tour-title{margin:0;font-size:14.5px;font-weight:700}
+.tour-body{margin:0;font-size:12.6px;line-height:1.55;color:#475569}
+.tour-tip{font-size:11.6px;background:#f8fafc;border:1px solid #e2e8f0;border-left:3px solid #625ce1;border-radius:6px;padding:6px 9px;color:#334155}
+.tour-foot{display:flex;justify-content:space-between;align-items:center;padding-top:6px;border-top:1px solid #e2e8f0}
+.tour-nav{display:flex;gap:6px}
+[data-theme="dark"] .create-shell,[data-theme="dark"] .setup-step,[data-theme="dark"] .prov-opt,[data-theme="dark"] .api-prov-chip,[data-theme="dark"] .mgr-tour-btn,[data-theme="dark"] .name-chip{background:#151921;border-color:#2e3748;color:#e5e7eb}
+[data-theme="dark"] .prov-opt:hover{background:#1d2330;border-color:#4b5563}
+[data-theme="dark"] .prov-opt.active,[data-theme="dark"] .api-prov-chip.active{border-color:#2dd4bf;background:rgba(45,212,191,.1);box-shadow:0 0 0 3px rgba(45,212,191,.16);color:#f3f4f6}
+[data-theme="dark"] .prov-opt-title{color:#f3f4f6}
+[data-theme="dark"] .prov-opt-desc,[data-theme="dark"] .quick-name-chips{color:#9ca3af}
+[data-theme="dark"] .prov-auth-pill{background:#1f2633;border-color:#334155;color:#cbd5e1}
+[data-theme="dark"] .prov-opt-icon.openai,[data-theme="dark"] .w-prov-icon.openai{color:#34d399}
+[data-theme="dark"] .prov-opt-icon.google,[data-theme="dark"] .w-prov-icon.google{color:#60a5fa}
+[data-theme="dark"] .prov-opt-icon.anthropic,[data-theme="dark"] .w-prov-icon.anthropic{color:#fb923c}
+[data-theme="dark"] .prov-opt-icon.api,[data-theme="dark"] .w-prov-icon.api{color:#a78bfa}
+[data-theme="dark"] .setup-step-num{background:rgba(45,212,191,.16);color:#2dd4bf}
+[data-theme="dark"] .setup-step strong{color:#f3f4f6}
+[data-theme="dark"] .name-chip:hover{border-color:#2dd4bf;color:#2dd4bf;background:rgba(45,212,191,.1)}
+[data-theme="dark"] .mgr-notice.is-ok{background:rgba(74,222,128,.12);border-color:rgba(74,222,128,.35);color:#4ade80}
+[data-theme="dark"] .mgr-notice.is-err{background:#231317;border-color:#4b232c;color:#fda4af}
+[data-theme="dark"] .w-card-foot{border-top-color:#262c38}
+[data-theme="dark"] .w-cta-btn.login-needed{background:#0d9488;border-color:#14b8a6;color:#fff}
+[data-theme="dark"] .w-cta-btn.login-needed:hover:not(:disabled){background:#14b8a6;color:#042f2e}
+[data-theme="dark"] .tour-popover{background:#151921;color:#f3f4f6;border-color:#374051;border-top-color:#2dd4bf}
+[data-theme="dark"] .tour-step-badge{background:rgba(45,212,191,.14);color:#2dd4bf}
+[data-theme="dark"] .tour-dot{background:#2e3748}
+[data-theme="dark"] .tour-dot.done{background:rgba(45,212,191,.5)}
+[data-theme="dark"] .tour-dot.active{background:#2dd4bf}
+[data-theme="dark"] .tour-body{color:#a8b1c0}
+[data-theme="dark"] .tour-tip{background:#1b202a;border-color:#2e3748;border-left-color:#2dd4bf;color:#e5e7eb}
+[data-theme="dark"] .tour-foot{border-top-color:#262c38}
 </style>
-<header><strong>◈ AI Worker &amp; Connection Manager</strong><div class="hdr-nav"><button type="button" id="tabWorkersBtn" class="primary">CLI Workers (Docker)</button><button type="button" id="tabApisBtn">Kết nối API (Keys)</button><button type="button" id="tabGithubCiBtn">☁️ GitHub CI (APK)</button><div class="mgr-theme-seg" id="mgrThemeSeg" role="group" aria-label="Giao diện Sáng / Tối"><button type="button" class="mgr-theme-opt" data-mgr-theme="system" title="Theo hệ thống">🖥</button><button type="button" class="mgr-theme-opt" data-mgr-theme="light" title="Sáng">☀</button><button type="button" class="mgr-theme-opt" data-mgr-theme="dark" title="Tối">🌙</button></div><a href="http://127.0.0.1:8040/docs" target="_blank" rel="noopener" style="text-decoration:none;font-weight:600">📖 Docs</a><a href="http://127.0.0.1:8040/" id="orchestrator" style="font-weight:600">← AI Orchestrator</a></div></header>
+<header><strong>◈ AI Worker &amp; Connection Manager</strong><div class="hdr-nav"><button type="button" id="tabWorkersBtn" class="primary">CLI Workers (Docker)</button><button type="button" id="tabApisBtn">Kết nối API (Keys)</button><button type="button" id="tabGithubCiBtn">☁️ GitHub CI (APK)</button><button type="button" id="mgrTourBtn" class="mgr-tour-btn" title="Xem hướng dẫn thêm & đăng nhập agent">? Hướng dẫn</button><div class="mgr-theme-seg" id="mgrThemeSeg" role="group" aria-label="Giao diện Sáng / Tối"><button type="button" class="mgr-theme-opt" data-mgr-theme="system" title="Theo hệ thống">🖥</button><button type="button" class="mgr-theme-opt" data-mgr-theme="light" title="Sáng">☀</button><button type="button" class="mgr-theme-opt" data-mgr-theme="dark" title="Tối">🌙</button></div><a href="http://127.0.0.1:8040/docs" target="_blank" rel="noopener" style="text-decoration:none;font-weight:600">📖 Docs</a><a href="http://127.0.0.1:8040/" id="orchestrator" style="font-weight:600">← AI Orchestrator</a></div></header>
 <main>
 <section id="panelWorkers">
-<h1>Quản lý đội CLI của bạn</h1><p>Mỗi worker là một container, một CLI và một phiên tài khoản riêng. Image dùng chung; xóa worker sẽ xóa cả phiên đăng nhập. Tạo xong sẽ tự động đồng bộ sang tab <b>Đội ngũ AI</b> ở Orchestrator.</p><form id="create"><label>Tên worker<input id="name" placeholder="Ví dụ: Antigravity BA" required maxlength="100"></label><label>Loại CLI<select id="provider"><option value="codex">Codex · ChatGPT</option><option value="antigravity">Antigravity · Google</option><option value="claude">Claude Code · Anthropic</option></select></label><button class="primary" id="createButton">＋ Tạo worker</button><button type="button" id="reloadAllQuotaBtn" class="reload-all-btn" title="Làm mới hạn mức tất cả worker đang chạy"><span class="spin-glyph">↻</span><span id="reloadAllLabel">Làm mới tất cả</span></button></form><div id="notice" role="status"></div><div id="cards" class="grid"></div><div id="empty" hidden>Chưa có worker. Chọn CLI và tạo worker đầu tiên.</div><p><small>Container đang chạy ≠ đã đăng nhập. Bấm Đăng nhập, hoàn tất trên trang chính thức, đóng phiên đăng nhập rồi Kiểm tra. Chỉ quản lý worker do ứng dụng này tạo.</small></p>
+<h1>Quản lý đội CLI của bạn</h1><p>Mỗi worker là một container, một CLI và một phiên tài khoản riêng. Tạo xong sẽ tự động đồng bộ sang tab <b>Đội ngũ AI</b> ở Orchestrator.</p>
+<div class="setup-steps-bar">
+  <div class="setup-step"><span class="setup-step-num">1</span><span>Chọn hãng AI (OpenAI, Google hoặc Anthropic)</span></div>
+  <div class="setup-step"><span class="setup-step-num">2</span><span>Đặt tên gợi nhớ rồi bấm <strong>＋ Tạo worker</strong></span></div>
+  <div class="setup-step"><span class="setup-step-num">3</span><span>Bấm <strong>🔑 Đăng nhập ngay</strong> trên thẻ để xác thực</span></div>
+</div>
+<form id="create" class="create-shell">
+  <div id="providerPicker" class="prov-picker" role="radiogroup" aria-label="Chọn loại CLI AI"></div>
+  <select id="provider" hidden aria-hidden="true"><option value="codex">Codex · OpenAI</option><option value="antigravity">Antigravity · Google</option><option value="claude">Claude Code · Anthropic</option></select>
+  <div class="create-row">
+    <label>Tên worker dễ nhớ<input id="name" placeholder="Ví dụ: Codex Dev 1" required maxlength="100"></label>
+    <button class="primary" id="createButton">＋ Tạo worker</button>
+    <button type="button" id="reloadAllQuotaBtn" class="reload-all-btn" title="Làm mới hạn mức tất cả worker đang chạy"><span class="spin-glyph">↻</span><span id="reloadAllLabel">Làm mới tất cả</span></button>
+  </div>
+  <div class="quick-name-chips" id="quickNameChips"><span>Gợi ý đặt tên nhanh:</span></div>
+</form>
+<div id="notice" class="mgr-notice" role="status"></div><div id="cards" class="grid"></div><div id="empty" hidden>Chưa có worker. Chọn hãng AI ở trên và tạo worker đầu tiên.</div><p><small>Container đang chạy ≠ đã đăng nhập. Bấm Đăng nhập ngay trên thẻ worker, hoàn tất trên trình duyệt rồi bấm Hoàn tất &amp; kiểm tra. Chỉ quản lý worker do ứng dụng này tạo.</small></p>
 </section>
 <section id="panelApis" hidden>
 <h1>Quản lý Kết nối API (Gemini · OpenAI · Anthropic · Groq · Compatible)</h1>
 <p>Thêm, kiểm tra và gỡ các kết nối API Key tại đây. API Key được mã hóa bằng Fernet vault trên Orchestrator và tự động hiện bên tab <b>Đội ngũ AI</b> để phân công vai trò.</p>
 <div class="card" style="margin:18px 0">
-  <h2 style="margin-bottom:10px">Thêm kết nối API mới</h2>
+  <h2 style="margin-bottom:8px">Thêm kết nối API mới</h2>
+  <p style="margin:0 0 12px;font-size:12.5px">3 bước nhanh: <b>1.</b> Chọn hãng API bên dưới → <b>2.</b> Dán API Key và bấm <b>Tải model</b> → <b>3.</b> Đặt tên rồi bấm <b>＋ Lưu &amp; Kiểm tra</b>.</p>
+  <div id="apiProviderChips" class="api-prov-grid" role="radiogroup" aria-label="Chọn nhà cung cấp API"></div>
   <form id="apiCreateForm" style="padding:4px 0;align-items:flex-end">
     <label>Nhà cung cấp
       <select id="apiProvider"></select>
@@ -177,8 +279,50 @@ dialog{width:min(850px,calc(100% - 24px));max-height:90vh;padding:24px;border:1p
 <dialog id="modelDialog"><h2 id="modelTitle">Chọn model</h2><p>Danh sách lấy từ CLI của worker đang kết nối. Model mới áp dụng cho những lần gọi tiếp theo.</p><label for="modelSelect">Model</label><select id="modelSelect" disabled><option value="">Mặc định của CLI</option></select><div id="modelStatus" role="status"></div><p><small>Lưu lựa chọn không gọi model hay tiêu thụ quota tạo nội dung. Sau khi lưu, bấm <b>Kiểm tra</b> trên worker để xác nhận tài khoản có quyền sử dụng model đó.</small></p><div class="dialog-actions"><button id="cancelModel">Hủy</button><button id="saveModel" class="primary" disabled>Lưu model</button></div></dialog>
 <script>
 const $=s=>document.querySelector(s);let rows=[],terminalId=null,deleteId=null,logsWorkerId=null,poll;let terminalPaused=false,terminalLatest='';let modelWorkerId=null,modelRequest=0,modelSaving=false;let openMenuKey=null,reloadingAll=false;const busy=new Set(),quotaBusy=new Set(),workerNotes=new Map();const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const PROVIDER_META={
+  codex:{family:'openai',title:'Codex',brand:'OpenAI',desc:'ChatGPT Plus/Pro · mạnh về Coding & Review',auth:'Device Auth',sample:'Codex Dev 1',svg:'<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3.2c2.2 0 4.1 1.2 5.1 3a5.7 5.7 0 0 1 3.7 7.1 5.7 5.7 0 0 1-4.8 7.5 5.7 5.7 0 0 1-7.8 0 5.7 5.7 0 0 1-4.8-7.5 5.7 5.7 0 0 1 3.7-7.1c1-1.8 2.9-3 5.1-3z"/><circle cx="12" cy="12" r="2.6"/></svg>'},
+  antigravity:{family:'google',title:'Antigravity',brand:'Google',desc:'Tài khoản Google · đa năng & hạn mức rộng',auth:'Google OAuth',sample:'Antigravity Architect',svg:'<svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M12 2.2c.4 4.8 4.4 8.8 9.2 9.8-4.8 1-8.8 5-9.2 9.8-.4-4.8-4.4-8.8-9.2-9.8 4.8-1 8.8-5 9.2-9.8z"/></svg>'},
+  claude:{family:'anthropic',title:'Claude Code',brand:'Anthropic',desc:'Claude Pro/Max · sâu về Kiến trúc & Phản biện',auth:'Claude OAuth',sample:'Claude QA',svg:'<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M12 3v18M3 12h18M5.6 5.6l12.8 12.8M18.4 5.6L5.6 18.4"/></svg>'},
+  openai:{family:'openai',title:'OpenAI API',brand:'OpenAI',desc:'API Key OpenAI',auth:'API Key',sample:'OpenAI GPT',svg:'<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3.2c2.2 0 4.1 1.2 5.1 3a5.7 5.7 0 0 1 3.7 7.1 5.7 5.7 0 0 1-4.8 7.5 5.7 5.7 0 0 1-7.8 0 5.7 5.7 0 0 1-4.8-7.5 5.7 5.7 0 0 1 3.7-7.1c1-1.8 2.9-3 5.1-3z"/><circle cx="12" cy="12" r="2.6"/></svg>'},
+  gemini:{family:'google',title:'Gemini API',brand:'Google',desc:'API Key Google AI Studio',auth:'API Key',sample:'Gemini Pro',svg:'<svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M12 2.2c.4 4.8 4.4 8.8 9.2 9.8-4.8 1-8.8 5-9.2 9.8-.4-4.8-4.4-8.8-9.2-9.8 4.8-1 8.8-5 9.2-9.8z"/></svg>'},
+  anthropic:{family:'anthropic',title:'Anthropic API',brand:'Anthropic',desc:'API Key Claude Console',auth:'API Key',sample:'Claude Sonnet',svg:'<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M12 3v18M3 12h18M5.6 5.6l12.8 12.8M18.4 5.6L5.6 18.4"/></svg>'},
+  groq:{family:'api',title:'Groq API',brand:'Groq',desc:'Tốc độ cao',auth:'API Key',sample:'Groq Llama',svg:'<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 2L4.5 13H11l-1 9L19.5 11H13l1-9z"/></svg>'},
+  compatible:{family:'api',title:'Compatible',brand:'Custom',desc:'Ollama / vLLM / OpenRouter',auth:'Base URL',sample:'Ollama Local',svg:'<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg>'},
+};
+function provMeta(p){const k=String(p||'').toLowerCase();return PROVIDER_META[k]||(k.includes('codex')||k.includes('openai')?PROVIDER_META.codex:k.includes('anti')||k.includes('gemini')||k.includes('google')?PROVIDER_META.antigravity:k.includes('claude')||k.includes('anthro')?PROVIDER_META.claude:PROVIDER_META.compatible)}
+function renderProviderPicker(){
+  const sel=$('#provider'),box=$('#providerPicker'),chips=$('#quickNameChips');
+  if(!sel||!box)return;
+  const cur=sel.value||'codex';
+  box.innerHTML=['codex','antigravity','claude'].map(id=>{
+    const m=PROVIDER_META[id];
+    const act=id===cur?'active':'';
+    return `<button type="button" class="prov-opt ${act}" data-pick-prov="${id}" role="radio" aria-checked="${id===cur}">
+      <span class="prov-opt-icon ${m.family}">${m.svg}</span>
+      <span class="prov-opt-body">
+        <span class="prov-opt-title">${esc(m.title)} <span class="prov-auth-pill">${esc(m.auth)}</span></span>
+        <span class="prov-opt-desc">${esc(m.brand)} · ${esc(m.desc)}</span>
+      </span>
+    </button>`;
+  }).join('');
+  box.querySelectorAll('[data-pick-prov]').forEach(btn=>{
+    btn.onclick=()=>{
+      sel.value=btn.dataset.pickProv;
+      const meta=provMeta(sel.value);
+      $('#name').placeholder='Ví dụ: '+meta.sample;
+      renderProviderPicker();
+    };
+  });
+  if(chips){
+    const brandTitle=provMeta(cur).title;
+    const roles=['PM','BA','Architect','Dev 1','QA'];
+    chips.innerHTML='<span>Đặt tên nhanh:</span>'+roles.map(r=>`<button type="button" class="name-chip" data-fill-name="${esc(brandTitle+' '+r)}">${esc(brandTitle+' '+r)}</button>`).join('');
+    chips.querySelectorAll('[data-fill-name]').forEach(b=>{b.onclick=()=>{$('#name').value=b.dataset.fillName;$('#name').focus()}});
+  }
+}
+renderProviderPicker();
 async function api(path,method='GET',body){const r=await fetch('/api/workers'+path,{method,headers:{'Content-Type':'application/json'},body:body===undefined?undefined:JSON.stringify(body)});const d=await r.json();if(!r.ok)throw Error(typeof d.detail==='string'?d.detail:JSON.stringify(d.detail));return d}
-function notice(s){$('#notice').textContent=s}
+function notice(s,kind='err'){const el=$('#notice');el.textContent=s;el.className='mgr-notice'+(s?(kind==='ok'?' is-ok':' is-err'):'')}
 function setWorkerNote(id,text,kind=''){if(text)workerNotes.set(id,{text,kind});else workerNotes.delete(id);renderCards()}
 function dateTime(value){if(!Number.isFinite(Number(value))||Number(value)<=0)return 'Chưa có';const d=new Date(Number(value)*1000);return Number.isNaN(d.getTime())?'Chưa có':d.toLocaleString('vi-VN')}
 function closeAllMenus(){if(!openMenuKey)return;openMenuKey=null;document.querySelectorAll('.card-menu').forEach(m=>{m.hidden=true});document.querySelectorAll('.menu-trigger').forEach(b=>b.setAttribute('aria-expanded','false'))}
@@ -219,13 +363,21 @@ function renderCards(){
   const menuKey='w:'+r.id;
   const menuOpen=openMenuKey===menuKey;
   const note=workerNotes.get(r.id);
-  const errBlock=r.status==='error'&&r.detail?`<details class="w-err"><summary>✕ Lỗi — xem chi tiết</summary><pre>${esc(r.detail)}</pre></details>`:'';
+  const pm=provMeta(r.provider);
+  const needsLogin=running&&!r.login_active&&(r.account?.authenticated===false||r.status==='untested');
+  const errBlock=r.status==='error'&&r.detail?`<details class="w-err"><summary>✕ Lỗi: xem chi tiết</summary><pre>${esc(r.detail)}</pre></details>`:'';
   const noteBlock=note?`<div class="worker-note ${esc(note.kind)}" role="status">${esc(note.text)}</div>`:'';
+  const footHtml=!running
+    ? `<div class="w-card-foot"><button type="button" class="w-cta-btn" data-action="start" data-id="${r.id}" ${isBusy?'disabled':''}>▶ Bật container</button></div>`
+    : (needsLogin
+      ? `<div class="w-card-foot"><button type="button" class="w-cta-btn login-needed" data-action="login" data-id="${r.id}" ${isBusy?'disabled':''}>🔑 Đăng nhập ngay</button><button type="button" class="w-cta-btn" style="flex:0 0 auto" data-action="probe" data-id="${r.id}" ${isBusy?'disabled':''}>Kiểm tra</button></div>`
+      : `<div class="w-card-foot"><button type="button" class="w-cta-btn" data-action="probe" data-id="${r.id}" ${isBusy?'disabled':''}>✓ Kiểm tra</button><button type="button" class="w-cta-btn" data-action="model" data-id="${r.id}" ${isBusy?'disabled':''}>⇄ Đổi model</button></div>`);
   return `<article class="w-card ${r.status==='error'?'is-error':''}">
    <div class="w-head">
+    <span class="w-prov-icon ${pm.family}" title="${esc(pm.brand)}">${pm.svg}</span>
     <div class="w-ident">
      <div class="w-title-row"><span class="w-dot ${dotCls}"></span><span class="w-name" title="${esc(r.name)}">${esc(r.name)}</span></div>
-     <div class="w-sub"><span class="w-prov">${esc(r.provider)}</span><span>${esc(stateTxt)} ${esc(authTxt)}</span></div>
+     <div class="w-sub"><span class="w-prov">${esc(pm.title)}</span><span>${esc(stateTxt)} ${esc(authTxt)}</span></div>
     </div>
     <div class="w-head-actions">
      <button type="button" class="icon-btn ${quotaBusy.has(r.id)?'is-spinning':''}" data-quick-quota="${r.id}" ${!running||isBusy?'disabled':''} title="Làm mới hạn mức" aria-label="Làm mới hạn mức"><span class="spin-glyph">↻</span></button>
@@ -250,6 +402,7 @@ function renderCards(){
    </div>
    ${compactQuotaPanel(r.account)}
    ${noteBlock}${errBlock}
+   ${footHtml}
   </article>`;
  }).join('');
  document.querySelectorAll('#cards [data-menu-toggle]').forEach(btn=>{
@@ -344,7 +497,7 @@ $('#cancelModel').onclick=()=>{if(!modelSaving)$('#modelDialog').close()};
 $('#modelDialog').addEventListener('cancel',e=>{if(modelSaving)e.preventDefault()});
 $('#modelDialog').addEventListener('close',()=>{modelRequest++;modelWorkerId=null});
 $('#saveModel').onclick=async()=>{const id=modelWorkerId;if(!id||modelSaving)return;const request=modelRequest;const model=$('#modelSelect').value;const prev=rows.find(r=>r.id===id)?.selected_model||'';modelSaving=true;$('#saveModel').disabled=true;$('#cancelModel').disabled=true;$('#modelSelect').disabled=true;$('#modelStatus').textContent='Đang lưu lựa chọn…';try{await api('/'+id+'/model','PUT',{model});if(request!==modelRequest)return;$('#modelDialog').close();if(model===prev)workerNotes.set(id,{text:'Đã giữ nguyên lựa chọn model hiện tại.',kind:'ok'});else workerNotes.delete(id);await refresh()}catch(e){if(request===modelRequest)$('#modelStatus').textContent='Không lưu được model: '+e.message}finally{modelSaving=false;$('#cancelModel').disabled=false;if(request===modelRequest){$('#modelSelect').disabled=false;$('#saveModel').disabled=$('#modelSelect').selectedOptions[0]?.disabled??true}}};
-$('#create').onsubmit=async e=>{e.preventDefault();$('#createButton').disabled=true;notice('');try{await api('','POST',{name:$('#name').value,provider:$('#provider').value});$('#name').value='';notice('Đã tạo worker. Chờ vài giây để CLI sẵn sàng.');await refresh()}catch(e){notice(e.message)}finally{$('#createButton').disabled=false}};
+$('#create').onsubmit=async e=>{e.preventDefault();const nm=$('#name').value.trim();$('#createButton').disabled=true;notice('');try{await api('','POST',{name:nm,provider:$('#provider').value});$('#name').value='';notice(`✓ Đã tạo worker "${nm}". Bước tiếp theo: bấm nút "🔑 Đăng nhập ngay" trên thẻ bên dưới.`,'ok');await refresh()}catch(e){notice(e.message,'err')}finally{$('#createButton').disabled=false}};
 function selectedInTerminal(){const selection=window.getSelection();const output=$('#terminalOutput');return selection&&!selection.isCollapsed&&(output.contains(selection.anchorNode)||output.contains(selection.focusNode))}
 function loginURL(output){
   // CLIs can wrap a long URL across physical terminal lines.
@@ -416,18 +569,32 @@ function syncApiProviderForm(){
   $('#apiModel').value='';
   $('#apiModelSelect').innerHTML='<option value="">Nhập key rồi bấm Tải model</option>';
 }
+function renderApiProviderChips(){
+  const box=$('#apiProviderChips'),sel=$('#apiProvider');
+  if(!box||!sel||!apiCatalog.length)return;
+  const cur=sel.value;
+  box.innerHTML=apiCatalog.map(p=>{
+    const m=provMeta(p.id);
+    return `<button type="button" class="api-prov-chip ${p.id===cur?'active':''}" data-api-prov-chip="${esc(p.id)}" role="radio" aria-checked="${p.id===cur}"><span class="w-prov-icon ${m.family}" style="width:22px;height:22px;flex:0 0 22px;border-radius:6px">${m.svg}</span><span>${esc(p.name)}</span></button>`;
+  }).join('');
+  box.querySelectorAll('[data-api-prov-chip]').forEach(b=>{
+    b.onclick=()=>{sel.value=b.dataset.apiProvChip;syncApiProviderForm();renderApiProviderChips()};
+  });
+}
 function renderApiCards(){
   $('#apiEmpty').hidden=!!apiConns.length;
   $('#apiCards').innerHTML=apiConns.map(c=>{
     const waiting=apiBusy.has(c.id);
     const pName=apiCatalog.find(p=>p.id===c.provider)?.name||c.provider;
+    const pm=provMeta(c.provider);
     const dotCls=c.status==='ok'?'ok':c.status==='error'?'err':'warn';
     const stateTxt=c.status==='ok'?'Hoạt động':c.status==='error'?'Lỗi':'Chưa kiểm tra';
     const menuKey='a:'+c.id;
     const menuOpen=openMenuKey===menuKey;
-    const errBlock=c.status==='error'&&c.detail?`<details class="w-err"><summary>✕ Lỗi — xem chi tiết</summary><pre>${esc(c.detail)}</pre></details>`:'';
+    const errBlock=c.status==='error'&&c.detail?`<details class="w-err"><summary>✕ Lỗi: xem chi tiết</summary><pre>${esc(c.detail)}</pre></details>`:'';
     return `<article class="w-card ${c.status==='error'?'is-error':''}">
       <div class="w-head">
+        <span class="w-prov-icon ${pm.family}" title="${esc(pm.brand)}">${pm.svg}</span>
         <div class="w-ident">
           <div class="w-title-row"><span class="w-dot ${dotCls}"></span><span class="w-name" title="${esc(c.name)}">${esc(c.name)}</span></div>
           <div class="w-sub"><span class="w-prov">${esc(pName)}</span><span>${esc(stateTxt)}${c.has_secret?' · 🔐 Key':''}</span></div>
@@ -485,9 +652,10 @@ async function loadApiConnections(){
     $('#apiProvider').innerHTML=apiCatalog.map(p=>`<option value="${esc(p.id)}">${esc(p.name)}</option>`).join('');
     syncApiProviderForm();
   }
+  renderApiProviderChips();
   renderApiCards();
 }
-$('#apiProvider').onchange=syncApiProviderForm;
+$('#apiProvider').onchange=()=>{syncApiProviderForm();renderApiProviderChips()};
 $('#apiModelSelect').onchange=()=>{$('#apiModel').value=$('#apiModelSelect').value};
 $('#apiFetchModelsBtn').onclick=async()=>{
   const provider=$('#apiProvider').value,key=$('#apiKey').value.trim();
@@ -589,4 +757,70 @@ function applyMgrTheme(pref){
 }
 applyMgrTheme(document.documentElement.dataset.themePref||localStorage.getItem('ai_orch_theme')||'system');
 document.querySelectorAll('[data-mgr-theme]').forEach(b=>{b.onclick=()=>applyMgrTheme(b.dataset.mgrTheme)});
+
+/* ==================== INTERACTIVE SPOTLIGHT TOUR (:8060) ==================== */
+(function(){
+  const KEY='ai_mgr_tour_v1_done';
+  const STEPS=[
+    {sel:'#providerPicker',title:'1. Chọn hãng CLI AI',body:'Chọn OpenAI Codex (ChatGPT), Google Antigravity (tài khoản Google) hoặc Anthropic Claude Code. Mỗi hãng có cơ chế đăng nhập riêng qua trình duyệt.',tip:'Mẹo: nên kết nối ít nhất 2 hãng khác nhau để bật chế độ phản biện chéo Cross-AI.'},
+    {sel:'#create',title:'2. Đặt tên & tạo Worker',body:'Gõ tên gợi nhớ (hoặc bấm chip gợi ý nhanh như Codex Dev 1, Antigravity Architect) rồi bấm "＋ Tạo worker". Container cô lập sẽ khởi chạy tự động.',tip:'Mỗi worker giữ một phiên đăng nhập độc lập trong volume riêng.'},
+    {sel:'#cards',fallback:'#empty',title:'3. Đăng nhập CLI & kiểm tra model',body:'Ngay trên thẻ worker mới tạo, bấm nút "🔑 Đăng nhập ngay", mở đường dẫn xác thực trên trình duyệt, sau đó bấm "Hoàn tất & kiểm tra" để xác minh gọi model thành công.',tip:'Khi thấy dấu chấm xanh "Sẵn sàng", worker đã dùng được ngay bên Orchestrator.'},
+    {sel:'#tabApisBtn',title:'4. Hoặc thêm kết nối API Key',body:'Nếu bạn có sẵn API Key (Gemini, OpenAI, Anthropic, Groq hoặc Ollama cục bộ), chuyển sang tab này để dán key. Key luôn được mã hóa Fernet an toàn.',tip:'Có thể kết hợp song song cả CLI Workers lẫn API Keys.'},
+    {sel:'#orchestrator',title:'5. Quay về AI Orchestrator',body:'Cấu hình xong bấm liên kết này để về trang chính (:8040), mở tab "Đội ngũ AI" và phân công 6 vai trò (hoặc bấm Tự động phân công 1 chạm).',tip:'Bạn có thể mở lại hướng dẫn này bất cứ lúc nào bằng nút "? Hướng dẫn".'},
+  ];
+  let on=false,idx=0,ui=null;
+  function build(){
+    if(ui)return ui;
+    const root=document.createElement('div');root.className='tour-root';root.hidden=true;
+    root.innerHTML=`<div class="tour-scrim" data-s="t"></div><div class="tour-scrim" data-s="r"></div><div class="tour-scrim" data-s="b"></div><div class="tour-scrim" data-s="l"></div><div class="tour-ring"></div><div class="tour-popover" role="dialog"><div class="tour-pop-head"><span class="tour-step-badge" id="mTourBadge"></span><button type="button" id="mTourX" style="border:0;background:transparent;padding:2px 6px" aria-label="Bỏ qua">✕</button></div><div class="tour-dots" id="mTourDots"></div><h4 class="tour-title" id="mTourTitle"></h4><p class="tour-body" id="mTourBody"></p><div class="tour-tip" id="mTourTip"></div><div class="tour-foot"><button type="button" id="mTourSkip">Bỏ qua</button><div class="tour-nav"><button type="button" id="mTourPrev">← Trước</button><button type="button" class="primary" id="mTourNext">Tiếp theo →</button></div></div></div>`;
+    document.body.appendChild(root);
+    ui={root,t:root.querySelector('[data-s="t"]'),r:root.querySelector('[data-s="r"]'),b:root.querySelector('[data-s="b"]'),l:root.querySelector('[data-s="l"]'),ring:root.querySelector('.tour-ring'),pop:root.querySelector('.tour-popover'),badge:root.querySelector('#mTourBadge'),dots:root.querySelector('#mTourDots'),title:root.querySelector('#mTourTitle'),body:root.querySelector('#mTourBody'),tip:root.querySelector('#mTourTip'),prev:root.querySelector('#mTourPrev'),next:root.querySelector('#mTourNext')};
+    root.querySelector('#mTourX').onclick=()=>stop(true);
+    root.querySelector('#mTourSkip').onclick=()=>stop(true);
+    ui.prev.onclick=()=>{if(idx>0){idx--;show()}};
+    ui.next.onclick=()=>{if(idx<STEPS.length-1){idx++;show()}else stop(true)};
+    return ui;
+  }
+  function getTarget(st){
+    const pick=s=>{if(!s)return null;const e=$(s);if(!e)return null;const r=e.getBoundingClientRect();return r.width>0&&r.height>0?e:null};
+    return pick(st.sel)||pick(st.fallback);
+  }
+  function place(target){
+    const u=build(),vw=window.innerWidth,vh=window.innerHeight,pad=6,r=target.getBoundingClientRect();
+    const x1=Math.max(0,r.left-pad),y1=Math.max(0,r.top-pad),x2=Math.min(vw,r.right+pad),y2=Math.min(vh,r.bottom+pad);
+    u.t.style.cssText=`top:0;left:0;width:${vw}px;height:${y1}px`;
+    u.l.style.cssText=`top:${y1}px;left:0;width:${x1}px;height:${Math.max(0,y2-y1)}px`;
+    u.r.style.cssText=`top:${y1}px;left:${x2}px;width:${Math.max(0,vw-x2)}px;height:${Math.max(0,y2-y1)}px`;
+    u.b.style.cssText=`top:${y2}px;left:0;width:${vw}px;height:${Math.max(0,vh-y2)}px`;
+    u.ring.style.cssText=`top:${y1}px;left:${x1}px;width:${Math.max(0,x2-x1)}px;height:${Math.max(0,y2-y1)}px`;
+    const pr=u.pop.getBoundingClientRect(),gap=14;
+    let px=Math.min(Math.max(12,x1),vw-pr.width-12),py=y2+gap;
+    if(py+pr.height>vh-12){py=y1-gap-pr.height>=12?y1-gap-pr.height:Math.max(12,(vh-pr.height)/2)}
+    u.pop.style.left=Math.round(px)+'px';u.pop.style.top=Math.round(py)+'px';
+  }
+  function show(){
+    if(!on)return;
+    const st=STEPS[idx],target=getTarget(st);
+    if(!target){if(idx<STEPS.length-1){idx++;show();return}stop(true);return}
+    target.scrollIntoView({behavior:'smooth',block:'nearest'});
+    const u=build();
+    u.badge.textContent=`Bước ${idx+1}/${STEPS.length}`;
+    u.dots.innerHTML=STEPS.map((_,i)=>`<span class="tour-dot ${i===idx?'active':i<idx?'done':''}"></span>`).join('');
+    u.title.textContent=st.title;u.body.textContent=st.body;u.tip.textContent=st.tip;
+    u.prev.disabled=idx===0;u.next.textContent=idx===STEPS.length-1?'Hoàn tất ✓':'Tiếp theo →';
+    u.root.hidden=false;place(target);setTimeout(()=>{if(on)place(target)},220);
+  }
+  function start(force=false){
+    if(!force&&localStorage.getItem(KEY)==='1')return;
+    switchManagerTab('workers');
+    on=true;idx=0;show();
+  }
+  function stop(save=true){on=false;if(ui)ui.root.hidden=true;if(save)try{localStorage.setItem(KEY,'1')}catch(_){}}
+  window.startManagerTour=start;window.stopManagerTour=stop;
+  $('#mgrTourBtn')?.addEventListener('click',()=>start(true));
+  window.addEventListener('resize',()=>{if(on){const t=getTarget(STEPS[idx]);if(t)place(t)}});
+  window.addEventListener('keydown',e=>{if(!on)return;if(e.key==='Escape')stop(true);else if(e.key==='ArrowRight'&&idx<STEPS.length-1){idx++;show()}else if(e.key==='ArrowLeft'&&idx>0){idx--;show()}});
+  const tp=(()=>{try{return new URLSearchParams(location.search).get('tour')}catch(_){return ''}})();
+  if(tp!=='0'&&localStorage.getItem(KEY)!=='1')setTimeout(()=>start(false),750);
+})();
 </script></html>

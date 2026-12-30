@@ -435,8 +435,19 @@ class CodingStageMixin:
             return None
 
         manifest_hash = hasher.hexdigest()[:16]
-        marker = self.workspace_mgr.project_dir(project_id) / ".deps_hash"
-        if marker.exists() and marker.read_text(encoding="utf-8", errors="replace").strip() == manifest_hash:
+        proj_dir = self.workspace_mgr.project_dir(project_id)
+        marker = proj_dir / ".deps_hash"
+        deps_present = True
+        if req_file.exists() and req_file.read_text(encoding="utf-8", errors="replace").strip():
+            if not (proj_dir / ".py_deps").is_dir():
+                deps_present = False
+        if pkg_file.exists() and pkg_file.read_text(encoding="utf-8", errors="replace").strip():
+            if not (worktree_dir / "node_modules").is_dir():
+                deps_present = False
+        if pub_file.exists() and pub_file.read_text(encoding="utf-8", errors="replace").strip():
+            if not (worktree_dir / ".dart_tool" / "package_config.json").is_file():
+                deps_present = False
+        if deps_present and marker.exists() and marker.read_text(encoding="utf-8", errors="replace").strip() == manifest_hash:
             return None
 
         if mode == "block":
@@ -480,7 +491,7 @@ class CodingStageMixin:
             except OSError:
                 pass
         else:
-            install_out = str(res.get("output") or "")
+            install_out = str(res.get("logs") or res.get("output") or "")
             if _is_transient_network_error(install_out):
                 raise TransientNetworkError(
                     f"Mất kết nối mạng trong pha cài gói ({stack_image}): {install_out[-600:]}"
@@ -741,6 +752,14 @@ class CodingStageMixin:
             context["current_task"] = task_info
 
         max_autofix = max(0, min(3, int(policy.get("max_coding_autofix_rounds", 2))))
+        allow_net = str(policy.get("network_install") or "block") == "allow"
+        context["network_install_policy"] = (
+            "Cho phép cài gói mạng (network_install=allow): được phép khai báo package uy tín trong "
+            "requirements.txt / package.json / pubspec.yaml và cài đặt ở Pha 1 có mạng; "
+            "Orchestrator tự chạy cài gói trước khi khóa --network none để verify."
+            if allow_net
+            else "Đang chặn cài gói mạng (network_install=block): chỉ dùng thư viện có sẵn trong Sandbox."
+        )
         acc_usage = _merge_usage(None, None)
         llm_calls = 0
         autofix_rounds_used = 0
@@ -882,6 +901,8 @@ class CodingStageMixin:
                     kw_a["seat"] = seat_name
                 if "execution_id" in sig_a.parameters:
                     kw_a["execution_id"] = execution_id
+                if "allow_network" in sig_a.parameters:
+                    kw_a["allow_network"] = allow_net
                 # Only resume an existing native CLI session when targeting the exact same worker!
                 if "session_id" in sig_a.parameters and active_cli_session_id:
                     target_wid = ""
@@ -1018,7 +1039,7 @@ class CodingStageMixin:
                     patches_applied_total += len(patch_out["patched"])
 
             # Phase 3: Optional 2-phase network dependency install before air-gapped verify
-            await self._maybe_run_dependency_install(
+            install_res = await self._maybe_run_dependency_install(
                 project_id=project_id,
                 job=job,
                 worktree_dir=wt_dir,
@@ -1080,7 +1101,12 @@ class CodingStageMixin:
                         }
                 return res
 
-            if not micro_gate["ok"]:
+            if install_res is not None and not install_res.get("ok"):
+                sandbox_res = {
+                    **install_res,
+                    "logs": f"[Phase 1 Network Install FAIL (exit {install_res.get('exit_code')})]\n{install_res.get('logs') or ''}",
+                }
+            elif not micro_gate["ok"]:
                 self.store.add_event(
                     project_id,
                     "Coding",
@@ -1429,12 +1455,26 @@ class CodingStageMixin:
                             "mode": "micro_gate:0_token",
                         }
                     else:
-                        self._emit_progress(
-                            project_id,
-                            job,
-                            f"4.5/5 Đã áp dụng bản sửa ({seat_badge}) — chạy lại Docker Sandbox verify…",
+                        fix_install_res = await self._maybe_run_dependency_install(
+                            project_id=project_id,
+                            job=job,
+                            worktree_dir=wt_dir,
+                            rel_workdir=rel_workdir,
+                            policy=policy,
+                            stack_image=stack_spec.sandbox_image,
                         )
-                        sandbox_res = await _execute_verify(verify_cmds)
+                        if fix_install_res is not None and not fix_install_res.get("ok"):
+                            sandbox_res = {
+                                **fix_install_res,
+                                "logs": f"[Phase 1 Network Install FAIL (exit {fix_install_res.get('exit_code')})]\n{fix_install_res.get('logs') or ''}",
+                            }
+                        else:
+                            self._emit_progress(
+                                project_id,
+                                job,
+                                f"4.5/5 Đã áp dụng bản sửa ({seat_badge}) — chạy lại Docker Sandbox verify…",
+                            )
+                            sandbox_res = await _execute_verify(verify_cmds)
                 else:
                     break
 

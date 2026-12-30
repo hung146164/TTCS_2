@@ -120,6 +120,242 @@ function renderEvidenceList() {
   }).join('') || '<div class="muted">Chưa có bằng chứng đầu vào.</div>';
 }
 
+let pendingUserTurn = null;
+const expandedTraceIds = new Set();
+
+function traceIconSvg(kind) {
+  if (kind === 'file_read') {
+    return '<svg class="rt-ico rt-ico-read" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4 2h5.5L13 5.5V14H4z"/><path d="M9.5 2v3.5H13"/></svg>';
+  }
+  if (kind === 'file_edit') {
+    return '<svg class="rt-ico rt-ico-edit" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M11.5 2.5l2 2L5.5 12.5H3.5v-2z"/></svg>';
+  }
+  if (kind === 'cmd') {
+    return '<svg class="rt-ico rt-ico-cmd" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M3 5l3 3-3 3M8 11h5"/></svg>';
+  }
+  if (kind === 'error') {
+    return '<svg class="rt-ico rt-ico-err" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="8" cy="8" r="6"/><path d="M8 5v3.5M8 11h.01"/></svg>';
+  }
+  if (kind === 'done') {
+    return '<svg class="rt-ico rt-ico-done" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 8.5l3 3 7-7"/></svg>';
+  }
+  return '<svg class="rt-ico rt-ico-think" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M8 2v2.2M8 11.8V14M2 8h2.2M11.8 8H14M4 4l1.5 1.5M10.5 10.5L12 12M12 4l-1.5 1.5M5.5 10.5L4 12"/></svg>';
+}
+
+function classifyTraceEvent(ev) {
+  const et = String(ev?.event_type || '').toLowerCase();
+  if (et.includes('fail') || et.includes('error') || et.includes('blocked')) return 'error';
+  if (et.includes('sandbox') || et.includes('verify') || et.includes('gate') || et.includes('pytest') || et.includes('prefixed')) return 'cmd';
+  if (et.includes('completed') || et.includes('approved') || et.includes('passed') || et.includes('merged')) return 'done';
+  if (et.includes('thinking') || et.includes('session_resumed')) return 'think';
+  return 'cmd';
+}
+
+function buildTraceStepLines(evs, extraFiles = []) {
+  const rows = [];
+  const seenFiles = new Set();
+  for (const ev of evs) {
+    const p = ev.payload_json || {};
+    const kind = classifyTraceEvent(ev);
+    const ts = fmtTime(ev.created_at);
+    rows.push(
+      `<div class="rt-step">`
+      + `${traceIconSvg(kind)}`
+      + `<span class="rt-step-text">${formatReadableInline(ev.summary || ev.event_type || '')}</span>`
+      + (ts ? `<span class="rt-step-time">${esc(ts)}</span>` : '')
+      + `</div>`
+    );
+    const readList = Array.isArray(p.files_read) ? p.files_read : [];
+    for (const f of readList.slice(0, 8)) {
+      if (seenFiles.has('r:' + f)) continue;
+      seenFiles.add('r:' + f);
+      rows.push(
+        `<div class="rt-step rt-step-indent">`
+        + `${traceIconSvg('file_read')}`
+        + `<span class="rt-step-verb">Analyzed</span>`
+        + `<button type="button" class="md-file-ref" data-preview-file="${esc(f)}">${esc(f)}</button>`
+        + `</div>`
+      );
+    }
+    const chList = Array.isArray(p.changed_files) ? p.changed_files : [];
+    for (const f of chList.slice(0, 8)) {
+      if (seenFiles.has('e:' + f)) continue;
+      seenFiles.add('e:' + f);
+      rows.push(
+        `<div class="rt-step rt-step-indent">`
+        + `${traceIconSvg('file_edit')}`
+        + `<span class="rt-step-verb">Edited</span>`
+        + `<button type="button" class="md-file-ref" data-preview-file="${esc(f)}">${esc(f)}</button>`
+        + `</div>`
+      );
+    }
+  }
+  for (const f of extraFiles.slice(0, 10)) {
+    const rel = f.path || f.name || '';
+    if (!rel || seenFiles.has('e:' + rel)) continue;
+    seenFiles.add('e:' + rel);
+    rows.push(
+      `<div class="rt-step rt-step-indent">`
+      + `${traceIconSvg('file_edit')}`
+      + `<span class="rt-step-verb">${esc(f.status === '??' ? 'Created' : 'Edited')}</span>`
+      + `<button type="button" class="md-file-ref" data-preview-file="${esc(rel)}">${esc(f.name || rel)}</button>`
+      + `</div>`
+    );
+  }
+  return rows;
+}
+
+function findMessageTraceJob(msg) {
+  if (!snapshot || !msg || msg.sender === 'user') return null;
+  const actions = Array.isArray(msg.actions_json) ? msg.actions_json : [];
+  const jobs = snapshot.jobs || [];
+  for (const a of actions) {
+    const m = String(a || '').match(/^job:(.+)$/);
+    if (m) {
+      const found = jobs.find((j) => j.id === m[1]);
+      if (found) return found;
+    }
+  }
+  const msgMs = msg.created_at ? new Date(msg.created_at).getTime() : 0;
+  if (!msgMs) return null;
+  let best = null;
+  let bestDelta = 10000;
+  for (const j of jobs) {
+    if (j.status !== 'completed' || !j.finished_at) continue;
+    const roleMatch = !msg.role || j.role === msg.role || msg.sender === 'system';
+    if (!roleMatch) continue;
+    const delta = Math.abs(new Date(j.finished_at).getTime() - msgMs);
+    if (delta < bestDelta) {
+      bestDelta = delta;
+      best = j;
+    }
+  }
+  return best;
+}
+
+function renderMessageTrace(msg) {
+  const job = findMessageTraceJob(msg);
+  const actions = Array.isArray(msg.actions_json) ? msg.actions_json : [];
+  const isResumed = actions.includes('pm.session_resumed');
+  if (!job && actions.length === 0) return '';
+
+  const evs = job ? getJobEvents(job) : [];
+  const metrics = job?.metrics_json || {};
+  const dur = metrics.duration_s || job?.result_json?.duration_s || 0;
+  const durTxt = dur ? (dur >= 60 ? `${Math.floor(dur / 60)}m ${Math.round(dur % 60)}s` : `${Number(dur).toFixed(1)}s`) : '';
+  const modelTxt = [job?.worker_name, job?.model_used].filter(Boolean).join(' · ');
+  const key = `msg:${msg.id || msg.created_at}`;
+  const isOpen = expandedTraceIds.has(key);
+
+  const stepLines = buildTraceStepLines(evs);
+  if (!stepLines.length && actions.length) {
+    for (const a of actions) {
+      if (String(a).startsWith('job:')) continue;
+      stepLines.push(
+        `<div class="rt-step">${traceIconSvg('done')}<span class="rt-step-text">${esc(a)}</span></div>`
+      );
+    }
+  }
+  const tokensTotal = Number(metrics.total_tokens || 0);
+  const cacheTok = Number(metrics.cache_read_tokens || 0);
+  const headParts = [
+    durTxt ? `Đã xử lý trong ${durTxt}` : 'Đã hoàn tất xử lý',
+    evs.length ? `${evs.length} bước` : '',
+    modelTxt || '',
+  ].filter(Boolean);
+
+  return `
+    <details class="reasoning-card is-done" data-trace-key="${esc(key)}" ${isOpen ? 'open' : ''}>
+      <summary class="rt-summary">
+        <span class="rt-summary-left">
+          ${traceIconSvg('done')}
+          <span class="rt-summary-title">${esc(headParts.join(' · '))}</span>
+          ${isResumed ? '<span class="rt-mini-pill ok">KV-Cache</span>' : ''}
+          ${cacheTok > 0 ? `<span class="rt-mini-pill ok">Cache ${esc(fmtTokens(cacheTok))}</span>` : ''}
+        </span>
+        <span class="rt-chevron" aria-hidden="true">▾</span>
+      </summary>
+      <div class="rt-body">
+        <div class="rt-group-label">Các bước đã thực hiện ${tokensTotal ? `· ${esc(fmtTokens(tokensTotal))} tok` : ''}</div>
+        <div class="rt-steps">${stepLines.join('')}</div>
+        ${job ? `<div class="rt-foot"><button type="button" class="btn sm ghost" data-open-job-log="${esc(job.id)}">Xem log đầy đủ</button></div>` : ''}
+      </div>
+    </details>`;
+}
+
+function renderLiveReasoningCards(activeJobs) {
+  const cards = [];
+  const flightActive = (window._lastFlightData && Array.isArray(window._lastFlightData.active_jobs))
+    ? window._lastFlightData.active_jobs
+    : [];
+
+  if (pendingUserTurn && !activeJobs.some((j) => j.role === 'PM')) {
+    const key = 'pending:pm';
+    cards.push(`
+      <article class="msg-block user is-optimistic">
+        <div class="msg-meta"><strong>Bạn</strong><time>${esc(fmtTime(pendingUserTurn.sentAt))}</time></div>
+        <div class="msg-text">${esc(pendingUserTurn.content)}</div>
+      </article>
+      <details class="reasoning-card is-live" data-trace-key="${key}" open>
+        <summary class="rt-summary">
+          <span class="rt-summary-left">
+            <span class="rt-spinner" aria-hidden="true"></span>
+            <span class="rt-shimmer-text">Đang gửi yêu cầu &amp; suy luận cùng PM…</span>
+          </span>
+          <span class="rt-timer" data-elapsed-since="${esc(pendingUserTurn.sentAt)}">${esc(elapsedSince(pendingUserTurn.sentAt) || '0s')}</span>
+        </summary>
+        <div class="rt-body">
+          <div class="rt-steps">
+            <div class="rt-step">${traceIconSvg('think')}<span class="rt-step-text">Đang đẩy ticket vào hàng đợi PostgreSQL &amp; chọn Worker khả dụng…</span></div>
+          </div>
+        </div>
+      </details>
+    `);
+  }
+
+  for (const j of activeJobs) {
+    const evs = getJobEvents(j);
+    const fl = flightActive.find((x) => x.id === j.id);
+    const modFiles = fl?.modified_files || [];
+    const stepLines = buildTraceStepLines(evs, modFiles);
+    const key = `live:${j.id}`;
+    // Default expanded while live unless user explicitly collapsed it
+    const isOpen = expandedTraceIds.has(`closed:${key}`) ? false : true;
+    const isRunning = j.status === 'running';
+    const countBits = [];
+    if (evs.length) countBits.push(`${evs.length} bước`);
+    if (modFiles.length) countBits.push(`${modFiles.length} tệp đang sửa`);
+    const workerMeta = [j.worker_name, j.model_used].filter(Boolean).join(' · ');
+
+    cards.push(`
+      <details class="reasoning-card is-live" data-trace-key="${esc(key)}" ${isOpen ? 'open' : ''}>
+        <summary class="rt-summary">
+          <span class="rt-summary-left">
+            ${isRunning ? '<span class="rt-spinner" aria-hidden="true"></span>' : '<span class="rt-pending-dot" aria-hidden="true"></span>'}
+            <span class="rt-shimmer-text">${isRunning ? `Đang suy luận · ${esc(j.role)} (${esc(j.task_id)})` : `Đang chờ hàng đợi · ${esc(j.role)} (${esc(j.task_id)})`}</span>
+            ${countBits.length ? `<span class="rt-mini-pill">${esc(countBits.join(' · '))}</span>` : ''}
+          </span>
+          <span class="rt-summary-right">
+            <span class="rt-timer" ${isRunning ? `data-elapsed-since="${esc(j.started_at || j.created_at)}"` : ''}>${isRunning ? elapsedSince(j.started_at || j.created_at) : 'Chờ lượt'}</span>
+            <span class="rt-chevron" aria-hidden="true">▾</span>
+          </span>
+        </summary>
+        <div class="rt-body">
+          <div class="rt-group-label">${esc(j.title)}${workerMeta ? ` · ${esc(workerMeta)}` : ''} · Lần ${j.attempt}/${j.max_attempts}</div>
+          <div class="rt-steps">
+            ${stepLines.length ? stepLines.join('') : `<div class="rt-step">${traceIconSvg('think')}<span class="rt-step-text">Đang khởi tạo ngữ cảnh và chuẩn bị công cụ thực thi…</span></div>`}
+          </div>
+          <div class="rt-foot">
+            <button class="btn sm" type="button" data-open-job-log="${esc(j.id)}">Xem log đầy đủ</button>
+            <button class="btn sm ghost-danger" type="button" data-cancel-job="${esc(j.id)}">Hủy ticket</button>
+          </div>
+        </div>
+      </details>
+    `);
+  }
+  return cards.join('');
+}
+
 function renderDecisionCards() {
   if (!snapshot) return '';
   const proj = snapshot.project;
@@ -130,30 +366,8 @@ function renderDecisionCards() {
   const activeJobs = snapshot.jobs.filter((j) => j.status === 'running' || j.status === 'pending');
   const blocks = [];
 
-  if (activeJobs.length) {
-    blocks.push(`
-      <section class="decision-card">
-        <div class="decision-head">
-          <h3>Đang xử lý (${activeJobs.length} ticket)</h3>
-          <span class="tag warn" id="activeJobTimer" ${activeJobs[0].status === 'running' ? `data-elapsed-since="${esc(activeJobs[0].started_at || activeJobs[0].created_at)}"` : ''}>${activeJobs[0].status === 'running' ? 'Đang chạy · ' + elapsedSince(activeJobs[0].started_at || activeJobs[0].created_at) : 'Trong hàng đợi'}</span>
-        </div>
-        ${activeJobs.map((j) => {
-          const evs = getJobEvents(j);
-          const latest = evs.length ? evs[evs.length - 1] : null;
-          return `
-            <div style="padding:6px 0;border-top:1px solid var(--surface-hover)">
-              <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:13px">
-                <span><code>${esc(j.task_id)}</code> (${esc(j.role)} · Lần ${j.attempt}/${j.max_attempts}): <strong>${esc(j.title)}</strong></span>
-                <div style="display:flex;gap:6px;flex-shrink:0">
-                  <button class="btn sm" type="button" data-open-job-log="${esc(j.id)}">Xem log</button>
-                  <button class="btn sm ghost-danger" type="button" data-cancel-job="${esc(j.id)}">Hủy</button>
-                </div>
-              </div>
-              ${latest ? `<div class="muted" style="margin-top:4px;font-size:12px">↳ <code>${esc(fmtTime(latest.created_at))}</code> ${esc(latest.summary)}</div>` : ''}
-            </div>`;
-        }).join('')}
-      </section>
-    `);
+  if (activeJobs.length || pendingUserTurn) {
+    blocks.push(renderLiveReasoningCards(activeJobs));
   }
 
   for (const obj of openObjs) {
@@ -453,6 +667,10 @@ function renderWorkspace(opts = {}) {
     const avatar = isUser
       ? ''
       : `<span class="msg-avatar ${isSys ? 'system' : 'pm'}" aria-hidden="true">${isSys ? 'SYS' : 'PM'}</span>`;
+    const traceHtml = isUser ? '' : renderMessageTrace(m);
+    const bodyHtml = isUser ? esc(m.content) : formatMessageHtml(m.content);
+    const bodyCls = isUser ? 'msg-text' : 'msg-text md-body';
+    const visibleActions = (m.actions_json || []).filter((a) => !String(a).startsWith('job:'));
     return `
       <article class="msg-block ${esc(m.sender)}">
         <div class="msg-meta">
@@ -460,11 +678,27 @@ function renderWorkspace(opts = {}) {
           <strong>${isUser ? 'Bạn' : esc(m.role || 'PM')}</strong>
           <time>${esc(fmtTime(m.created_at))}</time>
         </div>
-        <div class="msg-text">${formatMessageHtml(m.content)}</div>
-        ${(m.actions_json || []).length ? `<div class="trace-line">${m.actions_json.map((a) => `<span class="trace-pill">${esc(a)}</span>`).join('')}</div>` : ''}
+        ${traceHtml}
+        <div class="${bodyCls}">${bodyHtml}</div>
+        ${visibleActions.length ? `<div class="trace-line">${visibleActions.map((a) => `<span class="trace-pill">${esc(a)}</span>`).join('')}</div>` : ''}
       </article>
     `;
   }).join('') + renderDecisionCards();
+
+  // Persist user toggle state for every reasoning accordion so 5s refreshes never snap it closed/open
+  feed.querySelectorAll('details.reasoning-card[data-trace-key]').forEach((det) => {
+    det.addEventListener('toggle', () => {
+      const k = det.dataset.traceKey;
+      if (!k) return;
+      if (k.startsWith('live:')) {
+        if (det.open) expandedTraceIds.delete(`closed:${k}`);
+        else expandedTraceIds.add(`closed:${k}`);
+      } else {
+        if (det.open) expandedTraceIds.add(k);
+        else expandedTraceIds.delete(k);
+      }
+    });
+  });
 
   $('#openReqArtifactBtn')?.addEventListener('click', () => { selectedArtifactKind = 'requirement'; selectedArtifactVersion = null; switchTab('artifacts'); });
   $('#openAdrArtifactBtn')?.addEventListener('click', () => { selectedArtifactKind = 'adr'; selectedArtifactVersion = null; switchTab('artifacts'); });
@@ -629,11 +863,18 @@ $('#pmForm').onsubmit = async (e) => {
   if (!content) return;
   $('#pmInput').value = '';
   resizePmInput();
+  pendingUserTurn = { content, sentAt: new Date().toISOString() };
+  renderWorkspace({ smoothScroll: true });
   try {
     await api(`projects/${snapshot.project.id}/messages`, { method: 'POST', body: JSON.stringify({ content }) });
+    pendingUserTurn = null;
     await loadProjectSnapshot(snapshot.project.id, false);
     scrollChatToBottom(true);
-  } catch (err) { toast(err.message); }
+  } catch (err) {
+    pendingUserTurn = null;
+    renderWorkspace();
+    toast(err.message);
+  }
 };
 
 $('#dispatchBaBtn').onclick = async () => {

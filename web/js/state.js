@@ -241,29 +241,275 @@ function scrollChatToBottom(smooth = false) {
 $('#chatScroll')?.addEventListener('scroll', updateScrollBottomBtn, { passive: true });
 $('#scrollBottomBtn')?.addEventListener('click', () => scrollChatToBottom(true));
 
-function formatMessageHtml(text) {
-  const raw = String(text || '');
-  // Clean raw markdown file links like [home_screen.dart](file:///workspaces/.../.worktrees/.../home_screen.dart#L202-L273)
-  const cleaned = raw.replace(/\[([^\]]+)\]\(file:\/\/\/[^)]*?(?:#(L\d+(?:-L?\d+)?))?\)/g, (_, name, lines) => {
-    return lines ? `\`${name}:${lines}\`` : `\`${name}\``;
+function formatInlineMd(text) {
+  let s = String(text || '');
+  // Preserve inline code spans FIRST so underscores/asterisks inside identifiers never format as emphasis
+  const codeTokens = [];
+  s = s.replace(/`([^`\n]+)`/g, (_, inner) => {
+    const idx = codeTokens.push(inner) - 1;
+    return `\u0000CODE${idx}\u0000`;
   });
-  // Break overly long unbroken walls of text (> 340 chars without newline) cleanly at sentence boundaries
-  const paragraphs = cleaned.split(/\n{2,}/).map((para) => {
-    const trimmed = para.trim();
-    if (!trimmed.includes('\n') && trimmed.length > 340) {
-      const sents = trimmed.split(/(?<=[.!?])\s+(?=[A-ZĐÀ-Ỹ0-9])/).filter(Boolean);
-      if (sents.length >= 3) {
-        return sents.map((s) => `• ${s}`).join('\n');
-      }
-    }
-    return para;
-  }).join('\n\n');
+  // Preserve local file:/// references as clickable inline chips
+  const fileTokens = [];
+  s = s.replace(/\[([^\]]+)\]\(file:\/\/\/[^)]*?(?:#(L\d+(?:-L?\d+)?))?\)/g, (_, name, lines) => {
+    const idx = fileTokens.push({ name: name.trim(), lines: lines || '' }) - 1;
+    return `\u0000FILE${idx}\u0000`;
+  });
+  // Preserve safe external http(s) links
+  const linkTokens = [];
+  s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, label, url) => {
+    const idx = linkTokens.push({ label, url }) - 1;
+    return `\u0000LINK${idx}\u0000`;
+  });
 
-  return esc(paragraphs)
-    .replace(/`([^`\n]+)`/g, '<code>$1</code>')
-    .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
-    .replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s).,!?]|$)/g, '$1<em>$2</em>');
+  // Escape HTML BEFORE applying emphasis tags (100% XSS-safe)
+  s = esc(s);
+  s = s.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
+  s = s.replace(/~~(.+?)~~/g, '<del>$1</del>');
+  s = s.replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s).,!?:;]|$)/g, '$1<em>$2</em>');
+
+  // Restore tokens
+  s = s.replace(/\u0000LINK(\d+)\u0000/g, (_, i) => {
+    const item = linkTokens[Number(i)];
+    return `<a href="${esc(item.url)}" target="_blank" rel="noopener noreferrer">${esc(item.label)}</a>`;
+  });
+  s = s.replace(/\u0000FILE(\d+)\u0000/g, (_, i) => {
+    const item = fileTokens[Number(i)];
+    const display = item.lines ? `${item.name}:${item.lines}` : item.name;
+    return `<button type="button" class="md-file-ref" data-md-file="${esc(item.name)}" data-md-lines="${esc(item.lines)}" title="Mở xem tệp ${esc(display)}">${esc(display)}</button>`;
+  });
+  s = s.replace(/\u0000CODE(\d+)\u0000/g, (_, i) => `<code>${esc(codeTokens[Number(i)])}</code>`);
+  return s;
 }
+
+function renderMarkdown(text) {
+  let raw = String(text || '').replace(/\r\n/g, '\n');
+  if (!raw.trim()) return '';
+
+  // Step A: Extract fenced code blocks before block parsing
+  const blocks = [];
+  raw = raw.replace(/```([A-Za-z0-9_+-]*)\n([\s\S]*?)```/g, (_, lang, body) => {
+    const idx = blocks.push({ lang: (lang || 'text').toLowerCase(), body: body.replace(/\n$/, '') }) - 1;
+    return `\n\u0000BLOCK${idx}\u0000\n`;
+  });
+
+  // Gentle readability split for long unbroken single-paragraph walls with no Markdown structure
+  const hasBlockMd = /(?:^|\n)(?:#{1,4}\s|[-*•]\s|\d+\.\s|>\s|\|.*\||---)/.test(raw);
+  if (!hasBlockMd && !raw.includes('\n\n') && raw.length > 380) {
+    const sents = raw.trim().split(/(?<=[.!?])\s+(?=[A-ZĐÀ-Ỹ0-9])/).filter(Boolean);
+    if (sents.length >= 3) {
+      raw = sents.map((x) => `- ${x}`).join('\n');
+    }
+  }
+
+  const lines = raw.split('\n');
+  const out = [];
+  let i = 0;
+
+  const isTableSep = (line) => /^\s*\|?(?:\s*:?-+:?\s*\|)+\s*:?-*:?\s*\|?\s*$/.test(line || '');
+  const splitRow = (line) => line.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map((c) => c.trim());
+
+  while (i < lines.length) {
+    const line = lines[i];
+    const trimmed = line.trim();
+
+    if (!trimmed) {
+      i++;
+      continue;
+    }
+
+    // Fenced code block placeholder
+    const bMatch = trimmed.match(/^\u0000BLOCK(\d+)\u0000$/);
+    if (bMatch) {
+      const blk = blocks[Number(bMatch[1])];
+      out.push(
+        `<div class="md-code-block">`
+        + `<div class="md-code-head"><span class="md-code-lang">${esc(blk.lang)}</span>`
+        + `<button type="button" class="md-copy-btn">Copy</button></div>`
+        + `<pre><code>${esc(blk.body)}</code></pre>`
+        + `</div>`
+      );
+      i++;
+      continue;
+    }
+
+    // Horizontal rule
+    if (/^(?:---|\*\*\*|___)\s*$/.test(trimmed)) {
+      out.push('<hr class="md-hr">');
+      i++;
+      continue;
+    }
+
+    // Headings
+    const hMatch = trimmed.match(/^(#{1,4})\s+(.+)$/);
+    if (hMatch) {
+      const lvl = hMatch[1].length;
+      const tag = lvl <= 1 ? 'h3' : lvl === 2 ? 'h4' : lvl === 3 ? 'h5' : 'h6';
+      out.push(`<${tag} class="md-h md-h${lvl}">${formatInlineMd(hMatch[2].trim())}</${tag}>`);
+      i++;
+      continue;
+    }
+
+    // Blockquote
+    if (/^>\s?/.test(trimmed)) {
+      const qLines = [];
+      while (i < lines.length && /^>\s?/.test(lines[i].trim())) {
+        qLines.push(formatInlineMd(lines[i].trim().replace(/^>\s?/, '')));
+        i++;
+      }
+      out.push(`<blockquote class="md-quote">${qLines.join('<br>')}</blockquote>`);
+      continue;
+    }
+
+    // GFM Table
+    if (trimmed.includes('|') && i + 1 < lines.length && isTableSep(lines[i + 1])) {
+      const headers = splitRow(trimmed);
+      i += 2;
+      const bodyRows = [];
+      while (i < lines.length && lines[i].trim().includes('|') && lines[i].trim() !== '') {
+        bodyRows.push(splitRow(lines[i]));
+        i++;
+      }
+      out.push(
+        `<div class="md-table-wrap"><table class="md-table">`
+        + `<thead><tr>${headers.map((h) => `<th>${formatInlineMd(h)}</th>`).join('')}</tr></thead>`
+        + `<tbody>${bodyRows.map((r) => `<tr>${headers.map((_, ci) => `<td>${formatInlineMd(r[ci] || '')}</td>`).join('')}</tr>`).join('')}</tbody>`
+        + `</table></div>`
+      );
+      continue;
+    }
+
+    // Unordered or Ordered List (with 1-level nesting support)
+    const ulMatch = line.match(/^(\s*)[-*•]\s+(.+)$/);
+    const olMatch = line.match(/^(\s*)\d+\.\s+(.+)$/);
+    if (ulMatch || olMatch) {
+      const isOrdered = Boolean(olMatch);
+      const listTag = isOrdered ? 'ol' : 'ul';
+      const baseIndent = (ulMatch || olMatch)[1].length;
+      const items = [];
+      while (i < lines.length) {
+        const cur = lines[i];
+        const mItem = isOrdered
+          ? cur.match(/^(\s*)\d+\.\s+(.+)$/)
+          : cur.match(/^(\s*)[-*•]\s+(.+)$/);
+        const mNested = cur.match(/^(\s+)(?:[-*•]|\d+\.)\s+(.+)$/);
+        if (mItem && mItem[1].length <= baseIndent + 1) {
+          items.push({ text: formatInlineMd(mItem[2]), sub: [] });
+          i++;
+        } else if (mNested && mNested[1].length >= baseIndent + 2 && items.length) {
+          items[items.length - 1].sub.push(formatInlineMd(mNested[2]));
+          i++;
+        } else if (mItem && mItem[1].length > baseIndent + 1 && items.length) {
+          items[items.length - 1].sub.push(formatInlineMd(mItem[2]));
+          i++;
+        } else {
+          break;
+        }
+      }
+      out.push(
+        `<${listTag} class="md-list">${items.map((it) => {
+          const subHtml = it.sub.length
+            ? `<ul class="md-list md-sublist">${it.sub.map((s) => `<li>${s}</li>`).join('')}</ul>`
+            : '';
+          return `<li>${it.text}${subHtml}</li>`;
+        }).join('')}</${listTag}>`
+      );
+      continue;
+    }
+
+    // Paragraph (gather contiguous non-special lines)
+    const pLines = [];
+    while (i < lines.length) {
+      const cur = lines[i];
+      const ct = cur.trim();
+      if (!ct) break;
+      if (
+        /^\u0000BLOCK\d+\u0000$/.test(ct)
+        || /^(?:---|\*\*\*|___)\s*$/.test(ct)
+        || /^#{1,4}\s+/.test(ct)
+        || /^>\s?/.test(ct)
+        || /^(\s*)[-*•]\s+/.test(cur)
+        || /^(\s*)\d+\.\s+/.test(cur)
+        || (ct.includes('|') && i + 1 < lines.length && isTableSep(lines[i + 1]))
+      ) {
+        break;
+      }
+      pLines.push(formatInlineMd(ct));
+      i++;
+    }
+    if (pLines.length) {
+      out.push(`<p class="md-p">${pLines.join('<br>')}</p>`);
+    }
+  }
+
+  return out.join('');
+}
+
+function formatMessageHtml(text) {
+  return renderMarkdown(text);
+}
+
+window.renderMarkdown = renderMarkdown;
+window.formatInlineMd = formatInlineMd;
+
+async function openWorkspaceFilePreview(fileRef, linesHint = '') {
+  const dlg = $('#filePreviewDialog');
+  if (!dlg || !snapshot?.project?.id) return;
+  const srcArt = (snapshot.artifacts || []).find((a) => a.kind === 'source_code');
+  const tree = (srcArt?.data_json?.file_tree) || [];
+  const normRef = String(fileRef || '').trim().replace(/^\.\//, '');
+  let targetPath = normRef;
+  if (tree.length && !tree.includes(normRef)) {
+    const bySuffix = tree.find((f) => f === normRef || f.endsWith('/' + normRef) || f.split('/').pop() === normRef.split('/').pop());
+    if (bySuffix) targetPath = bySuffix;
+  }
+  $('#filePreviewTitle').textContent = linesHint ? `${targetPath} · ${linesHint}` : targetPath;
+  $('#filePreviewMeta').textContent = 'Đang tải nội dung từ Git Workspace (chỉ đọc)…';
+  $('#filePreviewCode').textContent = 'Đang đọc tệp…';
+  dlg.dataset.rawContent = '';
+  if (!dlg.open) dlg.showModal();
+  try {
+    const res = await api(`projects/${encodeURIComponent(snapshot.project.id)}/workspace/files?path=${encodeURIComponent(targetPath)}`);
+    const content = String(res.content ?? '');
+    dlg.dataset.rawContent = content;
+    const totalLines = content ? content.split('\n').length : 0;
+    $('#filePreviewMeta').textContent = `${res.path || targetPath} · ${totalLines} dòng · Chỉ đọc`;
+    $('#filePreviewCode').textContent = content || '(Tệp rỗng)';
+  } catch (err) {
+    $('#filePreviewMeta').textContent = 'Không đọc được tệp';
+    $('#filePreviewCode').textContent = `Không tìm thấy tệp "${targetPath}" trong Git Workspace.\nChi tiết: ${err.message}`;
+  }
+}
+window.openWorkspaceFilePreview = openWorkspaceFilePreview;
+
+document.addEventListener('click', (e) => {
+  const copyBtn = e.target.closest('.md-copy-btn');
+  if (copyBtn) {
+    const code = copyBtn.closest('.md-code-block')?.querySelector('pre code')?.textContent || '';
+    if (code && navigator.clipboard) {
+      navigator.clipboard.writeText(code).then(() => {
+        const old = copyBtn.textContent;
+        copyBtn.textContent = 'Đã copy ✓';
+        setTimeout(() => { copyBtn.textContent = old; }, 1600);
+      }).catch(() => {});
+    }
+    return;
+  }
+  const fileBtn = e.target.closest('.md-file-ref, [data-preview-file]');
+  if (fileBtn) {
+    const ref = fileBtn.dataset.mdFile || fileBtn.dataset.previewFile || '';
+    const lines = fileBtn.dataset.mdLines || '';
+    if (ref) openWorkspaceFilePreview(ref, lines);
+  }
+});
+
+$('#closeFilePreviewDialog')?.addEventListener('click', () => $('#filePreviewDialog')?.close());
+$('#copyFilePreviewBtn')?.addEventListener('click', () => {
+  const raw = $('#filePreviewDialog')?.dataset?.rawContent || '';
+  if (raw && navigator.clipboard) {
+    navigator.clipboard.writeText(raw).then(() => toast('Đã copy nội dung tệp'));
+  }
+});
 
 function switchTab(tab) {
   activeTab = tab;

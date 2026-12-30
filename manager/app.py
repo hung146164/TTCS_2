@@ -265,6 +265,7 @@ class WorkerAgenticRunRequest(BaseModel):
     execution_id: str = Field(default='', max_length=64)
     session_id: str = Field(default='', max_length=128)
     reasoning_effort: str = Field(default='', max_length=24)
+    allow_network: bool = False
 
 
 async def _restart_and_wait_ready(obj) -> bool:
@@ -326,6 +327,7 @@ async def run_agentic_on_worker(wid: str, body: WorkerAgenticRunRequest):
                     'execution_id': body.execution_id,
                     'session_id': body.session_id,
                     'reasoning_effort': body.reasoning_effort,
+                    'allow_network': bool(body.allow_network),
                 },
             )
             if response.status_code != 200:
@@ -363,6 +365,7 @@ async def run_on_worker(wid: str, body: WorkerRunRequest):
                     'image_rels': body.image_rels,
                     'session_id': body.session_id,
                     'reasoning_effort': body.reasoning_effort,
+                    'allow_network': bool(body.allow_network),
                 },
             )
             if response.status_code != 200:
